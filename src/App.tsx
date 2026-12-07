@@ -21,6 +21,7 @@ import { SmartDropOverlay } from './components/SmartDropOverlay';
 import { BackToTopButton } from './components/BackToTopButton';
 import { ToolErrorBoundary } from './components/ToolErrorBoundary';
 import { protectBlobOpfsSegments } from './utilities/processors/shared';
+import { getAppBaseOrigin, stripBasePath, withBasePath } from './utilities/basePath';
 import {
   DEFAULT_ROBOTS,
   HOME_DESCRIPTION,
@@ -83,7 +84,7 @@ function loadSavedIdList(key: string): string[] {
 
 function resolveIsSitemapFromLocation(): boolean {
   if (typeof window === 'undefined') return false;
-  const cleanPath = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  const cleanPath = stripBasePath(window.location.pathname).replace(/\/+$/, '').toLowerCase();
   if (cleanPath === '/sitemap') return true;
   try {
     const params = new URLSearchParams(window.location.search);
@@ -95,7 +96,7 @@ function resolveIsSitemapFromLocation(): boolean {
 
 function resolveToolFromLocation(): ToolDefinition | null {
   if (typeof window === 'undefined') return null;
-  const cleanPath = window.location.pathname.replace(/\/+$/, '');
+  const cleanPath = stripBasePath(window.location.pathname).replace(/\/+$/, '');
   const match = cleanPath.match(/^\/tool\/([^/]+)$/i);
   if (match?.[1]) {
     return TOOLS.find((item) => item.id === decodeURIComponent(match[1])) || null;
@@ -120,7 +121,7 @@ const TEMP_QUERY_KEYS = ['blob', 'file', 'tmp', 'temp', 'download', 'preview_id'
 
 function resolveIsBlockedOrNotFoundRoute(): boolean {
   if (typeof window === 'undefined') return false;
-  const rawPath = window.location.pathname || '/';
+  const rawPath = stripBasePath(window.location.pathname || '/');
   const cleanPath = rawPath.replace(/\/+$/, '') || '/';
 
   // Block deep-linking directly to temporary paths or transient file extensions
@@ -523,7 +524,7 @@ export default function App() {
     setInitialWorkspaceFiles([]);
     saveTabToolSession(null);
     setActivePage(pageId);
-    const targetPath = `/${pageId}`;
+    const targetPath = withBasePath(`/${pageId}`);
     if (window.location.pathname !== targetPath || window.location.search) {
       window.history.pushState({ pageId }, '', targetPath);
     }
@@ -539,8 +540,9 @@ export default function App() {
     setInitialWorkspaceFiles([]);
     saveTabToolSession(null);
     setShowSitemap(true);
-    if (window.location.pathname !== '/sitemap' || window.location.search) {
-      window.history.pushState({ sitemap: true }, '', '/sitemap');
+    const sitemapUrl = withBasePath('/sitemap');
+    if (window.location.pathname !== sitemapUrl || window.location.search) {
+      window.history.pushState({ sitemap: true }, '', sitemapUrl);
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [updateChainedOpfsProtection]);
@@ -557,7 +559,7 @@ export default function App() {
       setActiveTool(tool);
       saveTabToolSession(tool.id);
       recordRecentTool(tool.id);
-      const toolUrl = `/tool/${tool.id}`;
+      const toolUrl = withBasePath(`/tool/${tool.id}`);
       if (window.location.pathname !== toolUrl || window.location.search) {
         window.history.pushState({ toolId: tool.id }, '', toolUrl);
       }
@@ -574,8 +576,9 @@ export default function App() {
     updateChainedOpfsProtection([]);
     setInitialWorkspaceFiles([]);
     saveTabToolSession(null);
-    if (window.location.pathname !== '/' || window.location.search || window.history.state) {
-      window.history.pushState(null, '', '/');
+    const homeUrl = withBasePath('/');
+    if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
+      window.history.pushState(null, '', homeUrl);
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [updateChainedOpfsProtection]);
@@ -597,8 +600,9 @@ export default function App() {
       setShowSitemap(false);
       setInitialWorkspaceFiles([]);
       saveTabToolSession(null);
-      if (window.location.pathname !== '/' || window.location.search || window.history.state) {
-        window.history.pushState(null, '', '/');
+      const homeUrl = withBasePath('/');
+      if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
+        window.history.pushState(null, '', homeUrl);
       }
     }
 
@@ -624,8 +628,9 @@ export default function App() {
       setShowSitemap(false);
       setInitialWorkspaceFiles([]);
       saveTabToolSession(null);
-      if (window.location.pathname !== '/' || window.location.search || window.history.state) {
-        window.history.pushState(null, '', '/');
+      const homeUrl = withBasePath('/');
+      if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
+        window.history.pushState(null, '', homeUrl);
       }
     }
     setSelectedCategory(category);
@@ -643,8 +648,9 @@ export default function App() {
       setShowSitemap(false);
       setInitialWorkspaceFiles([]);
       saveTabToolSession(null);
-      if (window.location.pathname !== '/' || window.location.search || window.history.state) {
-        window.history.pushState(null, '', '/');
+      const homeUrl = withBasePath('/');
+      if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
+        window.history.pushState(null, '', homeUrl);
       }
     }
     setSearchFilter(query);
@@ -747,7 +753,7 @@ export default function App() {
       if (el) el.setAttribute('content', content);
     };
 
-    const origin = window.location.origin;
+    const origin = getAppBaseOrigin();
     const fullUrl = `${origin}${nextPath}`;
     const absoluteOgImage = `${origin}${OG_IMAGE_PATH}`;
     const ogLocale = OG_LOCALE_BY_LANG[currentLang] || 'en_US';

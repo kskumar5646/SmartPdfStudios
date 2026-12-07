@@ -52,6 +52,7 @@ function buildPrerenderedHtml(
     relatedLinks?: Array<{ href: string; label: string }>;
     robots?: string;
     jsonLd?: Record<string, unknown>;
+    basePath?: string;
   }
 ): string {
   const canonicalUrl = resolveAbsoluteUrl(opts.baseUrl, opts.routePath);
@@ -129,7 +130,7 @@ function buildPrerenderedHtml(
     )
     .replace(
       /<div id="root"><\/div>/i,
-      `<div id="root"></div>\n    <noscript><main style="max-width:760px;margin:2rem auto;padding:1rem;font-family:sans-serif"><h1>${escapeHtmlAttr(opts.heading)}</h1><p>${escapeHtmlAttr(opts.bodySummary)}</p>${stepsHtml}${relatedHtml}<p><a href="/">Back to ${SITE_NAME}</a> · <a href="/sitemap">All ${TOOLS.length} Tools</a></p></main></noscript>`
+      `<div id="root"></div>\n    <noscript><main style="max-width:760px;margin:2rem auto;padding:1rem;font-family:sans-serif"><h1>${escapeHtmlAttr(opts.heading)}</h1><p>${escapeHtmlAttr(opts.bodySummary)}</p>${stepsHtml}${relatedHtml}<p><a href="${escapeHtmlAttr(opts.basePath || '/')}">Back to ${SITE_NAME}</a> · <a href="${escapeHtmlAttr(`${(opts.basePath || '/').replace(/\/$/, '')}/sitemap`)}">All ${TOOLS.length} Tools</a></p></main></noscript>`
     );
 
   return html;
@@ -151,7 +152,15 @@ function resolveRequestOrigin(headers: Record<string, string | string[] | undefi
   return process.env.APP_URL || process.env.VITE_SITE_URL || 'http://localhost:3000';
 }
 
-function dynamicSitemapPlugin(): Plugin {
+function normalizeBasePath(raw?: string): string {
+  const cleaned = (raw || '/').trim().replace(/\/+/g, '/');
+  if (!cleaned || cleaned === '/') return '/';
+  const withLeading = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
+}
+
+function dynamicSitemapPlugin(basePath = '/'): Plugin {
+  const basePrefix = basePath === '/' ? '' : basePath.replace(/\/+$/, '');
   const serveSitemap = (
     req: { url?: string; method?: string; headers: Record<string, string | string[] | undefined> },
     res: { statusCode: number; setHeader: (name: string, value: string) => void; end: (chunk?: string) => void },
@@ -209,13 +218,14 @@ function dynamicSitemapPlugin(): Plugin {
         indexChunk.source = buildPrerenderedHtml(templateHtml, {
           routePath: '/',
           baseUrl: configuredBase,
+          basePath,
           title: HOME_TITLE,
           description: HOME_DESCRIPTION,
           keywords: HOME_KEYWORDS,
           heading: `${SITE_NAME} – ${TOOLS.length} Free Browser PDF & Image Tools`,
           bodySummary: HOME_DESCRIPTION,
           relatedLinks: TOOLS.slice(0, 12).map((t) => ({
-            href: `/tool/${t.id}`,
+            href: `${basePrefix}/tool/${t.id}`,
             label: t.name,
           })),
           jsonLd: buildHomeJsonLd(configuredBase),
@@ -232,13 +242,14 @@ function dynamicSitemapPlugin(): Plugin {
         const html = buildPrerenderedHtml(templateHtml, {
           routePath,
           baseUrl: configuredBase,
+          basePath,
           title: pageTitle,
           description: pageDesc,
           keywords: buildToolSeoKeywords(tool),
           heading: tool.name,
           bodySummary: pageDesc,
           howToSteps: howTo.steps,
-          relatedLinks: related.map((r) => ({ href: `/tool/${r.id}`, label: r.name })),
+          relatedLinks: related.map((r) => ({ href: `${basePrefix}/tool/${r.id}`, label: r.name })),
           jsonLd: buildToolJsonLd(tool, configuredBase, 'en'),
         });
         this.emitFile({
@@ -256,6 +267,7 @@ function dynamicSitemapPlugin(): Plugin {
         const html = buildPrerenderedHtml(templateHtml, {
           routePath: doc.slug,
           baseUrl: configuredBase,
+          basePath,
           title: doc.metaTitle,
           description: doc.metaDescription,
           heading: doc.title,
@@ -275,11 +287,12 @@ function dynamicSitemapPlugin(): Plugin {
         source: buildPrerenderedHtml(templateHtml, {
           routePath: '/sitemap',
           baseUrl: configuredBase,
+          basePath,
           title: `Sitemap – All ${TOOLS.length} PDF & Image Tools | ${SITE_NAME}`,
           description: `Complete HTML & XML directory covering all ${TOOLS.length} browser PDF and image tools, Trust pages, and Legal policies for ${SITE_NAME}.`,
           heading: `${SITE_NAME} Sitemap`,
           bodySummary: `Browse all ${TOOLS.length} client-side PDF and image tools, About, Contact, and Legal pages.`,
-          relatedLinks: TOOLS.map((t) => ({ href: `/tool/${t.id}`, label: t.name })),
+          relatedLinks: TOOLS.map((t) => ({ href: `${basePrefix}/tool/${t.id}`, label: t.name })),
           robots: DEFAULT_ROBOTS,
           jsonLd: buildSitemapJsonLd(configuredBase),
         }),
@@ -292,6 +305,7 @@ function dynamicSitemapPlugin(): Plugin {
         source: buildPrerenderedHtml(templateHtml, {
           routePath: '/404',
           baseUrl: configuredBase,
+          basePath,
           title: `Page Not Found | ${SITE_NAME}`,
           description: `The requested page or temporary file could not be found on ${SITE_NAME}.`,
           heading: 'Page Not Found',
@@ -386,8 +400,10 @@ function pdfjsAssetsPlugin(): Plugin {
 }
 
 export default defineConfig(() => {
+  const resolvedBase = normalizeBasePath(process.env.VITE_BASE_PATH);
   return {
-    plugins: [react(), tailwindcss(), dynamicSitemapPlugin(), pdfjsAssetsPlugin()],
+    base: resolvedBase,
+    plugins: [react(), tailwindcss(), dynamicSitemapPlugin(resolvedBase), pdfjsAssetsPlugin()],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

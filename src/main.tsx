@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import { BASE_PATH, withBasePath } from './utilities/basePath';
 
 // Remove legacy Workbox Service Workers/caches first, then register our zero-cache download streaming SW
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -24,8 +25,8 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 
       // Register zero-cache native HTTP streaming download SW for reliable browser downloads on all devices
       if (window.isSecureContext) {
-        const reg = await navigator.serviceWorker.register('/download-sw.js', {
-          scope: '/',
+        const reg = await navigator.serviceWorker.register(withBasePath('/download-sw.js'), {
+          scope: BASE_PATH,
           updateViaCache: 'none',
         });
         reg.update().catch(() => {});
