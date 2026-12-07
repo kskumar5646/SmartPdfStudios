@@ -1,0 +1,1147 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    /* Smart Document Studio — Modern Corporate & Tactile Utility Design System */
+    /* Canvas & Surfaces */
+    --bg-canvas: #f6f8fc;
+    --surface-card: #ffffff;
+    --surface-inset: #f8fafc;
+    --surface-subtle: #f1f3ff;
+    --surface-tint: #e8edff;
+    
+    /* Brand Anchors & Interactive */
+    --brand-navy: #123568;
+    --brand-navy-deep: #041b3c;
+    --interactive-blue: #2463c5;
+    --interactive-blue-hover: #1b4fa3;
+    --interactive-blue-light: #eff5ff;
+    
+    /* Typography & Neutrals */
+    --text-primary: #172b4d;
+    --text-secondary: #64748b;
+    --text-muted: #94a3b8;
+    --border-default: rgba(226, 232, 240, 0.8);
+    --border-subtle: rgba(226, 232, 240, 0.6);
+    --border-focus: #2463c5;
+    
+    /* Category Soft Surfaces & Accents */
+    --cat-organize-accent: #6366f1;
+    --cat-organize-surface: #eef2ff;
+    --cat-optimize-accent: #059669;
+    --cat-optimize-surface: #ecfdf5;
+    --cat-convert-accent: #2463c5;
+    --cat-convert-surface: #eff5ff;
+    --cat-image-accent: #ea580c;
+    --cat-image-surface: #fff7ed;
+    --cat-security-accent: #e11d48;
+    --cat-security-surface: #fff1f2;
+
+    /* Elevation Shadows */
+    --shadow-level-1: 0 1px 2px 0 rgba(18, 53, 104, 0.04);
+    --shadow-level-2: 0 4px 12px -2px rgba(18, 53, 104, 0.08), 0 2px 6px -1px rgba(18, 53, 104, 0.04);
+    --shadow-level-3: 0 8px 24px -4px rgba(18, 53, 104, 0.08);
+    --shadow-level-4: 0 20px 40px -12px rgba(18, 53, 104, 0.18);
+  }
+
+  .dark {
+    /* Executive Dark Mode Palette */
+    --bg-canvas: #040d1a;
+    --surface-card: #07152b;
+    --surface-inset: #091a33;
+    --surface-subtle: #0d2244;
+    --surface-tint: #122b52;
+    
+    --brand-navy: #0284c7;
+    --brand-navy-deep: #031528;
+    --interactive-blue: #38bdf8;
+    --interactive-blue-hover: #0ea5e9;
+    --interactive-blue-light: rgba(56, 189, 248, 0.12);
+    
+    --text-primary: #f8fafc;
+    --text-secondary: #94a3b8;
+    --text-muted: #64748b;
+    --border-default: rgba(56, 189, 248, 0.16);
+    --border-subtle: rgba(56, 189, 248, 0.1);
+    --border-focus: #38bdf8;
+
+    --cat-organize-accent: #818cf8;
+    --cat-organize-surface: rgba(99, 102, 241, 0.15);
+    --cat-optimize-accent: #10b981;
+    --cat-optimize-surface: rgba(5, 150, 105, 0.15);
+    --cat-convert-accent: #38bdf8;
+    --cat-convert-surface: rgba(36, 99, 197, 0.15);
+    --cat-image-accent: #fb923c;
+    --cat-image-surface: rgba(234, 88, 12, 0.15);
+    --cat-security-accent: #fb7185;
+    --cat-security-surface: rgba(225, 29, 72, 0.15);
+
+    --shadow-level-1: 0 1px 3px 0 rgba(0, 0, 0, 0.3);
+    --shadow-level-2: 0 4px 14px -2px rgba(0, 0, 0, 0.5);
+    --shadow-level-3: 0 8px 24px -4px rgba(0, 0, 0, 0.6);
+    --shadow-level-4: 0 20px 40px -12px rgba(0, 0, 0, 0.7);
+  }
+
+  html {
+    overflow-x: clip;
+    max-width: 100%;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow-x: clip;
+    max-width: 100%;
+    transition: background-color 0.25s cubic-bezier(0.16, 1, 0.3, 1), color 0.25s ease;
+  }
+
+  h1, h2, h3, h4, h5, h6, .font-display {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  code, pre, .font-mono, .tabular-nums {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Tactile Utility Components */
+.card-tactile {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+  box-shadow: var(--shadow-level-1);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms ease;
+}
+
+.card-tactile:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-level-2);
+  border-color: rgba(36, 99, 197, 0.3);
+}
+
+.btn-primary-studio {
+  background-color: #2463c5;
+  color: #ffffff;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-weight: 600;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  border-radius: 0.5rem;
+  min-height: 44px;
+  padding: 0.625rem 1.25rem;
+  box-shadow: var(--shadow-level-1);
+  transition: all 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  cursor: pointer;
+}
+
+.btn-primary-studio:hover {
+  background-color: #1b4fa3;
+  box-shadow: var(--shadow-level-2);
+}
+
+.btn-primary-studio:active {
+  transform: scale(0.98);
+}
+
+.btn-primary-studio:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(36, 99, 197, 0.25);
+}
+
+.btn-secondary-studio {
+  background-color: var(--interactive-blue-light);
+  color: #2463c5;
+  border: 1px solid rgba(36, 99, 197, 0.2);
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-weight: 600;
+  font-size: 0.875rem;
+  border-radius: 0.5rem;
+  min-height: 44px;
+  padding: 0.625rem 1.25rem;
+  transition: all 150ms ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  cursor: pointer;
+}
+
+.btn-secondary-studio:hover {
+  background-color: #e1edff;
+}
+
+.privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.375rem 0.875rem;
+  border-radius: 9999px;
+  background-color: #ecfdf5;
+  border: 1px solid rgba(5, 150, 105, 0.25);
+  color: #059669;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.dark .privacy-badge {
+  background-color: rgba(5, 150, 105, 0.15);
+  border-color: rgba(16, 185, 129, 0.3);
+  color: #34d399;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 0.875rem;
+  border-radius: 9999px;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition: all 150ms ease;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.filter-chip-inactive {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+}
+
+.filter-chip-inactive:hover {
+  color: var(--text-primary);
+  border-color: #2463c5;
+}
+
+.filter-chip-active {
+  background-color: #123568;
+  color: #ffffff;
+  border: 1px solid #123568;
+  box-shadow: var(--shadow-level-1);
+}
+
+/* Staging Canvas Drop Zone */
+.dropzone-staging {
+  border: 2px dashed #cbd5e1;
+  background-color: var(--surface-inset);
+  border-radius: 1rem;
+  transition: all 180ms ease;
+}
+
+.dropzone-staging.active-drag {
+  border-color: #2463c5;
+  background-color: #eff5ff;
+}
+
+.dark .dropzone-staging {
+  border-color: rgba(56, 189, 248, 0.25);
+  background-color: rgba(7, 21, 43, 0.6);
+}
+
+.dark .dropzone-staging.active-drag {
+  border-color: #38bdf8;
+  background-color: rgba(56, 189, 248, 0.1);
+}
+
+
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Micro Animations */
+@keyframes beacon-pulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.4);
+    opacity: 0.5;
+  }
+}
+
+.animate-beacon {
+  animation: beacon-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes progress-sheen {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.progress-bar-shimmer {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.32) 50%,
+    transparent 100%
+  );
+  animation: progress-sheen 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-bar-shimmer {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* 2D Runner Road Progress Track — 100% GPU Compositor Animations (Zero layout thrash / zero stutter) */
+@keyframes runner-road-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-26px, 0, 0);
+  }
+}
+
+/* Silky sinusoidal stride bob + gentle athletic sprint lean */
+@keyframes runner-torso-bob {
+  0%, 100% {
+    transform: translate3d(0, 0.6px, 0) rotate(11.5deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: translate3d(0, -2.2px, 0) rotate(13.5deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+@keyframes runner-ribbon-wave {
+  0%, 100% {
+    transform: rotate(2deg) scaleX(1);
+    animation-timing-function: ease-in-out;
+  }
+  50% {
+    transform: rotate(-14deg) scaleX(1.07);
+    animation-timing-function: ease-in-out;
+  }
+}
+
+/* Ultra-smooth sinusoidal running stride (zero velocity kinks) */
+@keyframes runner-leg-front {
+  0%, 100% {
+    transform: rotate(-42deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: rotate(42deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+@keyframes runner-leg-back {
+  0%, 100% {
+    transform: rotate(42deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: rotate(-42deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+@keyframes runner-shin-front {
+  0%, 100% {
+    transform: rotate(14deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  25% {
+    transform: rotate(4deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: rotate(28deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  75% {
+    transform: rotate(64deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+@keyframes runner-shin-back {
+  0%, 100% {
+    transform: rotate(28deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  25% {
+    transform: rotate(64deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: rotate(14deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  75% {
+    transform: rotate(4deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+@keyframes runner-arm-front {
+  0%, 100% {
+    transform: rotate(44deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: rotate(-42deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+@keyframes runner-arm-back {
+  0%, 100% {
+    transform: rotate(-42deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: rotate(44deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+@keyframes runner-forearm-flex {
+  0%, 100% {
+    transform: rotate(-7deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  50% {
+    transform: rotate(9deg);
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+}
+
+/*
+ * Frame-locked 1.32s Stone Approach -> Silky Parabolic Hurdle Arc -> Soft Landing
+ * Pure GPU translate3d + opacity — NEVER unmounts or resets the running stride!
+ */
+@keyframes runner-stone-glide {
+  0% {
+    transform: translate3d(58px, 0, 0) scale(0.84);
+    opacity: 0;
+  }
+  14% {
+    transform: translate3d(42px, 0, 0) scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: translate3d(0px, 0, 0) scale(1);
+    opacity: 1;
+  }
+  84% {
+    transform: translate3d(-40px, 0, 0) scale(0.96);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(-56px, 0, 0) scale(0.8);
+    opacity: 0;
+  }
+}
+
+@keyframes runner-smooth-jump-arc {
+  0%, 22% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scaleY(1);
+    animation-timing-function: cubic-bezier(0.33, 0, 0.67, 1);
+  }
+  26% {
+    transform: translate3d(0, 1.2px, 0) rotate(1.5deg) scaleY(0.95);
+    animation-timing-function: cubic-bezier(0.22, 0.68, 0.36, 1);
+  }
+  50% {
+    transform: translate3d(0, -19px, 0) rotate(-3deg) scaleY(1.02);
+    animation-timing-function: cubic-bezier(0.64, 0, 0.78, 0.32);
+  }
+  74% {
+    transform: translate3d(0, 1.2px, 0) rotate(2.5deg) scaleY(0.94);
+    animation-timing-function: cubic-bezier(0.25, 0.8, 0.4, 1);
+  }
+  82%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scaleY(1);
+  }
+}
+
+@keyframes runner-shadow-smooth-jump {
+  0%, 24% {
+    transform: scaleX(1);
+    opacity: 0.42;
+    animation-timing-function: cubic-bezier(0.22, 0.68, 0.36, 1);
+  }
+  50% {
+    transform: scaleX(0.38);
+    opacity: 0.13;
+    animation-timing-function: cubic-bezier(0.64, 0, 0.78, 0.32);
+  }
+  74% {
+    transform: scaleX(1.06);
+    opacity: 0.46;
+    animation-timing-function: ease-out;
+  }
+  84%, 100% {
+    transform: scaleX(1);
+    opacity: 0.42;
+  }
+}
+
+@keyframes runner-landing-dust-l {
+  0%, 72% {
+    transform: translate3d(0, 0, 0) scale(0.3);
+    opacity: 0;
+  }
+  77% {
+    transform: translate3d(-2px, -1px, 0) scale(0.85);
+    opacity: 0.7;
+  }
+  100% {
+    transform: translate3d(-15px, -6px, 0) scale(1.4);
+    opacity: 0;
+  }
+}
+
+@keyframes runner-landing-dust-r {
+  0%, 72% {
+    transform: translate3d(0, 0, 0) scale(0.3);
+    opacity: 0;
+  }
+  77% {
+    transform: translate3d(2px, -1px, 0) scale(0.75);
+    opacity: 0.62;
+  }
+  100% {
+    transform: translate3d(12px, -5px, 0) scale(1.28);
+    opacity: 0;
+  }
+}
+
+@keyframes runner-shadow-stride {
+  0%, 100% {
+    transform: scaleX(1);
+    opacity: 0.42;
+  }
+  50% {
+    transform: scaleX(0.84);
+    opacity: 0.28;
+  }
+}
+
+@keyframes runner-dust-puff {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.45);
+    opacity: 0.58;
+  }
+  65% {
+    transform: translate3d(-11px, -3.5px, 0) scale(1.08);
+    opacity: 0.24;
+  }
+  100% {
+    transform: translate3d(-18px, -6.5px, 0) scale(1.38);
+    opacity: 0;
+  }
+}
+
+@keyframes runner-victory-hop {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scaleY(1);
+  }
+  16% {
+    transform: translate3d(0, 1px, 0) scaleY(0.94);
+  }
+  42% {
+    transform: translate3d(0, -8px, 0) scaleY(1.03);
+  }
+  64% {
+    transform: translate3d(0, 0.5px, 0) scaleY(0.96);
+  }
+  80% {
+    transform: translate3d(0, -3.5px, 0) scaleY(1.01);
+  }
+}
+
+@keyframes runner-victory-arm-left {
+  0%, 100% {
+    transform: rotate(-16deg);
+  }
+  50% {
+    transform: rotate(12deg);
+  }
+}
+
+@keyframes runner-victory-arm-right {
+  0%, 100% {
+    transform: rotate(16deg);
+  }
+  50% {
+    transform: rotate(-12deg);
+  }
+}
+
+@keyframes runner-sparkle-pop {
+  0% {
+    transform: translate3d(0, 5px, 0) scale(0.3) rotate(0deg);
+    opacity: 0;
+  }
+  32% {
+    transform: translate3d(0, -4px, 0) scale(1.15) rotate(22deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(0, -13px, 0) scale(0.55) rotate(55deg);
+    opacity: 0;
+  }
+}
+
+@keyframes runner-confetti-left {
+  0% {
+    transform: translate3d(4px, 4px, 0) rotate(0deg) scale(0.4);
+    opacity: 0;
+  }
+  28% {
+    transform: translate3d(-4px, -6px, 0) rotate(-35deg) scale(1.05);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(-11px, -13px, 0) rotate(-95deg) scale(0.5);
+    opacity: 0;
+  }
+}
+
+@keyframes runner-confetti-right {
+  0% {
+    transform: translate3d(-4px, 4px, 0) rotate(0deg) scale(0.4);
+    opacity: 0;
+  }
+  28% {
+    transform: translate3d(4px, -6px, 0) rotate(35deg) scale(1.05);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(11px, -13px, 0) rotate(95deg) scale(0.5);
+    opacity: 0;
+  }
+}
+
+@keyframes runner-flag-wave {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  50% {
+    transform: rotate(8deg);
+  }
+}
+
+.runner-stage-gpu {
+  contain: layout style;
+}
+
+.runner-carrier-gpu {
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.runner-fill-gpu {
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.runner-road-stripes {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.48) 0px,
+    rgba(255, 255, 255, 0.48) 11px,
+    transparent 11px,
+    transparent 26px
+  );
+  background-size: 26px 2px;
+  animation: runner-road-scroll 0.48s linear infinite;
+  will-change: transform;
+}
+
+.runner-road-stripes-idle {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(100, 116, 139, 0.28) 0px,
+    rgba(100, 116, 139, 0.28) 10px,
+    transparent 10px,
+    transparent 24px
+  );
+}
+
+.dark .runner-road-stripes-idle {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(148, 163, 184, 0.25) 0px,
+    rgba(148, 163, 184, 0.25) 10px,
+    transparent 10px,
+    transparent 24px
+  );
+}
+
+.runner-torso-run {
+  transform-origin: 0px 0px;
+  animation: runner-torso-bob 0.28s linear infinite;
+  will-change: transform;
+}
+
+.runner-ribbon {
+  transform-origin: 0px 0px;
+  animation: runner-ribbon-wave 0.34s linear infinite;
+}
+
+.runner-leg-front {
+  transform-origin: 0px 0px;
+  animation: runner-leg-front 0.56s linear infinite;
+  will-change: transform;
+}
+
+.runner-leg-back {
+  transform-origin: 0px 0px;
+  animation: runner-leg-back 0.56s linear infinite;
+  will-change: transform;
+}
+
+.runner-shin-front {
+  transform-origin: 0px 0px;
+  animation: runner-shin-front 0.56s linear infinite;
+}
+
+.runner-shin-back {
+  transform-origin: 0px 0px;
+  animation: runner-shin-back 0.56s linear infinite;
+}
+
+.runner-arm-front {
+  transform-origin: 0px 0px;
+  animation: runner-arm-front 0.56s linear infinite;
+}
+
+.runner-arm-back {
+  transform-origin: 0px 0px;
+  animation: runner-arm-back 0.56s linear infinite;
+}
+
+.runner-forearm-flex {
+  transform-origin: 0px 0px;
+  animation: runner-forearm-flex 0.56s linear infinite;
+}
+
+/* Synchronized 1.32s Stone Glide + Smooth Parabolic Hurdle Jump (Zero Remount) */
+.runner-stone-glide {
+  animation: runner-stone-glide 1.32s linear forwards;
+  will-change: transform, opacity;
+}
+
+.runner-smooth-jump-arc {
+  animation: runner-smooth-jump-arc 1.32s linear forwards;
+  will-change: transform;
+}
+
+.runner-shadow-smooth-jump {
+  animation: runner-shadow-smooth-jump 1.32s linear forwards;
+}
+
+.runner-landing-dust-l {
+  animation: runner-landing-dust-l 1.32s linear forwards;
+}
+
+.runner-landing-dust-r {
+  animation: runner-landing-dust-r 1.32s linear forwards;
+}
+
+.runner-shadow-run {
+  animation: runner-shadow-stride 0.28s ease-in-out infinite;
+}
+
+.runner-dust-a {
+  animation: runner-dust-puff 0.56s ease-out infinite;
+}
+
+.runner-dust-b {
+  animation: runner-dust-puff 0.56s ease-out 0.28s infinite;
+}
+
+.runner-victory-body {
+  animation: runner-victory-hop 0.92s ease-in-out infinite;
+  will-change: transform;
+}
+
+.runner-victory-arm-l {
+  transform-origin: 0px 0px;
+  animation: runner-victory-arm-left 0.52s ease-in-out infinite;
+}
+
+.runner-victory-arm-r {
+  transform-origin: 0px 0px;
+  animation: runner-victory-arm-right 0.52s ease-in-out infinite;
+}
+
+.runner-sparkle-1 {
+  animation: runner-sparkle-pop 1.05s ease-out infinite;
+}
+
+.runner-sparkle-2 {
+  animation: runner-sparkle-pop 1.05s ease-out 0.28s infinite;
+}
+
+.runner-sparkle-3 {
+  animation: runner-sparkle-pop 1.05s ease-out 0.56s infinite;
+}
+
+.runner-confetti-l {
+  animation: runner-confetti-left 1.15s ease-out 0.15s infinite;
+}
+
+.runner-confetti-r {
+  animation: runner-confetti-right 1.15s ease-out 0.4s infinite;
+}
+
+.runner-flag-banner {
+  transform-origin: 0px 0px;
+  animation: runner-flag-wave 0.85s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .runner-road-stripes,
+  .runner-torso-run,
+  .runner-ribbon,
+  .runner-leg-front,
+  .runner-leg-back,
+  .runner-shin-front,
+  .runner-shin-back,
+  .runner-arm-front,
+  .runner-arm-back,
+  .runner-forearm-flex,
+  .runner-stone-glide,
+  .runner-smooth-jump-arc,
+  .runner-shadow-smooth-jump,
+  .runner-landing-dust-l,
+  .runner-landing-dust-r,
+  .runner-shadow-run,
+  .runner-dust-a,
+  .runner-dust-b,
+  .runner-victory-body,
+  .runner-victory-arm-l,
+  .runner-victory-arm-r,
+  .runner-sparkle-1,
+  .runner-sparkle-2,
+  .runner-sparkle-3,
+  .runner-confetti-l,
+  .runner-confetti-r,
+  .runner-flag-banner {
+    animation: none !important;
+  }
+}
+
+/* 3D Extruded Glassmorphic Cube Cards for Hero Orbital Axis */
+.cube-3d-stage {
+  transform-style: preserve-3d;
+}
+
+.cube-3d-body {
+  position: relative;
+  transform-style: preserve-3d;
+  border-radius: 1rem;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+}
+
+.cube-3d-glyph {
+  transform: translateZ(10px);
+  filter: drop-shadow(0 4px 6px rgba(2, 12, 32, 0.45));
+}
+
+/* Realistic Bright Polished Optical Glass Studio Cards */
+.crystal-card {
+  --card-rgb: 56, 189, 248;
+  --card-rgb-soft: 125, 211, 252;
+  position: relative;
+  overflow: hidden;
+  contain: layout style paint;
+  border-radius: 1.5rem;
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.99) 0%,
+    rgba(255, 255, 255, 0.93) 48%,
+    rgba(var(--card-rgb-soft), 0.16) 100%
+  );
+  backdrop-filter: blur(16px) saturate(190%) brightness(1.04);
+  -webkit-backdrop-filter: blur(16px) saturate(190%) brightness(1.04);
+  border: 1px solid color-mix(in srgb, rgb(var(--card-rgb)) 30%, rgba(255, 255, 255, 0.96));
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 1),
+    inset 1px 0 0 rgba(255, 255, 255, 0.92),
+    inset 0 -2px 6px rgba(var(--card-rgb), 0.12),
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 8px 20px -6px rgba(15, 23, 42, 0.1),
+    0 14px 30px -10px rgba(var(--card-rgb), 0.22);
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms ease;
+}
+
+.tool-grid-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 225px;
+}
+
+/* Crisp diagonal glass specular reflection (realistic window-light sheen) */
+.crystal-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      132deg,
+      rgba(255, 255, 255, 0.96) 0%,
+      rgba(255, 255, 255, 0.46) 26%,
+      rgba(255, 255, 255, 0.08) 46%,
+      transparent 49%
+    ),
+    radial-gradient(
+      circle at 12% 8%,
+      rgba(255, 255, 255, 0.95) 0%,
+      rgba(var(--card-rgb-soft), 0.12) 40%,
+      transparent 70%
+    );
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Bottom-right internal glass color caustic refraction */
+.crystal-card::after {
+  content: '';
+  position: absolute;
+  bottom: -16px;
+  right: -16px;
+  width: 175px;
+  height: 175px;
+  background: radial-gradient(
+    circle at 86% 86%,
+    rgba(var(--card-rgb), 0.22) 0%,
+    rgba(var(--card-rgb-soft), 0.1) 44%,
+    transparent 74%
+  );
+  pointer-events: none;
+  z-index: 0;
+}
+
+.crystal-card:hover {
+  transform: translate3d(0, -3px, 0);
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 1) 0%,
+    rgba(255, 255, 255, 0.96) 46%,
+    rgba(var(--card-rgb-soft), 0.22) 100%
+  );
+  border-color: color-mix(in srgb, rgb(var(--card-rgb)) 52%, #ffffff);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 1),
+    inset 1px 0 0 rgba(255, 255, 255, 1),
+    inset 0 -3px 10px rgba(var(--card-rgb), 0.16),
+    0 2px 4px rgba(15, 23, 42, 0.08),
+    0 14px 28px -8px rgba(15, 23, 42, 0.14),
+    0 18px 36px -10px rgba(var(--card-rgb), 0.3);
+}
+
+.dark .crystal-card {
+  background: linear-gradient(
+    152deg,
+    rgba(44, 88, 158, 0.64) 0%,
+    rgba(20, 48, 96, 0.76) 52%,
+    rgba(var(--card-rgb), 0.24) 100%
+  );
+  backdrop-filter: blur(18px) saturate(195%) brightness(1.16);
+  -webkit-backdrop-filter: blur(18px) saturate(195%) brightness(1.16);
+  border: 1px solid color-mix(in srgb, rgb(var(--card-rgb-soft)) 48%, rgba(255, 255, 255, 0.34));
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.5),
+    inset 1px 0 0 rgba(255, 255, 255, 0.24),
+    inset 0 -2px 10px rgba(var(--card-rgb-soft), 0.22),
+    0 2px 4px rgba(0, 0, 0, 0.45),
+    0 12px 26px -6px rgba(2, 6, 18, 0.72),
+    0 0 24px -5px rgba(var(--card-rgb), 0.28);
+}
+
+.dark .crystal-card::before {
+  background:
+    linear-gradient(
+      132deg,
+      rgba(255, 255, 255, 0.26) 0%,
+      rgba(255, 255, 255, 0.1) 28%,
+      rgba(var(--card-rgb-soft), 0.06) 46%,
+      transparent 50%
+    ),
+    radial-gradient(
+      circle at 12% 10%,
+      rgba(255, 255, 255, 0.22) 0%,
+      rgba(var(--card-rgb-soft), 0.2) 38%,
+      transparent 72%
+    );
+}
+
+.dark .crystal-card::after {
+  background: radial-gradient(
+    circle at 86% 86%,
+    rgba(var(--card-rgb-soft), 0.26) 0%,
+    rgba(var(--card-rgb), 0.12) 45%,
+    transparent 74%
+  );
+}
+
+.dark .crystal-card:hover {
+  background: linear-gradient(
+    152deg,
+    rgba(56, 106, 186, 0.72) 0%,
+    rgba(25, 58, 114, 0.82) 50%,
+    rgba(var(--card-rgb), 0.3) 100%
+  );
+  border-color: color-mix(in srgb, rgb(var(--card-rgb-soft)) 66%, rgba(255, 255, 255, 0.48));
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.62),
+    inset 1px 0 0 rgba(255, 255, 255, 0.34),
+    inset 0 -3px 12px rgba(var(--card-rgb-soft), 0.28),
+    0 4px 8px rgba(0, 0, 0, 0.52),
+    0 18px 34px -8px rgba(0, 0, 0, 0.82),
+    0 0 34px -4px rgba(var(--card-rgb-soft), 0.4);
+}
+
+.crystal-card-featured {
+  border-color: color-mix(in srgb, rgb(var(--card-rgb)) 44%, #ffffff) !important;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 1),
+    inset 1px 0 0 rgba(255, 255, 255, 0.96),
+    inset 0 -3px 10px rgba(var(--card-rgb), 0.16),
+    0 2px 4px rgba(15, 23, 42, 0.08),
+    0 10px 24px -6px rgba(15, 23, 42, 0.12),
+    0 16px 32px -8px rgba(var(--card-rgb), 0.28);
+}
+
+.crystal-card-featured:hover {
+  border-color: color-mix(in srgb, rgb(var(--card-rgb)) 62%, #ffffff) !important;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 1),
+    inset 1px 0 0 rgba(255, 255, 255, 1),
+    inset 0 -3px 12px rgba(var(--card-rgb), 0.2),
+    0 16px 34px -8px rgba(15, 23, 42, 0.16),
+    0 20px 40px -8px rgba(var(--card-rgb), 0.34);
+}
+
+.dark .crystal-card-featured {
+  border-color: color-mix(in srgb, rgb(var(--card-rgb-soft)) 58%, rgba(255, 255, 255, 0.42)) !important;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.56),
+    inset 1px 0 0 rgba(255, 255, 255, 0.28),
+    inset 0 -3px 12px rgba(var(--card-rgb-soft), 0.26),
+    0 12px 28px -6px rgba(0, 0, 0, 0.76),
+    0 0 30px -4px rgba(var(--card-rgb), 0.34);
+}
+
+.dark .crystal-card-featured:hover {
+  border-color: color-mix(in srgb, rgb(var(--card-rgb-soft)) 74%, rgba(255, 255, 255, 0.54)) !important;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.68),
+    inset 1px 0 0 rgba(255, 255, 255, 0.38),
+    inset 0 -3px 14px rgba(var(--card-rgb-soft), 0.32),
+    0 18px 36px -8px rgba(0, 0, 0, 0.86),
+    0 0 38px -3px rgba(var(--card-rgb-soft), 0.44);
+}
+
+/* Crisp Chamfered Glass Bevel Reflections */
+.crystal-bevel-tl {
+  border-top: 2px solid rgba(255, 255, 255, 1);
+  border-left: 2px solid rgba(255, 255, 255, 0.92);
+  mask-image: radial-gradient(circle at 0% 0%, #000 0%, rgba(0, 0, 0, 0.55) 48%, transparent 76%);
+  -webkit-mask-image: radial-gradient(circle at 0% 0%, #000 0%, rgba(0, 0, 0, 0.55) 48%, transparent 76%);
+}
+
+.crystal-bevel-br {
+  border-bottom: 2px solid rgba(var(--card-rgb), 0.62);
+  border-right: 2px solid rgba(var(--card-rgb), 0.48);
+  mask-image: radial-gradient(circle at 100% 100%, #000 0%, rgba(0, 0, 0, 0.52) 48%, transparent 76%);
+  -webkit-mask-image: radial-gradient(circle at 100% 100%, #000 0%, rgba(0, 0, 0, 0.52) 48%, transparent 76%);
+}
+
+.dark .crystal-bevel-tl {
+  border-top-color: rgba(255, 255, 255, 0.72);
+  border-left-color: rgba(var(--card-rgb-soft), 0.62);
+}
+
+.dark .crystal-bevel-br {
+  border-bottom-color: rgba(var(--card-rgb-soft), 0.74);
+  border-right-color: rgba(var(--card-rgb-soft), 0.58);
+}
+
+/* Luminous Polished Glass Icon Lens */
+.crystal-icon-shell {
+  border-radius: 17px;
+  filter: brightness(1.04) contrast(1.04) saturate(1.1);
+  box-shadow:
+    0 8px 18px -4px rgba(var(--card-rgb), 0.36),
+    0 3px 8px -2px rgba(15, 23, 42, 0.16),
+    0 0 0 1px rgba(255, 255, 255, 0.9),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.85);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms ease;
+}
+
+.group:hover .crystal-icon-shell {
+  transform: translateY(-1px);
+  box-shadow:
+    0 12px 24px -4px rgba(var(--card-rgb), 0.48),
+    0 5px 12px -2px rgba(15, 23, 42, 0.18),
+    0 0 0 1.5px rgba(255, 255, 255, 1),
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.95);
+}
+
+.dark .crystal-icon-shell {
+  filter: brightness(1.08) contrast(1.05) saturate(1.14);
+  box-shadow:
+    0 10px 20px -4px rgba(0, 0, 0, 0.7),
+    0 0 18px -2px rgba(var(--card-rgb-soft), 0.42),
+    0 0 0 1px rgba(255, 255, 255, 0.32),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.5);
+}
+
+.dark .group:hover .crystal-icon-shell {
+  box-shadow:
+    0 12px 26px -4px rgba(0, 0, 0, 0.78),
+    0 0 24px -1px rgba(var(--card-rgb-soft), 0.56),
+    0 0 0 1.5px rgba(255, 255, 255, 0.45),
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.65);
+}
+
+/* Logo-Matched Edge Color Themes */
+.tool-edge-emerald { --card-rgb: 16, 185, 129; --card-rgb-soft: 52, 211, 153; }
+.tool-edge-rose { --card-rgb: 244, 63, 94; --card-rgb-soft: 251, 113, 133; }
+.tool-edge-purple-pink { --card-rgb: 168, 85, 247; --card-rgb-soft: 236, 72, 153; }
+.tool-edge-royal-blue { --card-rgb: 37, 99, 235; --card-rgb-soft: 96, 165, 250; }
+.tool-edge-orange { --card-rgb: 249, 115, 22; --card-rgb-soft: 251, 191, 36; }
+.tool-edge-teal { --card-rgb: 20, 184, 166; --card-rgb-soft: 45, 212, 191; }
+.tool-edge-green { --card-rgb: 22, 163, 74; --card-rgb-soft: 74, 222, 128; }
+.tool-edge-sky { --card-rgb: 14, 165, 233; --card-rgb-soft: 56, 189, 248; }
+.tool-edge-indigo { --card-rgb: 99, 102, 241; --card-rgb-soft: 168, 85, 247; }
+.tool-edge-cyan { --card-rgb: 2, 132, 199; --card-rgb-soft: 56, 189, 248; }
+.tool-edge-blue-indigo { --card-rgb: 37, 99, 235; --card-rgb-soft: 99, 102, 241; }
+.tool-edge-slate { --card-rgb: 71, 85, 105; --card-rgb-soft: 148, 163, 184; }
+.tool-edge-vivid-purple { --card-rgb: 147, 51, 234; --card-rgb-soft: 192, 132, 252; }
+.tool-edge-magenta { --card-rgb: 236, 72, 153; --card-rgb-soft: 244, 114, 182; }
+.tool-edge-color-wheel { --card-rgb: 6, 182, 212; --card-rgb-soft: 139, 92, 246; }

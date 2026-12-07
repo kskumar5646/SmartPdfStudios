@@ -1,0 +1,453 @@
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import fs from 'fs';
+import path from 'path';
+import { defineConfig, type Plugin } from 'vite';
+import { generateSitemapXml } from './src/utilities/sitemapGenerator';
+import { TOOLS } from './src/tools/toolRegistry';
+import { getToolHowToGuide } from './src/tools/toolGuides';
+import { SITE_PAGES, SITE_PAGE_ORDER } from './src/data/sitePages';
+import {
+  DEFAULT_ROBOTS,
+  HOME_DESCRIPTION,
+  HOME_KEYWORDS,
+  HOME_TITLE,
+  NOINDEX_ROBOTS,
+  OG_IMAGE_PATH,
+  SITE_NAME,
+  buildHomeJsonLd,
+  buildSitePageJsonLd,
+  buildSitemapJsonLd,
+  buildToolJsonLd,
+  buildToolSeoDescription,
+  buildToolSeoKeywords,
+  buildToolSeoTitle,
+  getRelatedToolsForSeo,
+  resolveAbsoluteUrl,
+} from './src/utilities/seoMeta';
+
+function escapeHtmlAttr(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function safeJsonLd(data: unknown): string {
+  return JSON.stringify(data).replace(/</g, '\\u003c');
+}
+
+function buildPrerenderedHtml(
+  templateHtml: string,
+  opts: {
+    routePath: string;
+    baseUrl: string;
+    title: string;
+    description: string;
+    keywords?: string;
+    heading: string;
+    bodySummary: string;
+    howToSteps?: string[];
+    relatedLinks?: Array<{ href: string; label: string }>;
+    robots?: string;
+    jsonLd?: Record<string, unknown>;
+  }
+): string {
+  const canonicalUrl = resolveAbsoluteUrl(opts.baseUrl, opts.routePath);
+  const ogImageUrl = resolveAbsoluteUrl(opts.baseUrl, OG_IMAGE_PATH);
+  const safeTitle = escapeHtmlAttr(opts.title);
+  const safeDesc = escapeHtmlAttr(opts.description);
+  const safeKeywords = escapeHtmlAttr(opts.keywords || HOME_KEYWORDS);
+  const safeCanon = escapeHtmlAttr(canonicalUrl);
+  const safeOgImage = escapeHtmlAttr(ogImageUrl);
+  const robotsValue = opts.robots || DEFAULT_ROBOTS;
+  const safeRobots = escapeHtmlAttr(robotsValue);
+  const isNoIndex = robotsValue.toLowerCase().includes('noindex');
+
+  const stepsHtml =
+    opts.howToSteps && opts.howToSteps.length > 0
+      ? `<h2>How to Use ${escapeHtmlAttr(opts.heading)}</h2><ol>${opts.howToSteps
+          .map((step) => `<li>${escapeHtmlAttr(step)}</li>`)
+          .join('')}</ol>`
+      : '';
+
+  const relatedHtml =
+    opts.relatedLinks && opts.relatedLinks.length > 0
+      ? `<nav aria-label="Related tools"><h2>Related Tools</h2><ul>${opts.relatedLinks
+          .map((item) => `<li><a href="${escapeHtmlAttr(item.href)}">${escapeHtmlAttr(item.label)}</a></li>`)
+          .join('')}</ul></nav>`
+      : '';
+
+  const html = templateHtml
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
+    .replace(
+      /<meta\s+name="description"[\s\S]*?content="[^"]*"\s*\/?>/i,
+      `<meta name="description" content="${safeDesc}" />`
+    )
+    .replace(
+      /<meta\s+name="keywords"[\s\S]*?content="[^"]*"\s*\/?>/i,
+      `<meta name="keywords" content="${safeKeywords}" />`
+    )
+    .replace(
+      /<meta\s+name="robots"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="robots" content="${safeRobots}" />`
+    )
+    .replace(
+      /<meta\s+name="googlebot"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="googlebot" content="${safeRobots}" />`
+    )
+    .replace(
+      /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:title" content="${safeTitle}" />`
+    )
+    .replace(
+      /<meta\s+property="og:description"[\s\S]*?content="[^"]*"\s*\/?>/i,
+      `<meta property="og:description" content="${safeDesc}" />`
+    )
+    .replace(
+      /<meta\s+property="og:image"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:image" content="${safeOgImage}" />`
+    )
+    .replace(
+      /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="twitter:title" content="${safeTitle}" />`
+    )
+    .replace(
+      /<meta\s+name="twitter:description"[\s\S]*?content="[^"]*"\s*\/?>/i,
+      `<meta name="twitter:description" content="${safeDesc}" />`
+    )
+    .replace(
+      /<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="twitter:image" content="${safeOgImage}" />`
+    )
+    .replace(
+      /<script(?:\s+id="dynamic-route-jsonld")?\s+type="application\/ld\+json">[\s\S]*?<\/script>/i,
+      isNoIndex
+        ? ''
+        : `<link rel="canonical" href="${safeCanon}" />\n    <meta property="og:url" content="${safeCanon}" />\n    <script id="dynamic-route-jsonld" type="application/ld+json">${safeJsonLd(opts.jsonLd || {})}</script>`
+    )
+    .replace(
+      /<div id="root"><\/div>/i,
+      `<div id="root"></div>\n    <noscript><main style="max-width:760px;margin:2rem auto;padding:1rem;font-family:sans-serif"><h1>${escapeHtmlAttr(opts.heading)}</h1><p>${escapeHtmlAttr(opts.bodySummary)}</p>${stepsHtml}${relatedHtml}<p><a href="/">Back to ${SITE_NAME}</a> · <a href="/sitemap">All ${TOOLS.length} Tools</a></p></main></noscript>`
+    );
+
+  return html;
+}
+
+function resolveRequestOrigin(headers: Record<string, string | string[] | undefined>): string {
+  const rawProto = headers['x-forwarded-proto'];
+  const rawHost = headers['x-forwarded-host'] || headers.host;
+  const proto = Array.isArray(rawProto) ? rawProto[0] : rawProto;
+  const host = Array.isArray(rawHost) ? rawHost[0] : rawHost;
+  if (host) {
+    const scheme = proto
+      ? proto.split(',')[0].trim()
+      : host.startsWith('localhost') || host.startsWith('127.0.0.1')
+      ? 'http'
+      : 'https';
+    return `${scheme}://${host.split(',')[0].trim()}`;
+  }
+  return process.env.APP_URL || process.env.VITE_SITE_URL || 'http://localhost:3000';
+}
+
+function dynamicSitemapPlugin(): Plugin {
+  const serveSitemap = (
+    req: { url?: string; method?: string; headers: Record<string, string | string[] | undefined> },
+    res: { statusCode: number; setHeader: (name: string, value: string) => void; end: (chunk?: string) => void },
+    next: () => void
+  ) => {
+    const requestPath = (req.url || '').split('?')[0];
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      (requestPath === '/sitemap.xml' ||
+        requestPath === '/api/sitemap' ||
+        requestPath === '/api/sitemap.xml')
+    ) {
+      const origin = resolveRequestOrigin(req.headers);
+      const xml = generateSitemapXml(origin);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.end(req.method === 'HEAD' ? '' : xml);
+      return;
+    }
+    next();
+  };
+
+  return {
+    name: 'dynamic-sitemap-xml',
+    enforce: 'post',
+    configureServer(server) {
+      server.middlewares.use(serveSitemap);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(serveSitemap);
+    },
+    generateBundle(_options, bundle) {
+      const envSiteUrl = process.env.VITE_SITE_URL?.trim() || '';
+      const envAppUrl = process.env.APP_URL?.trim() || '';
+      const isInternalDevUrl =
+        /ais-dev-|localhost|127\.0\.0\.1/i.test(envAppUrl);
+      const configuredBase = envSiteUrl || (!isInternalDevUrl ? envAppUrl : '');
+      this.emitFile({
+        type: 'asset',
+        fileName: 'sitemap.xml',
+        source: generateSitemapXml(configuredBase),
+      });
+
+      const indexChunk = bundle['index.html'];
+      const templateHtml =
+        indexChunk && indexChunk.type === 'asset' && typeof indexChunk.source === 'string'
+          ? indexChunk.source
+          : null;
+
+      if (!templateHtml) return;
+
+      // Enrich homepage index.html with canonical URL, absolute OG image, and complete @graph JSON-LD
+      if (indexChunk && indexChunk.type === 'asset') {
+        indexChunk.source = buildPrerenderedHtml(templateHtml, {
+          routePath: '/',
+          baseUrl: configuredBase,
+          title: HOME_TITLE,
+          description: HOME_DESCRIPTION,
+          keywords: HOME_KEYWORDS,
+          heading: `${SITE_NAME} – ${TOOLS.length} Free Browser PDF & Image Tools`,
+          bodySummary: HOME_DESCRIPTION,
+          relatedLinks: TOOLS.slice(0, 12).map((t) => ({
+            href: `/tool/${t.id}`,
+            label: t.name,
+          })),
+          jsonLd: buildHomeJsonLd(configuredBase),
+        });
+      }
+
+      // Pre-render static SEO landing HTML for every tool route (/tool/<id>)
+      for (const tool of TOOLS) {
+        const routePath = `/tool/${tool.id}`;
+        const pageTitle = buildToolSeoTitle(tool.name);
+        const pageDesc = buildToolSeoDescription(tool);
+        const howTo = getToolHowToGuide(tool, 'en');
+        const related = getRelatedToolsForSeo(tool, 6);
+        const html = buildPrerenderedHtml(templateHtml, {
+          routePath,
+          baseUrl: configuredBase,
+          title: pageTitle,
+          description: pageDesc,
+          keywords: buildToolSeoKeywords(tool),
+          heading: tool.name,
+          bodySummary: pageDesc,
+          howToSteps: howTo.steps,
+          relatedLinks: related.map((r) => ({ href: `/tool/${r.id}`, label: r.name })),
+          jsonLd: buildToolJsonLd(tool, configuredBase, 'en'),
+        });
+        this.emitFile({
+          type: 'asset',
+          fileName: `tool/${tool.id}/index.html`,
+          source: html,
+        });
+      }
+
+      // Pre-render static SEO HTML for Trust, Legal & HTML Sitemap routes
+      for (const pageId of SITE_PAGE_ORDER) {
+        const doc = SITE_PAGES[pageId];
+        if (!doc) continue;
+        const routeSlug = doc.slug.replace(/^\/+/, '');
+        const html = buildPrerenderedHtml(templateHtml, {
+          routePath: doc.slug,
+          baseUrl: configuredBase,
+          title: doc.metaTitle,
+          description: doc.metaDescription,
+          heading: doc.title,
+          bodySummary: doc.subtitle || doc.metaDescription,
+          jsonLd: buildSitePageJsonLd(pageId, configuredBase),
+        });
+        this.emitFile({
+          type: 'asset',
+          fileName: `${routeSlug}/index.html`,
+          source: html,
+        });
+      }
+
+      this.emitFile({
+        type: 'asset',
+        fileName: 'sitemap/index.html',
+        source: buildPrerenderedHtml(templateHtml, {
+          routePath: '/sitemap',
+          baseUrl: configuredBase,
+          title: `Sitemap – All ${TOOLS.length} PDF & Image Tools | ${SITE_NAME}`,
+          description: `Complete HTML & XML directory covering all ${TOOLS.length} browser PDF and image tools, Trust pages, and Legal policies for ${SITE_NAME}.`,
+          heading: `${SITE_NAME} Sitemap`,
+          bodySummary: `Browse all ${TOOLS.length} client-side PDF and image tools, About, Contact, and Legal pages.`,
+          relatedLinks: TOOLS.map((t) => ({ href: `/tool/${t.id}`, label: t.name })),
+          robots: DEFAULT_ROBOTS,
+          jsonLd: buildSitemapJsonLd(configuredBase),
+        }),
+      });
+
+      // Pre-render explicit noindex 404.html so non-existent routes are never indexed
+      this.emitFile({
+        type: 'asset',
+        fileName: '404.html',
+        source: buildPrerenderedHtml(templateHtml, {
+          routePath: '/404',
+          baseUrl: configuredBase,
+          title: `Page Not Found | ${SITE_NAME}`,
+          description: `The requested page or temporary file could not be found on ${SITE_NAME}.`,
+          heading: 'Page Not Found',
+          bodySummary: `This page or temporary resource does not exist. Return to ${SITE_NAME} to access our PDF and image tools.`,
+          robots: NOINDEX_ROBOTS,
+        }),
+      });
+    },
+  };
+}
+
+function pdfjsAssetsPlugin(): Plugin {
+  const cmapsDir = path.resolve(__dirname, 'node_modules/pdfjs-dist/cmaps');
+  const standardFontsDir = path.resolve(__dirname, 'node_modules/pdfjs-dist/standard_fonts');
+
+  const servePdfJsAsset = (
+    req: { url?: string; method?: string },
+    res: { statusCode: number; setHeader: (name: string, value: string) => void; end: (chunk?: Uint8Array | string) => void },
+    next: () => void
+  ) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    const requestPath = (req.url || '').split('?')[0];
+    if (requestPath.startsWith('/__sps_download__/') || requestPath === '/__sps_sw_ping__') {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(req.method === 'HEAD' ? '' : 'Virtual download stream not active.');
+      return;
+    }
+    let baseDir: string | null = null;
+    let relName = '';
+    if (requestPath.startsWith('/pdfjs/cmaps/')) {
+      baseDir = cmapsDir;
+      relName = requestPath.slice('/pdfjs/cmaps/'.length);
+    } else if (requestPath.startsWith('/pdfjs/standard_fonts/')) {
+      baseDir = standardFontsDir;
+      relName = requestPath.slice('/pdfjs/standard_fonts/'.length);
+    }
+    if (!baseDir || !relName || relName.includes('..') || relName.includes('/') || relName.includes('\\')) {
+      next();
+      return;
+    }
+    const fullPath = path.join(baseDir, relName);
+    if (!fs.existsSync(fullPath)) {
+      next();
+      return;
+    }
+    const data = fs.readFileSync(fullPath);
+    res.statusCode = 200;
+    const ext = path.extname(relName).toLowerCase();
+    const contentType =
+      ext === '.ttf'
+        ? 'font/ttf'
+        : ext === '.pfb'
+          ? 'application/octet-stream'
+          : ext === '.bcmap'
+            ? 'application/octet-stream'
+            : 'application/octet-stream';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.end(req.method === 'HEAD' ? '' : data);
+  };
+
+  return {
+    name: 'pdfjs-cmaps-and-standard-fonts',
+    configureServer(server) {
+      server.middlewares.use(servePdfJsAsset);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(servePdfJsAsset);
+    },
+    generateBundle() {
+      const emitDir = (srcDir: string, outPrefix: string) => {
+        if (!fs.existsSync(srcDir)) return;
+        for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          const source = fs.readFileSync(path.join(srcDir, entry.name));
+          this.emitFile({
+            type: 'asset',
+            fileName: `${outPrefix}/${entry.name}`,
+            source,
+          });
+        }
+      };
+      emitDir(cmapsDir, 'pdfjs/cmaps');
+      emitDir(standardFontsDir, 'pdfjs/standard_fonts');
+    },
+  };
+}
+
+export default defineConfig(() => {
+  return {
+    plugins: [react(), tailwindcss(), dynamicSitemapPlugin(), pdfjsAssetsPlugin()],
+    resolve: {
+      alias: {
+        '@': path.resolve(__dirname, '.'),
+      },
+    },
+    optimizeDeps: {
+      include: [
+        'pdfjs-dist',
+        'pdf-lib',
+        'jspdf',
+        'jszip',
+        'qrcode',
+        'jsbarcode',
+        'xlsx',
+        'pptxgenjs',
+        'tesseract.js',
+        'qpdf-run',
+      ],
+      exclude: ['@imgly/background-removal', 'onnxruntime-web'],
+    },
+    build: {
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          entryFileNames: 'assets/app-[hash].js',
+          chunkFileNames: 'assets/c-[hash].js',
+          assetFileNames: 'assets/a-[hash][extname]',
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('pdfjs-dist')) return 'v1';
+            if (id.includes('tesseract.js')) return 'v2';
+            if (id.includes('pptxgenjs')) return 'v3';
+            if (id.includes('xlsx')) return 'v4';
+            if (id.includes('html2canvas')) return 'v5';
+            if (id.includes('pdf-lib')) return 'v6';
+            if (id.includes('jspdf')) return 'v7';
+            if (id.includes('jszip')) return 'v8';
+            if (id.includes('qrcode') || id.includes('jsbarcode')) return 'v9';
+            if (id.includes('lucide-react')) return 'v10';
+            if (id.includes('react')) return 'v11';
+          },
+        },
+      },
+    },
+    worker: {
+      rollupOptions: {
+        output: {
+          entryFileNames: 'assets/w-[hash].js',
+          chunkFileNames: 'assets/wc-[hash].js',
+          assetFileNames: 'assets/wa-[hash][extname]',
+        },
+      },
+    },
+    server: {
+      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // Do not modify—file watching is disabled to prevent flickering during agent edits.
+      hmr: process.env.DISABLE_HMR !== 'true',
+      ws: process.env.DISABLE_HMR === 'true' ? false : undefined,
+      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
+      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+  };
+});

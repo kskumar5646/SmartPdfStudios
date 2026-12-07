@@ -1,0 +1,6 @@
+{
+  "name": "Smart PDF Studio",
+  "description": "Edit, merge, split, compress, convert, and sign PDFs & images 100% free in your browser. Zero uploads, private local processing across 80 tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

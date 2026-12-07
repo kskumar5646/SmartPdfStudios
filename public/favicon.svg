@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgNavy" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#062457" />
+      <stop offset="100%" stop-color="#04183a" />
+    </linearGradient>
+    <linearGradient id="backSheet" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#1e40af" stop-opacity="0.5" />
+    </linearGradient>
+    <linearGradient id="rimBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa" />
+      <stop offset="50%" stop-color="#2563eb" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </linearGradient>
+    <linearGradient id="frontSheet3d" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="65%" stop-color="#f1f5f9" />
+      <stop offset="100%" stop-color="#cbd5e1" />
+    </linearGradient>
+    <linearGradient id="curlBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </linearGradient>
+    <linearGradient id="ribbon3d" x1="0%" y1="50%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7" />
+      <stop offset="45%" stop-color="#22d3ee" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="pillRed" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f87171" />
+      <stop offset="35%" stop-color="#ef4444" />
+      <stop offset="100%" stop-color="#b91c1c" />
+    </linearGradient>
+    <filter id="deepShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#020b1c" flood-opacity="0.65" />
+    </filter>
+    <filter id="cyanGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#22d3ee" flood-opacity="0.65" />
+    </filter>
+  </defs>
+
+  <!-- Rounded Squircle Studio Backdrop -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgNavy)" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="2" />
+
+  <!-- Frosted 3D Back Sheet -->
+  <rect x="30" y="20" width="66" height="86" rx="12" fill="url(#backSheet)" stroke="#93c5fd" stroke-opacity="0.4" stroke-width="1.5" transform="rotate(-10 63 63)" />
+
+  <!-- Main 3D Beveled Document -->
+  <g filter="url(#deepShadow)">
+    <path d="M 38 18 L 76 18 L 96 38 L 96 98 A 12 12 0 0 1 84 110 L 38 110 A 12 12 0 0 1 26 98 L 26 30 A 12 12 0 0 1 38 18 Z"
+          fill="url(#rimBlue)" />
+    <path d="M 40 22 L 74 22 L 92 40 L 92 96 A 9 9 0 0 1 83 105 L 40 105 A 9 9 0 0 1 31 96 L 31 31 A 9 9 0 0 1 40 22 Z"
+          fill="url(#frontSheet3d)" />
+
+    <!-- Glossy 3D Curled Blue Folded Corner -->
+    <path d="M 74 18 C 74 32, 78 38, 96 38 L 76 18 Z" fill="url(#curlBlue)" />
+
+    <!-- Translucent Glowing 3D Orbital Ribbon -->
+    <path d="M 14 78 C 36 66, 84 52, 112 36 C 118 42, 115 50, 108 54 C 78 72, 36 82, 16 90 C 11 86, 11 81, 14 78 Z"
+          fill="url(#ribbon3d)" opacity="0.92" filter="url(#cyanGlow)" />
+
+    <!-- 3D Embossed Crimson PDF Badge -->
+    <rect x="32" y="76" width="46" height="24" rx="12" fill="url(#pillRed)" stroke="#fca5a5" stroke-opacity="0.5" stroke-width="1" />
+    <text x="55" y="92.5" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+          font-size="13" font-weight="900" fill="#ffffff" text-anchor="middle" letter-spacing="0.8">PDF</text>
+  </g>
+</svg>

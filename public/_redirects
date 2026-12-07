@@ -1,0 +1,6 @@
+# Cloudflare Pages / Netlify SPA routing fallback
+# Never serve index.html (200 OK) for virtual Service Worker download/ping endpoints!
+/__sps_download__/* /404.html 404
+/__sps_sw_ping__ /404.html 404
+# Static files (/assets/*, /sitemap.xml, /robots.txt, /tool/*/index.html, etc.) are served directly first.
+/* /index.html 200
