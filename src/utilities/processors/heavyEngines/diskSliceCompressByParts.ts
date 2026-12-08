@@ -462,6 +462,33 @@ export async function compressPdfByPartsDiskSlicedEngine(
       options.mode === 'target-size' &&
       typeof options.targetSizeBytes === 'number' &&
       options.targetSizeBytes > 0;
+    const effectiveOrigBytes =
+      selectedPages.length < totalSourcePages
+        ? Math.max(16384, Math.round(file.size * (selectedPages.length / Math.max(1, totalSourcePages))))
+        : file.size;
+    const tier2Quality = options.quality ?? 0.78;
+    const isTier2MaxQuality =
+      options.mode === 'lossless' ||
+      (options.mode === 'smart-hybrid' &&
+        tier2Quality >= 0.85 &&
+        !options.grayscale &&
+        !options.enhanceTextContrast);
+    const isTier2Smallest =
+      options.mode === 'raster-compress' ||
+      (options.mode === 'smart-hybrid' &&
+        tier2Quality <= 0.6 &&
+        !options.grayscale &&
+        !options.enhanceTextContrast);
+    const isTier2Balanced = !hasExplicitTarget && !isTier2MaxQuality && !isTier2Smallest;
+
+    // Enforce global running byte budget for Target Size, Balanced (<50%), and Smallest (20–25%)
+    const globalTargetBytes: number | undefined = hasExplicitTarget
+      ? options.targetSizeBytes
+      : isTier2Smallest
+      ? Math.max(16384, Math.round(effectiveOrigBytes * 0.22))
+      : isTier2Balanced
+      ? Math.max(32768, Math.round(effectiveOrigBytes * 0.45))
+      : undefined;
 
     for (let batchStart = 0; batchStart < totalParts; batchStart += tier2BatchSize) {
       const batchEnd = Math.min(totalParts, batchStart + tier2BatchSize);
@@ -514,18 +541,19 @@ export async function compressPdfByPartsDiskSlicedEngine(
           rawPartBlob = null;
 
           let partTargetSizeBytes: number | undefined;
-          if (hasExplicitTarget && options.targetSizeBytes) {
+          if (globalTargetBytes && globalTargetBytes > 0) {
             const remainingPartsCount = totalParts - batchStart;
+            // Reserve ~3% headroom for final merged xref/trailer/shared-object overhead
             const remainingBudget = Math.max(
               16384 * remainingPartsCount,
-              Math.floor(options.targetSizeBytes * 0.985) - usedCompressedBytes
+              Math.floor(globalTargetBytes * 0.97) - usedCompressedBytes
             );
             if (batchIndices.length === 1 && partIdx === totalParts - 1) {
               partTargetSizeBytes = Math.max(12288, remainingBudget);
             } else {
               const estRemainingOrig = Math.max(
                 rawPartSize * remainingPartsCount,
-                file.size - processedOrigPartBytes
+                effectiveOrigBytes - processedOrigPartBytes
               );
               const byteWeight = Math.max(0.05, Math.min(0.85, rawPartSize / Math.max(1, estRemainingOrig)));
               const pageWeight = partPages.length / Math.max(1, selectedPages.length - totalProcessedPages);
@@ -541,6 +569,7 @@ export async function compressPdfByPartsDiskSlicedEngine(
 
           const partRes = await compressSinglePart(rawPartFile, {
             ...options,
+            mode: partTargetSizeBytes ? 'target-size' : options.mode,
             compressByParts: false,
             partCount: undefined,
             pageRange: undefined,

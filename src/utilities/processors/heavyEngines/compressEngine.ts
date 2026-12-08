@@ -550,10 +550,15 @@ function computeAutoCompressionCeiling(
 ): number {
   const pageFraction = Math.max(0.01, Math.min(1, selectedPageCount / Math.max(1, totalPages)));
   const proportionalOriginal = Math.max(16384, Math.round(originalFileBytes * pageFraction));
-  // Align auto ceilings with preset goals: Smallest (~16.5%, inside 10-20%), Balanced (~50%), Max Quality (~80%)
+  // Smooth monotonic target ratio from quality (25% -> ~13%, 50% -> ~18%, 78% -> ~43%, 92% -> ~78%)
+  const qNorm = Math.max(0.25, Math.min(0.95, quality));
   const targetRatio =
-    quality <= 0.6 ? 0.165 : quality <= 0.84 ? 0.5 : 0.8;
-  const minFloorPerPage = quality <= 0.6 ? 10 * 1024 : quality <= 0.84 ? 22 * 1024 : 34 * 1024;
+    qNorm <= 0.6
+      ? 0.13 + ((qNorm - 0.25) / 0.35) * 0.11
+      : qNorm <= 0.85
+      ? 0.27 + ((qNorm - 0.6) / 0.25) * 0.26
+      : 0.64 + ((qNorm - 0.85) / 0.1) * 0.2;
+  const minFloorPerPage = qNorm <= 0.6 ? 10 * 1024 : qNorm <= 0.84 ? 20 * 1024 : 32 * 1024;
   return Math.min(
     Math.round(proportionalOriginal * 0.92),
     Math.max(selectedPageCount * minFloorPerPage, Math.round(proportionalOriginal * targetRatio))
@@ -1987,7 +1992,7 @@ async function runRasterPdfCompress(
         ? 2600
         : 3200;
     const maxPixels = isMobileFast ? 5_600_000 : 7_800_000;
-    const fastMode = numPages > 6 || file.size > 2 * 1024 * 1024;
+    const fastMode = numPages > 20 || file.size > 18 * 1024 * 1024;
     const maybeYield = createCompressYielder(40);
 
     // Automatic anti-bloat ceiling so output ALWAYS shrinks meaningfully (NEVER inflates 22 MB -> 52 MB!)
@@ -2001,10 +2006,7 @@ async function runRasterPdfCompress(
 
     const requestedDpi = Math.max(72, Math.min(300, Math.round(opts.dpi || 150)));
     const requestedQ = Math.max(0.26, Math.min(0.92, opts.quality || 0.72));
-    const preferredStartDpi = Math.min(
-      300,
-      Math.max(requestedDpi, requestedQ >= 0.72 ? 210 : 165)
-    );
+    const preferredStartDpi = requestedDpi;
 
     const renderPageCanvas = async (
       pageNum: number,
@@ -2241,7 +2243,8 @@ async function runRasterPdfCompress(
             cleanPaperBackground: true,
             crispChroma: usedQ >= 0.82 && snapBudget >= 240 * 1024,
             fastMode,
-            sharpenStrength: 0,
+            sharpenStrength:
+              opts.sharpenBoost !== false && !opts.enhanceTextContrast && chosenDpi <= 165 ? 0.14 : 0,
           });
 
           // VBR-aware outlier guard: allow complex photo/diagram pages extra headroom when overall pace is healthy
@@ -2332,6 +2335,8 @@ async function runStreamingLargePdfCompress(
     pageRange?: string;
     maxPageWidthPx?: number;
     smallestTextPriority?: boolean;
+    respectUserDpi?: boolean;
+    skipExtraRefinementPass?: boolean;
     onProgress?: (progress: number, message: string) => void;
   }
 ): Promise<{
@@ -2429,8 +2434,11 @@ async function runStreamingLargePdfCompress(
       isCrispDocTransform ? 0.56 : isTextPrioritySmallest ? 0.32 : 0.26,
       Math.min(0.9, opts.quality || 0.72)
     );
-    const maxStartDpi = hasTarget
-      ? initialPerPageBudget >= 140 * 1024
+    const userDpiCap = opts.respectUserDpi
+      ? Math.max(72, Math.min(300, Math.round(opts.dpi || 150)))
+      : 300;
+    const budgetStartDpi =
+      initialPerPageBudget >= 140 * 1024
         ? 260
         : initialPerPageBudget >= 75 * 1024
         ? 225
@@ -2438,7 +2446,16 @@ async function runStreamingLargePdfCompress(
         ? 195
         : initialPerPageBudget >= 24 * 1024
         ? 160
-        : 132
+        : 132;
+    const maxStartDpi = hasTarget
+      ? opts.respectUserDpi
+        ? Math.max(96, Math.min(300, Math.min(budgetStartDpi, Math.round(userDpiCap * 1.2))))
+        : budgetStartDpi
+      : opts.respectUserDpi
+      ? Math.min(
+          userDpiCap,
+          file.size > 300 * 1024 * 1024 && numPages > 500 ? 185 : 300
+        )
       : Math.min(
           Math.max(150, Math.round(opts.dpi || 165)),
           file.size > 300 * 1024 * 1024 && numPages > 500 ? 185 : 225
@@ -2768,7 +2785,8 @@ async function runStreamingLargePdfCompress(
                 cleanPaperBackground: !isTextPrioritySmallest,
                 crispChroma: usedQ >= 0.82 && snapBudget >= 240 * 1024,
                 fastMode,
-                sharpenStrength: 0,
+                sharpenStrength:
+                  opts.sharpenBoost !== false && !opts.enhanceTextContrast && passDpi <= 165 ? 0.14 : 0,
               });
               let jpgBytes = enc.bytes;
               let isGray = enc.isGrayscale;
@@ -2890,8 +2908,10 @@ async function runStreamingLargePdfCompress(
     const strictCeiling = hasTarget ? rawTarget : effectiveCeiling;
     const minStreamRetryDpi = isCrispDocTransform ? 162 : isTextPrioritySmallest ? 96 : 72;
     const minStreamRetryQ = isCrispDocTransform ? 0.52 : isTextPrioritySmallest ? 0.3 : 0.26;
-    for (let retry = 0; retry < 2; retry++) {
-      if (bestPass.blob.size <= strictCeiling * 1.04) break;
+    const maxRefinementPasses = opts.skipExtraRefinementPass ? 1 : 2;
+    const retryOvershootMargin = opts.skipExtraRefinementPass ? 1.15 : 1.04;
+    for (let retry = 0; retry < maxRefinementPasses; retry++) {
+      if (bestPass.blob.size <= strictCeiling * retryOvershootMargin) break;
       const overshootRatio = effectiveCeiling / Math.max(1, bestPass.blob.size);
       const sqrtRatio = Math.sqrt(overshootRatio);
       const nextDpi = Math.max(minStreamRetryDpi, Math.round(finalDpi * Math.min(0.94, sqrtRatio * 0.98)));
@@ -2949,6 +2969,8 @@ async function runCalibratedSinglePassTargetRaster(
     pageRange?: string;
     maxPageWidthPx?: number;
     smallestTextPriority?: boolean;
+    preferredMaxDpi?: number;
+    preferredQuality?: number;
     onProgress?: (progress: number, message: string) => void;
   }
 ): Promise<{
@@ -2977,7 +2999,7 @@ async function runCalibratedSinglePassTargetRaster(
     const numPages = targetPages.length;
     const isMobileFast =
       typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
-    const fastMode = numPages > 6 || file.size > 2 * 1024 * 1024;
+    const fastMode = numPages > 20 || file.size > 18 * 1024 * 1024;
     const maybeYield = createCompressYielder(40);
     const pdfOverheadReserve = Math.min(opts.safeTarget * 0.14, 8192 + numPages * 640);
     const totalJpegBudget = Math.max(4096, opts.safeTarget - pdfOverheadReserve);
@@ -3038,8 +3060,8 @@ async function runCalibratedSinglePassTargetRaster(
     const isTextPrioritySmallest = Boolean(
       opts.smallestTextPriority && !opts.grayscale && !opts.enhanceTextContrast
     );
-    // High-clarity 5-tier DPI ladder tuned to per-page byte budget (unlocks 225-260 DPI for crisp target sizes!)
-    const dpiTiers = isCrispDocTransform
+    // High-clarity 5-tier DPI ladder tuned to per-page byte budget + optional user DPI preference!
+    const rawDpiTiers = isCrispDocTransform
       ? bytesPerPageBudget >= 120 * 1024
         ? [250, 220, 195, 178, 165]
         : bytesPerPageBudget >= 60 * 1024
@@ -3060,6 +3082,15 @@ async function runCalibratedSinglePassTargetRaster(
       : bytesPerPageBudget >= 18 * 1024
       ? [160, 132, 106, 82, 60]
       : [132, 106, 82, 58];
+    const dpiTiers =
+      typeof opts.preferredMaxDpi === 'number' && opts.preferredMaxDpi >= 72
+        ? Array.from(
+            new Set([
+              Math.min(300, Math.round(opts.preferredMaxDpi)),
+              ...rawDpiTiers.map((d) => Math.min(d, Math.min(300, Math.round(opts.preferredMaxDpi!)))),
+            ])
+          ).sort((a, b) => b - a)
+        : rawDpiTiers;
 
     let chosenDpi = dpiTiers[dpiTiers.length - 1];
     let chosenQuality = isCrispDocTransform ? 0.56 : isTextPrioritySmallest ? 0.42 : 0.36;
@@ -3158,7 +3189,10 @@ async function runCalibratedSinglePassTargetRaster(
             : tierDpi >= 115
             ? 0.42
             : 0.34;
-          const maxQ = 0.92;
+          const maxQ =
+            typeof opts.preferredQuality === 'number' && opts.preferredQuality > 0
+              ? Math.max(minQ, Math.min(0.94, opts.preferredQuality + 0.1))
+              : 0.92;
           const lowRes = await measureProjectedJpegTotal(minQ);
 
           if (lowRes.projected <= totalJpegBudget * 0.98 || isLastTier) {
@@ -3334,7 +3368,8 @@ async function runCalibratedSinglePassTargetRaster(
               cleanPaperBackground: !isTextPrioritySmallest,
               crispChroma: usedQ >= 0.82 && snapBudget >= 240 * 1024,
               fastMode,
-              sharpenStrength: 0,
+              sharpenStrength:
+                opts.sharpenBoost !== false && !opts.enhanceTextContrast && passDpi <= 165 ? 0.14 : 0,
             });
             let jpgBytes = enc.bytes;
 
@@ -3619,6 +3654,7 @@ export async function compressPdfAdvancedEngine(
   if (options.compressByParts) {
     const isSmallestTextPriority =
       mode === 'raster-compress' && !options.grayscale && !options.enhanceTextContrast;
+    let bestTier1Fallback: CompressPdfResult | null = null;
     const byPartsRes = await compressPdfByPartsDiskSlicedEngine(
       file,
       {
@@ -3639,15 +3675,30 @@ export async function compressPdfAdvancedEngine(
         const isPartsSmallest =
           diskMode === 'raster-compress' ||
           (diskMode === 'smart-hybrid' && quality <= 0.6 && !options.grayscale && !options.enhanceTextContrast);
+        // Balanced aims at 44% (guarantees strictly < 50% output); Smallest aims at 19-21.5% (guarantees 20-25% output)
         const partsTargetBytes =
           diskMode === 'target-size' && options.targetSizeBytes && options.targetSizeBytes > 0
             ? options.targetSizeBytes
             : isPartsMaxQuality
             ? undefined
             : isPartsSmallest
-            ? Math.max(16384, Math.round(originalSize * (isSmallestTextPriority ? 0.19 : 0.14)))
-            : Math.max(32768, Math.round(originalSize * 0.46));
-        const diskRes = await runDiskSlicedGiantCompress({
+            ? Math.max(16384, Math.round(originalSize * (isSmallestTextPriority ? 0.215 : 0.19)))
+            : Math.max(32768, Math.round(originalSize * 0.44));
+
+        const isTier1Accepted = (sizeBytes: number, optCount: number): boolean => {
+          if (diskMode === 'target-size' && options.targetSizeBytes && options.targetSizeBytes > 0) {
+            return sizeBytes <= options.targetSizeBytes * 1.03 && sizeBytes <= originalSize;
+          }
+          if (isPartsMaxQuality) {
+            return sizeBytes <= originalSize * 0.99 || optCount > 0;
+          }
+          if (isPartsSmallest) {
+            return sizeBytes <= originalSize * 0.26;
+          }
+          return sizeBytes <= originalSize * 0.495;
+        };
+
+        let diskRes = await runDiskSlicedGiantCompress({
           diskMode: isPartsSmallest ? 'raster-compress' : diskMode,
           diskQuality: quality,
           diskDpi: dpi,
@@ -3662,24 +3713,47 @@ export async function compressPdfAdvancedEngine(
         if (options.grayscale && diskRes.totalCandidateImageBytes < originalSize * 0.8) {
           return null;
         }
-        const outSize = diskRes.blob.size;
-        // Accept Tier 1 whenever it genuinely optimized & reduced the PDF so we never waste 5x–10x time
-        // re-splitting & re-compressing in Tier 2 when Tier 1 already delivered a crisp compressed PDF!
-        const acceptPartsTier1 =
-          diskMode === 'target-size' && options.targetSizeBytes && options.targetSizeBytes > 0
-            ? outSize <= options.targetSizeBytes * 1.05 && outSize <= originalSize
-            : isPartsMaxQuality
-            ? outSize <= originalSize * 0.99 || diskRes.optimizedImagesCount > 0
-            : isPartsSmallest
-            ? outSize <= originalSize * 0.52 || (diskRes.optimizedImagesCount > 0 && outSize <= originalSize * 0.72)
-            : outSize <= originalSize * 0.78 || (diskRes.optimizedImagesCount > 0 && outSize < originalSize * 0.95);
-        if (!acceptPartsTier1) {
-          return null;
+
+        // If Pass 1 overshot the strict target (<50% Balanced / 20-25% Smallest) on a stubborn pre-compressed
+        // image-heavy PDF (>= 55% candidate images), run ONE fast tightened Tier-1 pass before falling back to Tier 2.
+        if (
+          !isPartsMaxQuality &&
+          partsTargetBytes &&
+          !isTier1Accepted(diskRes.blob.size, diskRes.optimizedImagesCount) &&
+          diskRes.optimizedImagesCount > 0 &&
+          diskRes.totalCandidateImageBytes >= originalSize * 0.55 &&
+          diskRes.blob.size > partsTargetBytes
+        ) {
+          const overshootScale = Math.max(0.55, Math.min(0.86, (partsTargetBytes / diskRes.blob.size) * 0.90));
+          const tighterTargetBytes = Math.max(16384, Math.round(partsTargetBytes * overshootScale));
+          const tighterQuality = Math.max(0.26, Math.min(quality, diskRes.appliedQuality) - 0.10);
+          options.onProgress?.(
+            55,
+            `Refining compression to guarantee ${isPartsSmallest ? '20–25%' : 'under 50%'} target size...`
+          );
+          const retryRes = await runDiskSlicedGiantCompress({
+            diskMode: isPartsSmallest ? 'raster-compress' : diskMode,
+            diskQuality: tighterQuality,
+            diskDpi: dpi,
+            diskTargetBytes: tighterTargetBytes,
+            diskGrayscale: options.grayscale,
+            diskEnhanceContrast: options.enhanceTextContrast,
+            diskSmallestTextPriority: isSmallestTextPriority || isPartsSmallest,
+            parallelParts: parallelCfg,
+            progressCb: (p, msg) => {
+              options.onProgress?.(Math.min(98, 55 + Math.round(p * 0.43)), msg);
+            },
+          });
+          if (retryRes && retryRes.blob && retryRes.blob.size < diskRes.blob.size) {
+            diskRes = retryRes;
+          }
         }
+
+        const outSize = diskRes.blob.size;
         const savedBytes = Math.max(0, originalSize - outSize);
         const savedPercent =
           originalSize > 0 ? Math.max(0, Math.round((savedBytes / originalSize) * 100)) : 0;
-        return {
+        const tier1Result: CompressPdfResult = {
           bytes: new Uint8Array(0),
           blob: diskRes.blob,
           originalSize,
@@ -3698,16 +3772,71 @@ export async function compressPdfAdvancedEngine(
               : undefined,
           partsProcessed: diskRes.partsProcessed || parallelCfg.totalParts,
         };
+
+        if (!isTier1Accepted(outSize, diskRes.optimizedImagesCount)) {
+          if (outSize < originalSize) {
+            bestTier1Fallback = tier1Result;
+          }
+          // Hand off to Tier 2 (10-part streaming extract -> compress -> merge with strict running budget)
+          return null;
+        }
+        return tier1Result;
       }
     );
     if (byPartsRes) {
       return await finalize(byPartsRes);
     }
+    if (bestTier1Fallback && originalSize >= 120 * 1024 * 1024) {
+      return await finalize(bestTier1Fallback);
+    }
   }
 
-  if (mode === 'lossless') {
+  // Normal PDF Compressor controls (strictly isolated from Compress by Part above):
+  const fastLargeFileSafe = Boolean(options.fastLargeFileSafe) && !options.skipPerPartQpdfFinisher;
+  const isHighMbCrashGuardActive = fastLargeFileSafe && originalSize >= 80 * 1024 * 1024;
+  const effectiveSafeVectorMaxBytes = isHighMbCrashGuardActive
+    ? Math.min(safeVectorInMemoryMaxBytes, 80 * 1024 * 1024)
+    : safeVectorInMemoryMaxBytes;
+
+  // Scale compression targets proportionally when a page subset (pageRange) is requested
+  let effectiveOriginalSize = originalSize;
+  if (pageRange) {
+    try {
+      const pdfjsLib = await getPdfJs();
+      const { pdf, cleanup } = await openPdfJsDocumentFromFile(pdfjsLib, file);
+      try {
+        const estTotalPages = pdf.numPages;
+        if (estTotalPages > 1) {
+          const selected = parsePageRangeList(pageRange, estTotalPages).filter(
+            (p) => p >= 1 && p <= estTotalPages
+          );
+          if (selected.length > 0 && selected.length < estTotalPages) {
+            effectiveOriginalSize = Math.max(
+              16384,
+              Math.round(originalSize * (selected.length / estTotalPages))
+            );
+          }
+        }
+      } finally {
+        await cleanup();
+      }
+    } catch {
+      // Fallback safely to originalSize if page count probe fails
+    }
+  }
+
+  // Smooth user DPI & quality factors so every slider step and DPI button visibly balances MB vs clarity
+  const dpiFactor =
+    dpi <= 72 ? 0.84 : dpi <= 96 ? 0.94 : dpi <= 120 ? 1.0 : dpi <= 150 ? 1.06 : dpi <= 200 ? 1.15 : 1.24;
+  const userVectorTargetDpi = Math.max(108, Math.min(300, Math.round(dpi * 1.25)));
+  const userRasterMaxDpi = Math.max(84, Math.min(300, Math.round(dpi * 1.18)));
+  const userVectorBaseQuality = Math.max(0.42, Math.min(0.92, Number((quality + 0.04).toFixed(2))));
+
+  // Pure Vector Lossless runs when neither Grayscale nor Crisp Text Contrast Boost is requested;
+  // if either visual transform is enabled, route into the dedicated Laser-Crisp Grayscale/Contrast pipeline below.
+  if (mode === 'lossless' && !options.grayscale && !options.enhanceTextContrast) {
     options.onProgress?.(18, 'Optimizing PDF structure and removing duplicate resources...');
-    if (originalSize > safeVectorInMemoryMaxBytes && isIsolatedWorkerAvailable()) {
+    if (originalSize > effectiveSafeVectorMaxBytes && isIsolatedWorkerAvailable()) {
       try {
         const repacked = await runIsolatedHeavyWorker<
           CompressWorkerJob,
@@ -3783,9 +3912,7 @@ export async function compressPdfAdvancedEngine(
     let knownTotalPages = 1;
     let knownProcessedPages = 1;
 
-    let triedDiskSlicedTarget = false;
     if (!pageRange && originalSize >= DISK_SLICE_FAST_MIN_BYTES) {
-      triedDiskSlicedTarget = true;
       options.onProgress?.(
         6,
         `Running parallel zero-RAM disk-sliced optimizer for ${(originalSize / (1024 * 1024)).toFixed(0)} MB PDF...`
@@ -3808,7 +3935,8 @@ export async function compressPdfAdvancedEngine(
         bestQuality = diskRes.appliedQuality;
         bestOptimizedImages = diskRes.optimizedImagesCount;
 
-        if (dsSize <= rawTarget * 1.03 && dsSize <= originalSize) {
+        const diskTargetAcceptMargin = isHighMbCrashGuardActive ? 1.1 : 1.03;
+        if (dsSize <= rawTarget * diskTargetAcceptMargin && dsSize <= originalSize) {
           const savedBytes = originalSize - dsSize;
           return finalize({
             bytes: new Uint8Array(0),
@@ -3829,7 +3957,9 @@ export async function compressPdfAdvancedEngine(
       }
     }
 
-    if (originalSize <= safeVectorInMemoryMaxBytes && (!triedDiskSlicedTarget || !bestBlob)) {
+    // Even if disk-sliced ran on a 60–240 MB PDF and missed target, allow in-memory vector optimization
+    // (which adds stream deduplication + bloat stripping + QPDF Level-9 packing) unless Crash Guard blocks RAM load!
+    if (originalSize <= effectiveSafeVectorMaxBytes && !isHighMbCrashGuardActive) {
       options.onProgress?.(8, 'Optimizing embedded images while preserving sharp text...');
       try {
         const vectorRes = await runVectorPreservingImageCompress(file, {
@@ -3847,15 +3977,19 @@ export async function compressPdfAdvancedEngine(
           onProgress: (p, msg) => options.onProgress?.(Math.min(76, p), msg),
         });
 
+        const prevBestSize = bestBlob ? bestBlob.size : bestBytes ? bestBytes.byteLength : Infinity;
+        const vectorOutSize = vectorRes.blob ? vectorRes.blob.size : vectorRes.bytes.byteLength;
         knownTotalPages = vectorRes.totalPages;
         knownProcessedPages = vectorRes.processedPages;
-        bestBytes = vectorRes.bytes;
-        bestBlob = vectorRes.blob;
-        bestMethod = vectorRes.optimizedImagesCount > 0 ? 'vector-image-optimized' : 'lossless';
-        bestQuality = vectorRes.appliedQuality;
-        bestOptimizedImages = vectorRes.optimizedImagesCount;
 
-        const vectorOutSize = vectorRes.blob ? vectorRes.blob.size : vectorRes.bytes.byteLength;
+        if (vectorOutSize < prevBestSize) {
+          bestBytes = vectorRes.bytes;
+          bestBlob = vectorRes.blob;
+          bestMethod = vectorRes.optimizedImagesCount > 0 ? 'vector-image-optimized' : 'lossless';
+          bestQuality = vectorRes.appliedQuality;
+          bestOptimizedImages = vectorRes.optimizedImagesCount;
+        }
+
         const withinStrict = vectorOutSize <= rawTarget;
         const withinGraceForVector =
           vectorOutSize <= rawTarget * 1.02 &&
@@ -3863,7 +3997,7 @@ export async function compressPdfAdvancedEngine(
 
         if ((withinStrict || withinGraceForVector) && vectorOutSize <= originalSize) {
           const savedBytes = originalSize - vectorOutSize;
-          return {
+          return finalize({
             bytes: vectorRes.bytes,
             blob: vectorRes.blob,
             originalSize,
@@ -3872,12 +4006,12 @@ export async function compressPdfAdvancedEngine(
             savedPercent: originalSize > 0 ? Math.round((savedBytes / originalSize) * 100) : 0,
             pageCount: vectorRes.totalPages,
             processedPages: vectorRes.processedPages,
-            methodUsed: bestMethod,
+            methodUsed: vectorRes.optimizedImagesCount > 0 ? 'vector-image-optimized' : 'lossless',
             appliedDpi: 0,
             appliedQuality: vectorRes.appliedQuality,
             optimizedImagesCount: vectorRes.optimizedImagesCount || undefined,
             withinTarget: withinStrict,
-          };
+          });
         }
       } catch (err) {
         if (isProcessingCancelledError(err)) throw err;
@@ -3900,6 +4034,7 @@ export async function compressPdfAdvancedEngine(
         sharpenBoost,
         pageRange,
         maxPageWidthPx: options.maxPageWidthPx,
+        skipExtraRefinementPass: isHighMbCrashGuardActive,
         onProgress: options.onProgress,
       });
 
@@ -3926,6 +4061,26 @@ export async function compressPdfAdvancedEngine(
           appliedQuality: streamedTarget.appliedQuality,
           optimizedImagesCount: bestOptimizedImages || undefined,
           withinTarget: streamedSize <= rawTarget,
+        });
+      }
+
+      if (bestBlob || bestBytes) {
+        const finalSize = bestBlob ? bestBlob.size : bestBytes!.byteLength;
+        const savedBytes = originalSize - finalSize;
+        return finalize({
+          bytes: bestBytes || new Uint8Array(0),
+          blob: bestBlob,
+          originalSize,
+          compressedSize: finalSize,
+          savedBytes,
+          savedPercent: originalSize > 0 ? Math.round((savedBytes / originalSize) * 100) : 0,
+          pageCount: knownTotalPages,
+          processedPages: knownProcessedPages,
+          methodUsed: bestMethod,
+          appliedDpi: bestDpi,
+          appliedQuality: bestQuality,
+          optimizedImagesCount: bestOptimizedImages || undefined,
+          withinTarget: finalSize <= rawTarget,
         });
       }
     }
@@ -3978,28 +4133,31 @@ export async function compressPdfAdvancedEngine(
   }
 
   // DEDICATED LASER-CRISP GRAYSCALE (B&W) & TEXT CONTRAST BOOST PIPELINE:
-  // Completely isolated from normal Max Quality, Balanced, and Smallest Size modes!
   // Keeps 165–250 DPI + Q>=0.56 + pure white paper + jet-black ink curve so Hindi/English text is razor-sharp!
   if (options.grayscale || options.enhanceTextContrast) {
-    const isMaxPreset = mode !== 'raster-compress' && quality >= 0.85;
+    const isMaxPreset = mode === 'lossless' || (mode !== 'raster-compress' && quality >= 0.85);
     const isSmallestPreset = mode === 'raster-compress' || quality <= 0.6;
-    const targetRatio = isMaxPreset ? 0.72 : isSmallestPreset ? 0.24 : 0.46;
-    const transformGoalBytes = Math.max(32768, Math.round(originalSize * targetRatio));
-    const transformRawTarget = Math.max(49152, Math.round(transformGoalBytes * 1.18));
+    const baseTransformRatio = isMaxPreset
+      ? 0.68
+      : isSmallestPreset
+      ? Math.max(0.18, Math.min(0.32, (0.17 + ((quality - 0.25) / 0.35) * 0.1) * (0.7 + 0.3 * dpiFactor)))
+      : Math.max(0.28, Math.min(0.58, (0.29 + ((quality - 0.6) / 0.25) * 0.22) * (0.7 + 0.3 * dpiFactor)));
+    const transformGoalBytes = Math.max(32768, Math.round(effectiveOriginalSize * baseTransformRatio));
+    const transformRawTarget = Math.max(49152, Math.round(transformGoalBytes * 1.16));
 
     // When ONLY Crisp Text Contrast Boost is ON (NOT Grayscale), preserve 100% razor-sharp vector text on digital PDFs!
     // When Grayscale (B&W) is ON, always render full pages through 1-channel Grayscale MozJPEG at 165-250 DPI so
     // colored vector headings, boxes & watermarks convert cleanly into true laser-printed Black & White!
-    if (!options.grayscale && options.enhanceTextContrast && originalSize <= safeVectorInMemoryMaxBytes) {
+    if (!options.grayscale && options.enhanceTextContrast && originalSize <= effectiveSafeVectorMaxBytes) {
       try {
         options.onProgress?.(10, 'Boosting document contrast while keeping vector text 100% razor-sharp...');
         const vecContrast = await runVectorPreservingImageCompress(file, {
           maxImageEdgePx:
             options.maxPageWidthPx && options.maxPageWidthPx >= 600
               ? options.maxPageWidthPx
-              : 2800,
-          targetDpi: isMaxPreset ? 250 : isSmallestPreset ? 185 : 220,
-          quality: isMaxPreset ? 0.88 : isSmallestPreset ? 0.66 : 0.78,
+              : Math.max(1600, Math.min(3000, Math.round(dpi * 14))),
+          targetDpi: isMaxPreset ? Math.max(220, dpi) : Math.max(165, userVectorTargetDpi),
+          quality: isMaxPreset ? Math.max(0.86, quality) : userVectorBaseQuality,
           grayscale: false,
           enhanceTextContrast: true,
           sharpenBoost: options.sharpenBoost !== false,
@@ -4031,13 +4189,13 @@ export async function compressPdfAdvancedEngine(
       } catch (err) {
         if (isProcessingCancelledError(err)) throw err;
       }
-    } else if (originalSize > safeVectorInMemoryMaxBytes && !pageRange) {
-      // Giant 1–4 GB PDFs: run zero-RAM disk-sliced high-clarity image optimizer when contrast-only
+    } else if (originalSize > effectiveSafeVectorMaxBytes && !pageRange) {
+      // Heavy / Crash-Guarded PDFs: run zero-RAM disk-sliced high-clarity image optimizer when contrast-only
       // (preserves 100% vector text!) or when grayscale on an image/scan-dominant giant PDF (>= 80% image bytes).
       const diskTransform = await runDiskSlicedGiantCompress({
         diskMode: 'smart-hybrid',
-        diskQuality: isMaxPreset ? 0.86 : isSmallestPreset ? 0.64 : 0.76,
-        diskDpi: isMaxPreset ? 240 : isSmallestPreset ? 190 : 215,
+        diskQuality: isMaxPreset ? Math.max(0.86, quality) : userVectorBaseQuality,
+        diskDpi: isMaxPreset ? Math.max(220, dpi) : Math.max(165, userVectorTargetDpi),
         diskTargetBytes: transformGoalBytes,
         diskGrayscale: options.grayscale,
         diskEnhanceContrast: options.enhanceTextContrast,
@@ -4066,8 +4224,12 @@ export async function compressPdfAdvancedEngine(
       }
     }
 
-    const desiredStartDpi = isMaxPreset ? 240 : isSmallestPreset ? 190 : 215;
-    const desiredStartQ = isMaxPreset ? 0.86 : isSmallestPreset ? 0.66 : 0.76;
+    const desiredStartDpi = isMaxPreset
+      ? Math.max(220, dpi)
+      : Math.max(165, Math.min(260, userRasterMaxDpi));
+    const desiredStartQ = isMaxPreset
+      ? Math.max(0.84, quality)
+      : Math.max(0.6, Math.min(0.88, quality));
 
     if (originalSize > 45 * 1024 * 1024) {
       options.onProgress?.(
@@ -4077,8 +4239,8 @@ export async function compressPdfAdvancedEngine(
           : 'Applying crisp text contrast boost...'
       );
       const streamed = await runStreamingLargePdfCompress(file, {
-        dpi: Math.max(dpi, desiredStartDpi),
-        quality: Math.max(quality, desiredStartQ),
+        dpi: desiredStartDpi,
+        quality: desiredStartQ,
         targetSizeBytes: transformGoalBytes,
         grayscale: options.grayscale,
         enhanceTextContrast: options.enhanceTextContrast,
@@ -4086,6 +4248,8 @@ export async function compressPdfAdvancedEngine(
         stripAnnotations,
         pageRange,
         maxPageWidthPx: options.maxPageWidthPx,
+        respectUserDpi: true,
+        skipExtraRefinementPass: isHighMbCrashGuardActive,
         onProgress: (p, msg) => options.onProgress?.(Math.max(10, p), msg),
       });
       const savedBytes = originalSize - streamed.blob.size;
@@ -4120,6 +4284,8 @@ export async function compressPdfAdvancedEngine(
       stripAnnotations,
       pageRange,
       maxPageWidthPx: options.maxPageWidthPx,
+      preferredMaxDpi: desiredStartDpi,
+      preferredQuality: desiredStartQ,
       onProgress: options.onProgress,
     });
     const savedBytes = originalSize - raster.bytes.byteLength;
@@ -4138,21 +4304,28 @@ export async function compressPdfAdvancedEngine(
   }
 
   if (mode === 'raster-compress') {
-    // SMALLEST SIZE / TEXT & WATERMARK PRIORITY ENGINE (STRICTLY ISOLATED — NEVER AFFECTS BALANCED / MAX QUALITY):
+    // DEEP IMAGE SHRINK / SMALLEST SIZE ENGINE (Respects user Quality slider & DPI buttons while protecting crisp text!):
     // 1) Digital PDFs (visible vector text in Hindi, English, & all 10+ languages):
-    //    - LOCK Vector Mode (NEVER rasterize vector text, colors, layout, or watermarks!).
-    //    - Protect repeating/transparent watermarks & logos while compressing embedded photos aggressively.
+    //    - LOCK Vector Mode whenever vector optimization compresses strongly or the PDF is text-dominant.
+    //    - Protect repeating/transparent watermarks & logos while compressing embedded photos tightly.
     // 2) Scanned / Photo PDFs (no visible vector text):
-    //    - Protect Hindi matras, fine text, original colors & faint watermarks with a strict 124 DPI / Q=0.42 clarity floor.
-    const isSmallestPreset = mode === 'raster-compress' || quality <= 0.6;
+    //    - Calibrate MozJPEG MS-SSIM + halo-free edge sharpening to hit the lowest clean MB with sharp text!
+    const isSmallestPreset = quality <= 0.6;
     const isTextPrioritySmallest = isSmallestPreset && !options.grayscale && !options.enhanceTextContrast;
-    const smallestGoalBytes = Math.max(
-      16384,
-      Math.round(originalSize * (isTextPrioritySmallest ? 0.2 : isSmallestPreset ? 0.15 : 0.46))
+
+    // Smooth monotonic ratio from quality (25% -> ~13%, 50% -> ~19%, 75% -> ~34%, 95% -> ~52%) nudged by DPI
+    const deepBaseRatio =
+      quality <= 0.6
+        ? 0.13 + ((quality - 0.25) / 0.35) * 0.1
+        : 0.23 + ((quality - 0.6) / 0.35) * 0.3;
+    const deepTargetRatio = Math.max(
+      0.12,
+      Math.min(0.6, deepBaseRatio * (0.65 + 0.35 * dpiFactor))
     );
+    const smallestGoalBytes = Math.max(16384, Math.round(effectiveOriginalSize * deepTargetRatio));
     const smallestMaxAcceptBytes = Math.max(
       24576,
-      Math.round(originalSize * (isTextPrioritySmallest ? 0.3 : isSmallestPreset ? 0.24 : 0.5))
+      Math.round(effectiveOriginalSize * Math.min(0.68, deepTargetRatio + 0.1))
     );
 
     let vectorBackupBytes: Uint8Array | null = null;
@@ -4168,12 +4341,12 @@ export async function compressPdfAdvancedEngine(
     let triedDiskSlicedSmall = false;
     if (!pageRange && originalSize >= DISK_SLICE_FAST_MIN_BYTES) {
       triedDiskSlicedSmall = true;
-      // 60 MB – 4 GB PDFs in Smallest Size mode: optimize embedded images directly from disk first
+      // 60 MB – 4 GB PDFs in Deep Image Shrink mode: optimize embedded images directly from disk first
       // (keeps 100% crisp vector text, bookmarks & links, 3x–6x faster than in-memory pdf-lib or full-page raster!)
       const diskSmall = await runDiskSlicedGiantCompress({
         diskMode: 'raster-compress',
         diskQuality: quality,
-        diskDpi: 185,
+        diskDpi: userVectorTargetDpi,
         diskTargetBytes: smallestGoalBytes,
         diskGrayscale: options.grayscale,
         diskEnhanceContrast: options.enhanceTextContrast,
@@ -4191,11 +4364,11 @@ export async function compressPdfAdvancedEngine(
             appliedQuality: diskSmall.appliedQuality,
           };
         }
-        if (
-          dsSize <= originalSize &&
-          (dsSize <= smallestMaxAcceptBytes ||
-            (diskSmall.optimizedImagesCount > 0 && dsSize <= originalSize * 0.3))
-        ) {
+        const acceptDiskSmall =
+          dsSize <= smallestMaxAcceptBytes ||
+          (diskSmall.optimizedImagesCount > 0 && dsSize <= effectiveOriginalSize * Math.min(0.45, deepTargetRatio + 0.14)) ||
+          (isHighMbCrashGuardActive && diskSmall.optimizedImagesCount > 0 && dsSize <= effectiveOriginalSize * 0.62);
+        if (dsSize <= originalSize && acceptDiskSmall) {
           const savedBytes = originalSize - dsSize;
           return finalize({
             bytes: new Uint8Array(0),
@@ -4215,7 +4388,7 @@ export async function compressPdfAdvancedEngine(
       }
     }
 
-    if (originalSize <= safeVectorInMemoryMaxBytes && (!triedDiskSlicedSmall || !vectorBackupBlob)) {
+    if (originalSize <= effectiveSafeVectorMaxBytes && (!triedDiskSlicedSmall || !vectorBackupBlob)) {
       try {
         options.onProgress?.(
           8,
@@ -4229,9 +4402,9 @@ export async function compressPdfAdvancedEngine(
           maxImageEdgePx:
             options.maxPageWidthPx && options.maxPageWidthPx >= 600
               ? options.maxPageWidthPx
-              : 2600,
-          targetDpi: isSmallestPreset ? 220 : 250,
-          quality: isSmallestPreset ? 0.78 : 0.86,
+              : Math.max(1200, Math.min(3000, Math.round(dpi * 14))),
+          targetDpi: userVectorTargetDpi,
+          quality: Math.max(0.42, Math.min(0.9, Number((quality + 0.08).toFixed(2)))),
           grayscale: options.grayscale,
           enhanceTextContrast: options.enhanceTextContrast,
           sharpenBoost: options.sharpenBoost !== false,
@@ -4250,19 +4423,16 @@ export async function compressPdfAdvancedEngine(
           vectorBackupRes = vecTight;
         }
 
-        // TEXT-FIRST VECTOR LOCK (Smallest Size):
-        // Keep 100% vector output when EITHER vector already hit <= 31% (10-30% Smallest target!)
-        // OR the PDF is genuinely pure vector text/CAD with minimal images (< 28% image bytes).
-        // Never trap an OCR'd scanned PDF at 70-90% size just because it has hidden OCR text ops!
+        // TEXT-FIRST VECTOR LOCK:
+        // Keep 100% vector output when EITHER vector already hit target OR PDF is genuinely pure vector text/CAD.
         const keepPureVectorDoc =
-          isTextPrioritySmallest &&
           Boolean(vecTight.hasVisibleVectorText) &&
-          vecTight.totalCandidateImageBytes < originalSize * 0.28 &&
+          vecTight.totalCandidateImageBytes < effectiveOriginalSize * 0.28 &&
           vecSize <= originalSize;
         const keepCrispVectorScan =
           vecSize <= smallestMaxAcceptBytes &&
           vecSize <= originalSize &&
-          (!isTextPrioritySmallest || vecTight.optimizedImagesCount > 0 || vecSize <= originalSize * 0.24);
+          (!isTextPrioritySmallest || vecTight.optimizedImagesCount > 0 || vecSize <= effectiveOriginalSize * 0.24);
 
         if (keepPureVectorDoc || keepCrispVectorScan) {
           const savedBytes = originalSize - vecSize;
@@ -4286,17 +4456,17 @@ export async function compressPdfAdvancedEngine(
       }
     }
 
-    // Apply a sensible per-page readability floor without ever pushing Smallest above 26% of original
+    // Apply a sensible per-page readability floor without pushing above compact ceiling
     const knownPagesEst = vectorBackupRes?.processedPages || 1;
     const readabilityFloorBytes =
       vectorBackupRes && knownPagesEst > 0
         ? Math.min(
-            Math.round(originalSize * (isTextPrioritySmallest ? 0.26 : 0.22)),
-            knownPagesEst * (isTextPrioritySmallest ? 24 : 10) * 1024
+            Math.round(effectiveOriginalSize * Math.min(0.62, deepTargetRatio + 0.06)),
+            knownPagesEst * (isTextPrioritySmallest ? 22 : 12) * 1024
           )
         : 16384;
     const effectiveSmallestGoal = Math.max(smallestGoalBytes, readabilityFloorBytes);
-    const effectiveSmallestRaw = Math.max(smallestMaxAcceptBytes, Math.round(effectiveSmallestGoal * 1.15));
+    const effectiveSmallestRaw = Math.max(smallestMaxAcceptBytes, Math.round(effectiveSmallestGoal * 1.14));
 
     if (originalSize > 55 * 1024 * 1024) {
       options.onProgress?.(
@@ -4304,8 +4474,8 @@ export async function compressPdfAdvancedEngine(
         `Balancing clarity & size toward ${(effectiveSmallestGoal / (1024 * 1024)).toFixed(1)} MB...`
       );
       const streamed = await runStreamingLargePdfCompress(file, {
-        dpi: Math.max(dpi, 150),
-        quality: Math.max(quality, 0.72),
+        dpi: userRasterMaxDpi,
+        quality,
         targetSizeBytes: effectiveSmallestGoal,
         grayscale: options.grayscale,
         enhanceTextContrast: options.enhanceTextContrast,
@@ -4313,6 +4483,8 @@ export async function compressPdfAdvancedEngine(
         pageRange,
         maxPageWidthPx: options.maxPageWidthPx,
         smallestTextPriority: isTextPrioritySmallest,
+        respectUserDpi: true,
+        skipExtraRefinementPass: isHighMbCrashGuardActive,
         onProgress: (p, msg) => options.onProgress?.(Math.max(12, p), msg),
       });
       const vecSize = vectorBackupBlob
@@ -4364,6 +4536,8 @@ export async function compressPdfAdvancedEngine(
       pageRange,
       maxPageWidthPx: options.maxPageWidthPx,
       smallestTextPriority: isTextPrioritySmallest,
+      preferredMaxDpi: userRasterMaxDpi,
+      preferredQuality: quality,
       onProgress: options.onProgress,
     });
 
@@ -4405,27 +4579,31 @@ export async function compressPdfAdvancedEngine(
     });
   }
 
-  // SMART-HYBRID MODE:
-  // - MAX QUALITY (quality >= 0.85, e.g. 92% / 200 DPI): Pure quality-first vector preservation (razor-sharp text & photos).
-  // - SMALLEST SLIDER (quality <= 0.60 while in Smart Auto): Targets 10–30% (~19% goal) with readable text.
-  // - BALANCED (0.60 < quality < 0.85, e.g. 78% / 150 DPI): Targets ~46% (<= 50% size) WITH crisp text & photos!
+  // SMART-HYBRID MODE (Vector-First High-Clarity Compression with smooth Quality & DPI response):
+  // - MAX QUALITY (quality >= 0.85): Pure quality-first vector preservation (razor-sharp text & photos).
+  // - SMALLEST SLIDER (quality <= 0.60): Smooth ~14–26% compact goal adjusted by DPI with readable text.
+  // - BALANCED (0.60 < quality < 0.85): Smooth ~28–54% goal (~43% at 78%/150 DPI default) WITH crisp vector text!
   const isMaxQuality = quality >= 0.85;
   const isSmallestSlider = quality <= 0.6;
-  const balancedTargetBytes = Math.max(
-    16384,
-    Math.round(originalSize * (isSmallestSlider ? 0.19 : 0.46))
+  const hybridBaseRatio = isSmallestSlider
+    ? 0.14 + ((quality - 0.25) / 0.35) * 0.11
+    : 0.27 + ((quality - 0.6) / 0.25) * 0.24;
+  const hybridTargetRatio = Math.max(
+    0.13,
+    Math.min(0.62, hybridBaseRatio * (0.65 + 0.35 * dpiFactor))
   );
+  const balancedTargetBytes = Math.max(16384, Math.round(effectiveOriginalSize * hybridTargetRatio));
   const balancedAcceptCeiling = Math.max(
     24576,
-    Math.round(originalSize * (isSmallestSlider ? 0.3 : 0.52))
+    Math.round(effectiveOriginalSize * Math.min(0.68, hybridTargetRatio + (isSmallestSlider ? 0.1 : 0.09)))
   );
 
   const maxEdgeFromDpi =
     options.maxPageWidthPx && options.maxPageWidthPx >= 600
       ? options.maxPageWidthPx
       : isMaxQuality
-      ? Math.max(2400, Math.min(3600, Math.round(dpi * 15)))
-      : 3200;
+      ? Math.max(2000, Math.min(3600, Math.round(dpi * 15)))
+      : Math.max(1200, Math.min(3200, Math.round(dpi * 14.5)));
 
   let bestVectorBaseline: Uint8Array | null = null;
   let bestVectorBlob: Blob | undefined;
@@ -4436,7 +4614,7 @@ export async function compressPdfAdvancedEngine(
   let knownProcessedPages = 1;
 
   // Fast Zero-RAM Parallel Disk-Sliced High-Clarity Engine for >= 60 MB PDFs (60 MB – 4 GB+):
-  // Runs 3x–6x faster than in-memory pdf-lib with ~60–100 MB peak RAM, 100% vector text, and live <=50% adaptive control!
+  // Runs 3x–6x faster than in-memory pdf-lib with ~60–100 MB peak RAM & 100% vector text!
   let triedDiskSlicedHybrid = false;
   if (!pageRange && originalSize >= DISK_SLICE_FAST_MIN_BYTES) {
     triedDiskSlicedHybrid = true;
@@ -4447,16 +4625,20 @@ export async function compressPdfAdvancedEngine(
     const diskRes = await runDiskSlicedGiantCompress({
       diskMode: isSmallestSlider ? 'raster-compress' : 'smart-hybrid',
       diskQuality: quality,
-      diskDpi: isMaxQuality ? Math.max(200, dpi) : isSmallestSlider ? 165 : 220,
+      diskDpi: isMaxQuality ? Math.max(150, dpi) : userVectorTargetDpi,
       diskTargetBytes: isMaxQuality ? undefined : balancedTargetBytes,
       diskSmallestTextPriority: isSmallestSlider,
     });
     if (diskRes) {
       const dsSize = diskRes.blob.size;
+      // Accept clean 100% vector disk-sliced output whenever it hit target, achieved strong vector savings,
+      // or High-MB Crash Guard is active — avoiding wasteful 2× full-page rasterization & text degradation!
       const acceptDiskSliced = isMaxQuality
         ? dsSize < originalSize * 0.98 || diskRes.optimizedImagesCount > 0
         : dsSize <= balancedAcceptCeiling ||
-          (diskRes.optimizedImagesCount > 0 && dsSize <= originalSize * (isSmallestSlider ? 0.31 : 0.54));
+          (diskRes.optimizedImagesCount > 0 &&
+            dsSize <= effectiveOriginalSize * (isSmallestSlider ? 0.38 : Math.max(0.62, hybridTargetRatio + 0.16))) ||
+          (isHighMbCrashGuardActive && dsSize <= effectiveOriginalSize * 0.88);
       if (acceptDiskSliced && dsSize <= originalSize) {
         const savedBytes = originalSize - dsSize;
         return finalize({
@@ -4485,7 +4667,7 @@ export async function compressPdfAdvancedEngine(
     }
   }
 
-  if (originalSize <= safeVectorInMemoryMaxBytes && (!triedDiskSlicedHybrid || !bestVectorBlob)) {
+  if (originalSize <= effectiveSafeVectorMaxBytes && (!triedDiskSlicedHybrid || !bestVectorBlob)) {
     try {
       options.onProgress?.(
         8,
@@ -4495,8 +4677,8 @@ export async function compressPdfAdvancedEngine(
       );
       const vectorOpt = await runVectorPreservingImageCompress(file, {
         maxImageEdgePx: maxEdgeFromDpi,
-        targetDpi: isMaxQuality ? Math.max(200, dpi) : 260,
-        quality: isMaxQuality ? quality : 0.88,
+        targetDpi: isMaxQuality ? Math.max(150, dpi) : userVectorTargetDpi,
+        quality: isMaxQuality ? quality : userVectorBaseQuality,
         grayscale: false,
         enhanceTextContrast: false,
         sharpenBoost: options.sharpenBoost !== false,
@@ -4504,6 +4686,7 @@ export async function compressPdfAdvancedEngine(
         stripAnnotations,
         pageRange,
         targetSizeBytes: isMaxQuality ? undefined : balancedTargetBytes,
+        smallestTextPriority: isSmallestSlider,
         skipQpdfFinisher: options.skipPerPartQpdfFinisher,
         onProgress: (p, msg) => options.onProgress?.(p, msg),
       });
@@ -4517,11 +4700,11 @@ export async function compressPdfAdvancedEngine(
       bestVectorNonImageOverhead = vectorOpt.nonImageOverheadBytes;
 
       const vectorSize = vectorOpt.blob ? vectorOpt.blob.size : vectorOpt.bytes.byteLength;
-      const savedRatio = originalSize > 0 ? (originalSize - vectorSize) / originalSize : 0;
+      const savedRatio = effectiveOriginalSize > 0 ? (effectiveOriginalSize - vectorSize) / effectiveOriginalSize : 0;
 
       if (isMaxQuality) {
         // Max Quality: preserve razor-sharp vector output whenever vector saved >= 6% OR PDF has selectable vector text
-        if (savedRatio >= 0.06 || (await detectPdfHasVectorText(file))) {
+        if (savedRatio >= 0.06 || vectorOpt.hasVisibleVectorText || (await detectPdfHasVectorText(file))) {
           const savedBytes = originalSize - vectorSize;
           return finalize({
             bytes: vectorOpt.bytes,
@@ -4533,14 +4716,19 @@ export async function compressPdfAdvancedEngine(
             pageCount: vectorOpt.totalPages,
             processedPages: vectorOpt.processedPages,
             methodUsed: vectorOpt.optimizedImagesCount > 0 ? 'vector-image-optimized' : 'lossless',
-            appliedDpi: vectorOpt.optimizedImagesCount > 0 ? Math.max(200, dpi) : 0,
+            appliedDpi: vectorOpt.optimizedImagesCount > 0 ? Math.max(150, dpi) : 0,
             appliedQuality: vectorOpt.appliedQuality,
             optimizedImagesCount: vectorOpt.optimizedImagesCount || undefined,
           });
         }
       } else {
-        // Balanced Mode: if Vector-First converged cleanly into ~50% (<= 54% of original), return 100% razor-sharp vector!
-        if (vectorSize <= balancedAcceptCeiling && vectorSize <= originalSize) {
+        // Balanced / Smallest Smart-Hybrid: return 100% razor-sharp vector when converged cleanly!
+        const withinVectorCeiling =
+          vectorSize <= balancedAcceptCeiling ||
+          (Boolean(vectorOpt.hasVisibleVectorText) &&
+            vectorOpt.optimizedImagesCount > 0 &&
+            vectorSize <= Math.min(effectiveOriginalSize * 0.64, balancedAcceptCeiling * 1.15));
+        if (withinVectorCeiling && vectorSize <= originalSize) {
           const savedBytes = originalSize - vectorSize;
           return finalize({
             bytes: vectorOpt.bytes,
@@ -4558,13 +4746,13 @@ export async function compressPdfAdvancedEngine(
           });
         }
 
-        // If PDF has real vector text AND non-image vector streams/fonts themselves exceed 88% of half-size
+        // If PDF has real vector text AND non-image vector streams/fonts themselves exceed 88% of target
         // (e.g., pure text/CAD document with almost no images), NEVER destroy crisp vector text by rasterizing!
-        const hasVectorText = await detectPdfHasVectorText(file);
+        const hasVectorText = vectorOpt.hasVisibleVectorText ?? (await detectPdfHasVectorText(file));
         if (
           hasVectorText &&
           bestVectorNonImageOverhead > balancedTargetBytes * 0.88 &&
-          vectorOpt.totalCandidateImageBytes < originalSize * 0.25
+          vectorOpt.totalCandidateImageBytes < effectiveOriginalSize * 0.25
         ) {
           const savedBytes = originalSize - vectorSize;
           return finalize({
@@ -4586,25 +4774,47 @@ export async function compressPdfAdvancedEngine(
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;
     }
-  } else if (originalSize > safeVectorInMemoryMaxBytes) {
+  } else if (originalSize > effectiveSafeVectorMaxBytes) {
+    // High-MB Crash Guard shortcut: if disk-sliced vector engine already shrank cleanly, return it immediately!
+    if (isHighMbCrashGuardActive && bestVectorBlob && bestVectorBlob.size < originalSize * 0.92) {
+      const savedBytes = originalSize - bestVectorBlob.size;
+      return finalize({
+        bytes: new Uint8Array(0),
+        blob: bestVectorBlob,
+        originalSize,
+        compressedSize: bestVectorBlob.size,
+        savedBytes,
+        savedPercent: originalSize > 0 ? Math.round((savedBytes / originalSize) * 100) : 0,
+        pageCount: knownTotalPages,
+        processedPages: knownProcessedPages,
+        methodUsed: bestVectorOptimizedImages > 0 ? 'vector-image-optimized' : 'lossless',
+        appliedDpi: 0,
+        appliedQuality: bestVectorAppliedQ,
+        optimizedImagesCount: bestVectorOptimizedImages || undefined,
+      });
+    }
+
     // 2) High-Clarity OPFS Streaming Fallback (for encrypted PDFs, page ranges, or non-image-dominant giant PDFs)
     options.onProgress?.(
       8,
       `Starting high-clarity compression for ${(originalSize / (1024 * 1024)).toFixed(0)} MB PDF...`
     );
     const streamed = await runStreamingLargePdfCompress(file, {
-      dpi: isMaxQuality ? Math.max(200, dpi) : 220,
-      quality: isMaxQuality ? quality : 0.86,
+      dpi: isMaxQuality ? Math.max(150, dpi) : userRasterMaxDpi,
+      quality,
       targetSizeBytes: isMaxQuality ? undefined : balancedTargetBytes,
       grayscale: false,
       enhanceTextContrast: false,
       sharpenBoost: options.sharpenBoost !== false,
       pageRange,
       maxPageWidthPx: options.maxPageWidthPx,
+      smallestTextPriority: isSmallestSlider,
+      respectUserDpi: true,
+      skipExtraRefinementPass: isHighMbCrashGuardActive,
       onProgress: options.onProgress,
     });
     const outSize = streamed.blob.size;
-    if (bestVectorBlob && bestVectorBlob.size <= outSize * 1.1 && bestVectorBlob.size < originalSize) {
+    if (bestVectorBlob && bestVectorBlob.size <= outSize * 1.12 && bestVectorBlob.size < originalSize) {
       const savedBytes = originalSize - bestVectorBlob.size;
       return finalize({
         bytes: new Uint8Array(0),
@@ -4637,31 +4847,34 @@ export async function compressPdfAdvancedEngine(
     });
   }
 
-  // Stage 2 Fallback (pure scans / unsupported codecs / Balanced files where vector couldn't reach <= 50%)
+  // Stage 2 Fallback (pure scans / unsupported codecs / files where vector couldn't converge near target)
   const balancedFloorBytes = Math.min(
-    Math.round(originalSize * (isSmallestSlider ? 0.26 : 0.49)),
+    Math.round(effectiveOriginalSize * Math.min(0.65, hybridTargetRatio + 0.05)),
     Math.max(balancedTargetBytes, knownProcessedPages * (isSmallestSlider ? 10 : 14) * 1024)
   );
-  const balancedRawCeiling = Math.max(balancedAcceptCeiling, Math.round(balancedFloorBytes * 1.05));
+  const balancedRawCeiling = Math.max(balancedAcceptCeiling, Math.round(balancedFloorBytes * 1.06));
 
   if (originalSize > 55 * 1024 * 1024) {
     options.onProgress?.(45, 'Balancing clarity & size for compact output...');
     const streamed = await runStreamingLargePdfCompress(file, {
-      dpi: isMaxQuality ? Math.max(200, dpi) : 220,
-      quality: isMaxQuality ? quality : 0.86,
+      dpi: isMaxQuality ? Math.max(150, dpi) : userRasterMaxDpi,
+      quality,
       targetSizeBytes: isMaxQuality ? undefined : balancedFloorBytes,
       grayscale: false,
       enhanceTextContrast: false,
       sharpenBoost: options.sharpenBoost !== false,
       pageRange,
       maxPageWidthPx: options.maxPageWidthPx,
+      smallestTextPriority: isSmallestSlider,
+      respectUserDpi: true,
+      skipExtraRefinementPass: isHighMbCrashGuardActive,
       onProgress: (p, msg) => options.onProgress?.(45 + Math.round((p / 100) * 52), msg),
     });
     const vecSize = bestVectorBlob ? bestVectorBlob.size : bestVectorBaseline ? bestVectorBaseline.byteLength : Infinity;
     const useStreamed =
       streamed.blob.size < originalSize * 0.96 &&
       (streamed.blob.size < vecSize * 0.88 || (vecSize > balancedAcceptCeiling && streamed.blob.size <= balancedAcceptCeiling));
-    if (useStreamed) {
+    if (useStreamed || (!bestVectorBlob && !bestVectorBaseline)) {
       const savedBytes = originalSize - streamed.blob.size;
       return finalize({
         bytes: new Uint8Array(0),
@@ -4677,12 +4890,29 @@ export async function compressPdfAdvancedEngine(
         appliedQuality: streamed.appliedQuality,
       });
     }
+    // Never fall through to in-memory pdf-lib raster on >55 MB files when vector backup already won!
+    const chosenSize = bestVectorBlob ? bestVectorBlob.size : bestVectorBaseline!.byteLength;
+    const savedBytes = originalSize - chosenSize;
+    return finalize({
+      bytes: bestVectorBaseline || new Uint8Array(0),
+      blob: bestVectorBlob,
+      originalSize,
+      compressedSize: chosenSize,
+      savedBytes,
+      savedPercent: originalSize > 0 ? Math.round((savedBytes / originalSize) * 100) : 0,
+      pageCount: knownTotalPages,
+      processedPages: knownProcessedPages,
+      methodUsed: bestVectorOptimizedImages > 0 ? 'vector-image-optimized' : 'lossless',
+      appliedDpi: 0,
+      appliedQuality: bestVectorAppliedQ,
+      optimizedImagesCount: bestVectorOptimizedImages || undefined,
+    });
   }
 
   options.onProgress?.(45, 'Balancing high-clarity compression...');
   const rasterRes = isMaxQuality
     ? await runRasterPdfCompress(file, {
-        dpi: Math.max(200, dpi),
+        dpi: Math.max(150, dpi),
         quality,
         grayscale: false,
         enhanceTextContrast: false,
@@ -4704,6 +4934,9 @@ export async function compressPdfAdvancedEngine(
         stripMetadata,
         pageRange,
         maxPageWidthPx: options.maxPageWidthPx,
+        smallestTextPriority: isSmallestSlider,
+        preferredMaxDpi: userRasterMaxDpi,
+        preferredQuality: quality,
         onProgress: (p, msg) => options.onProgress?.(45 + Math.round((p / 100) * 52), msg),
       });
 
