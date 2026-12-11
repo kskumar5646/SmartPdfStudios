@@ -394,3 +394,53 @@ export async function flattenPdfBytesViaCanvas(
   }
   return await outDoc.save({ useObjectStreams: false });
 }
+
+export interface DeviceFormFactorInfo {
+  deviceClass: 'mobile' | 'tablet' | 'desktop';
+  isMobile: boolean;
+  isTablet: boolean;
+  isMobileOrTablet: boolean;
+}
+
+/**
+ * Accurately distinguishes Mobile, Tablet (including iPadOS 13+ Macintosh UA + touch,
+ * Android tablets, Kindle/Silk, and coarse-pointer touch slates) vs Desktop/Laptop.
+ */
+export function detectDeviceFormFactor(): DeviceFormFactorInfo {
+  if (typeof navigator === 'undefined') {
+    return { deviceClass: 'desktop', isMobile: false, isTablet: false, isMobileOrTablet: false };
+  }
+  const ua = navigator.userAgent || '';
+  const uaDataMobile = (navigator as unknown as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile;
+  const maxTouch = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
+
+  const isIpadOs = /Macintosh|Mac OS X/i.test(ua) && maxTouch > 1;
+  const isExplicitTablet =
+    isIpadOs ||
+    /iPad|Tablet|Silk|PlayBook|Kindle/i.test(ua) ||
+    (/Android/i.test(ua) && !/Mobile/i.test(ua));
+  const isExplicitPhone =
+    uaDataMobile === true ||
+    /iPhone|iPod|IEMobile|Opera Mini|BlackBerry|Windows Phone/i.test(ua) ||
+    (/Android/i.test(ua) && /Mobile/i.test(ua)) ||
+    (/Mobile/i.test(ua) && !isExplicitTablet);
+
+  let isCoarseTouchTablet = false;
+  if (!isExplicitPhone && !isExplicitTablet && maxTouch > 1 && typeof window !== 'undefined') {
+    const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+    const fine = window.matchMedia?.('(pointer: fine)')?.matches ?? false;
+    const minDim = Math.min(window.screen?.width || 1920, window.screen?.height || 1080);
+    if (coarse && !fine && minDim <= 1366) {
+      isCoarseTouchTablet = true;
+    }
+  }
+
+  if (isExplicitPhone) {
+    return { deviceClass: 'mobile', isMobile: true, isTablet: false, isMobileOrTablet: true };
+  }
+  if (isExplicitTablet || isCoarseTouchTablet) {
+    return { deviceClass: 'tablet', isMobile: false, isTablet: true, isMobileOrTablet: true };
+  }
+  return { deviceClass: 'desktop', isMobile: false, isTablet: false, isMobileOrTablet: false };
+}
+

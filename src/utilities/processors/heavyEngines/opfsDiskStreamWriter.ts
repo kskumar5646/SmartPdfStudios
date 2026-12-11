@@ -18,7 +18,9 @@
  */
 
 import {
+  getBlobStreamDescriptor,
   isOpfsFileProtected,
+  protectOpfsFileNames,
   registerBlobStreamDescriptor,
   registerOpfsHandleForBlob,
   type BlobStreamSegment,
@@ -146,18 +148,47 @@ export function crc32Update(crc: number, chunk: Uint8Array, offset = 0, length =
 export class SequentialDiskReader {
   private file: File;
   private windowSize: number;
+  private enablePrefetch: boolean;
   private buf: Uint8Array | null = null;
   private bufStart = 0;
   private bufEnd = 0;
+  private nextBufPromise: Promise<{ start: number; buf: Uint8Array } | null> | null = null;
+  private nextBufStart = -1;
+  private disposed = false;
 
-  constructor(file: File, windowSize = SEQ_READAHEAD_BYTES) {
+  constructor(file: File, windowSize = SEQ_READAHEAD_BYTES, enablePrefetch = false) {
     this.file = file;
     this.windowSize = Math.max(1024 * 1024, windowSize);
+    this.enablePrefetch = enablePrefetch;
+  }
+
+  private schedulePrefetch(fromOffset: number): void {
+    if (!this.enablePrefetch || this.disposed) return;
+    if (fromOffset >= this.file.size) return;
+    if (this.nextBufPromise && this.nextBufStart === fromOffset) return;
+
+    const fetchEnd = Math.min(this.file.size, fromOffset + this.windowSize);
+    this.nextBufStart = fromOffset;
+    this.nextBufPromise = this.file
+      .slice(fromOffset, fetchEnd)
+      .arrayBuffer()
+      .then((ab) => {
+        if (this.disposed) return null;
+        return { start: fromOffset, buf: new Uint8Array(ab) };
+      })
+      .catch(() => null);
+  }
+
+  containsRange(start: number, len: number): boolean {
+    if (!this.buf || len <= 0) return false;
+    return start >= this.bufStart && start + len <= this.bufEnd;
   }
 
   /**
    * Returns a Uint8Array view of `[start, start + len)` from `file`.
    * When callers read in ascending disk offset order, ~99% of reads hit RAM in ~0.0002 ms!
+   * When `enablePrefetch` is true, preloads the next window asynchronously in the background
+   * once reads cross 50% of the current window -> eliminates stop-and-go disk refill pauses!
    * NOTE: The returned view may be backed by the internal sliding buffer — consume or copy
    * synchronously before calling `readRange` again.
    */
@@ -171,6 +202,10 @@ export class SequentialDiskReader {
     // Fast path: fully inside current read-ahead window (0 IPC calls, 0 allocations!)
     if (this.buf && safeStart >= this.bufStart && safeEnd <= this.bufEnd) {
       const rel = safeStart - this.bufStart;
+      // Trigger background prefetch of next window once we pass 45% of the current window
+      if (this.enablePrefetch && !this.nextBufPromise && rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 4)) {
+        this.schedulePrefetch(this.bufEnd);
+      }
       return this.buf.subarray(rel, rel + actualLen);
     }
 
@@ -180,21 +215,52 @@ export class SequentialDiskReader {
       return new Uint8Array(ab);
     }
 
+    // Double-buffer hit: if the background-prefetched window covers [safeStart, safeEnd), swap it in with ~0ms wait!
+    if (this.enablePrefetch && this.nextBufPromise && safeStart >= this.nextBufStart && safeStart < this.nextBufStart + this.windowSize) {
+      const prefetched = await this.nextBufPromise;
+      this.nextBufPromise = null;
+      this.nextBufStart = -1;
+      if (prefetched && prefetched.buf.byteLength > 0) {
+        const pStart = prefetched.start;
+        const pEnd = pStart + prefetched.buf.byteLength;
+        if (safeStart >= pStart && safeEnd <= pEnd) {
+          this.buf = prefetched.buf;
+          this.bufStart = pStart;
+          this.bufEnd = pEnd;
+          // Immediately prefetch the following window if already past half, otherwise on mid-window read
+          if (safeStart - pStart >= (this.buf.byteLength >>> 1)) {
+            this.schedulePrefetch(this.bufEnd);
+          }
+          const rel = safeStart - this.bufStart;
+          return this.buf.subarray(rel, rel + actualLen);
+        }
+      }
+    }
+
     // Refill sliding window starting at `safeStart`
+    this.nextBufPromise = null;
+    this.nextBufStart = -1;
     const fetchEnd = Math.min(this.file.size, safeStart + this.windowSize);
     const ab = await this.file.slice(safeStart, fetchEnd).arrayBuffer();
     this.buf = new Uint8Array(ab);
     this.bufStart = safeStart;
     this.bufEnd = safeStart + this.buf.byteLength;
 
+    if (this.enablePrefetch && this.bufEnd < this.file.size) {
+      this.schedulePrefetch(this.bufEnd);
+    }
+
     const clampedLen = Math.min(actualLen, this.buf.byteLength);
     return this.buf.subarray(0, clampedLen);
   }
 
   release(): void {
+    this.disposed = true;
     this.buf = null;
     this.bufStart = 0;
     this.bufEnd = 0;
+    this.nextBufPromise = null;
+    this.nextBufStart = -1;
   }
 }
 
@@ -297,6 +363,113 @@ export async function cleanupOldOpfsOutputs(keepLatest = 1): Promise<void> {
   }
 }
 
+export interface WorkerOpfsDescriptorMeta {
+  totalSize: number;
+  mimeType: string;
+  dirName: string;
+  opfsSegments: Array<{ fileName: string; size: number }>;
+  allOpfs: boolean;
+}
+
+/**
+ * Extracts structured-clone-safe OPFS segment metadata from a Worker-created Blob so the Main Thread
+ * can re-register its `BlobStreamDescriptor`, `FileSystemFileHandle`, and `cleanupOldOpfsOutputs` protection.
+ */
+export function extractWorkerOpfsDescriptorMeta(blob: Blob | null | undefined): WorkerOpfsDescriptorMeta | null {
+  const desc = getBlobStreamDescriptor(blob);
+  if (!desc || !desc.storedInBrowserOpfs) return null;
+  const opfsSegments: Array<{ fileName: string; size: number }> = [];
+  let allOpfs = desc.segments.length > 0;
+  for (const seg of desc.segments) {
+    if (seg.kind === 'opfs' && seg.fileName) {
+      opfsSegments.push({ fileName: seg.fileName, size: seg.size });
+    } else {
+      allOpfs = false;
+    }
+  }
+  if (opfsSegments.length === 0) return null;
+  return {
+    totalSize: desc.totalSize,
+    mimeType: desc.mimeType,
+    dirName: desc.dirName,
+    opfsSegments,
+    allOpfs,
+  };
+}
+
+/**
+ * Re-registers OPFS segment ownership and protection on the Main Thread for a Blob produced inside a Worker.
+ * Guarantees `cleanupOldOpfsOutputs`, downloads, and chained tools treat Worker-built OPFS files identically.
+ */
+export async function rehydrateWorkerOpfsResult(
+  blob: Blob | null | undefined,
+  meta: WorkerOpfsDescriptorMeta | null | undefined,
+  options?: { protectImmediately?: boolean }
+): Promise<Blob | null> {
+  if (!blob) return null;
+  if (!meta || meta.opfsSegments.length === 0) return blob;
+  const fileNames = meta.opfsSegments.map((s) => s.fileName).filter(Boolean);
+  if (fileNames.length === 0) return blob;
+
+  for (const name of fileNames) {
+    if (!createdOpfsFiles.includes(name)) {
+      createdOpfsFiles.push(name);
+    }
+  }
+  if (!options?.protectImmediately) {
+    recentFinishedOpfsBatch = new Set(fileNames);
+  } else {
+    protectOpfsFileNames(fileNames);
+  }
+
+  let effectiveBlob: Blob = blob;
+  try {
+    const dir = await getOpfsCacheDir();
+    if (!dir) return effectiveBlob;
+    const segments: BlobStreamSegment[] = [];
+    const mainThreadFiles: File[] = [];
+    let firstHandle: FileSystemFileHandle | null = null;
+    for (const seg of meta.opfsSegments) {
+      const handle = await dir.getFileHandle(seg.fileName, { create: false });
+      if (!firstHandle) firstHandle = handle;
+      segments.push({ kind: 'opfs', fileName: seg.fileName, handle, size: seg.size });
+      if (meta.allOpfs) {
+        const diskFile = await handle.getFile();
+        mainThreadFiles.push(diskFile);
+      }
+    }
+
+    // Reconstruct a 100% Main-Thread-owned zero-RAM OPFS Blob so terminating the Worker
+    // can NEVER invalidate or corrupt slices/downloads/previews on Chrome/Android/Safari!
+    const mimeType = meta.mimeType || blob.type || 'application/pdf';
+    if (meta.allOpfs && mainThreadFiles.length === segments.length && mainThreadFiles.length > 0) {
+      const mainTotal = mainThreadFiles.reduce((acc, f) => acc + f.size, 0);
+      if (mainTotal > 0 && (meta.totalSize <= 0 || mainTotal === meta.totalSize)) {
+        effectiveBlob =
+          mainThreadFiles.length === 1
+            ? mainThreadFiles[0].slice(0, mainThreadFiles[0].size, mimeType)
+            : new Blob(mainThreadFiles, { type: mimeType });
+      }
+    }
+
+    if (segments.length === 1 && firstHandle && meta.allOpfs) {
+      registerOpfsHandleForBlob(effectiveBlob, firstHandle);
+    }
+    if (meta.allOpfs && segments.length > 0) {
+      registerBlobStreamDescriptor(effectiveBlob, {
+        totalSize: meta.totalSize || effectiveBlob.size,
+        mimeType,
+        dirName: meta.dirName || OPFS_DIR_NAME,
+        segments,
+        storedInBrowserOpfs: true,
+      });
+    }
+  } catch {
+    // Even if handle lookup fails in a restricted context, createdOpfsFiles + protection still guard it
+  }
+  return effectiveBlob;
+}
+
 // ============================================================================
 // Segmented 256 MB Browser OPFS Disk Stream Writer (Supports 10 KB – 8 GB+!)
 // ============================================================================
@@ -322,6 +495,24 @@ export interface OpfsWriterOptions {
   disableOpfs?: boolean;
   /** Track running IEEE CRC32 in real-time so ZIP builders skip re-reading finished Blobs */
   trackCrc32?: boolean;
+  /** Opt-in: use dedicated OPFS SyncAccessHandle Worker (5×–10× faster zero-.crswap writes; auto-falls back if unsupported) */
+  useSyncWorker?: boolean;
+  /** Optional override for max bytes per OPFS segment (e.g. 128 MB on Mobile for 4-6 GB outputs) */
+  segmentMaxBytes?: number;
+  /** Optional override for minimum free OPFS storage headroom required before opening next segment */
+  minHeadroomBytes?: number;
+  /** Optional user-picked OS FileSystemFileHandle (File System Access API) for direct-to-hard-disk streaming (0 OPFS quota, 0 double-copy) */
+  directFileHandle?: FileSystemFileHandle;
+}
+
+let syncAccessWorkerUnsupportedGlobal = false;
+
+interface SyncWorkerReply {
+  id: number;
+  ok: boolean;
+  unsupported?: boolean;
+  writtenBytes?: number;
+  error?: string;
 }
 
 export class OpfsDiskStreamWriter {
@@ -329,13 +520,34 @@ export class OpfsDiskStreamWriter {
   private expectedBytes: number;
   private allowZeroCopyFallback: boolean;
   private trackCrc32: boolean;
+  private readonly segmentMaxBytes: number;
+  private readonly minHeadroomBytes: number;
   private runningCrc32 = 0;
 
   private opfsMode: 'pending' | 'active' | 'disabled' = 'pending';
+  private directFileHandle: FileSystemFileHandle | null = null;
+  private directWritable: FileSystemWritableFileStream | null = null;
+  public savedToDirectFile = false;
   private opfsDir: FileSystemDirectoryHandle | null = null;
   private opfsHandle: FileSystemFileHandle | null = null;
   private opfsFileName = '';
   private writable: FileSystemWritableFileStream | null = null;
+  private useSyncWorker = false;
+  private syncWorker: Worker | null = null;
+  private syncSeq = 0;
+  private syncPending = new Map<
+    number,
+    { resolve: (r: SyncWorkerReply) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private usingSyncHandle = false;
+  private directSyncHandle: {
+    write: (buf: ArrayBufferView | ArrayBuffer, opts?: { at?: number }) => number;
+    flush?: () => void;
+    close: () => void;
+    truncate?: (newSize: number) => void;
+  } | null = null;
+  private directSyncOffset = 0;
+  private inFlightSyncWrite: Promise<void> | null = null;
   private currentSegBytes = 0;
   private segmentCounter = 0;
 
@@ -358,10 +570,24 @@ export class OpfsDiskStreamWriter {
     this.expectedBytes = Math.max(0, options?.expectedBytes || 0);
     this.allowZeroCopyFallback = options?.allowZeroCopyFallback !== false;
     this.trackCrc32 = Boolean(options?.trackCrc32);
+    this.directFileHandle = options?.directFileHandle ?? null;
+    this.segmentMaxBytes =
+      options?.segmentMaxBytes && options.segmentMaxBytes >= 32 * 1024 * 1024
+        ? Math.min(OPFS_SEGMENT_MAX_BYTES, Math.floor(options.segmentMaxBytes))
+        : OPFS_SEGMENT_MAX_BYTES;
+    this.minHeadroomBytes =
+      options?.minHeadroomBytes && options.minHeadroomBytes >= 64 * 1024 * 1024
+        ? Math.floor(options.minHeadroomBytes)
+        : OPFS_MIN_HEADROOM_BYTES;
+    this.useSyncWorker =
+      !this.directFileHandle &&
+      Boolean(options?.useSyncWorker) &&
+      !syncAccessWorkerUnsupportedGlobal &&
+      typeof Worker !== 'undefined';
     if (options?.disableOpfs) {
       this.opfsMode = 'disabled';
     }
-    if (this.expectedBytes >= 64 * 1024 * 1024 && !options?.disableOpfs) {
+    if (this.expectedBytes >= 64 * 1024 * 1024 && !options?.disableOpfs && !this.directFileHandle) {
       requestPersistentStorageBestEffort();
     }
     // Avoid over-allocating 8 MB staging buffer for tiny < 1 MB outputs
@@ -373,6 +599,132 @@ export class OpfsDiskStreamWriter {
           : OPFS_STAGE_BYTES;
     this.stageCap = initialCap;
     this.stageBuf = new Uint8Array(initialCap);
+  }
+
+  /**
+   * Lazily opens the user-selected OS FileSystemFileHandle on first actual write.
+   * If the handle cannot be opened (e.g. worker restriction or OS permission error),
+   * clears `directFileHandle` and falls back seamlessly to standard Browser OPFS!
+   */
+  private async ensureDirectFileWritable(): Promise<boolean> {
+    if (this.directWritable) return true;
+    if (!this.directFileHandle) return false;
+    try {
+      const w = await this.directFileHandle.createWritable();
+      this.directWritable = w;
+      this.opfsMode = 'disabled';
+      return true;
+    } catch {
+      this.directFileHandle = null;
+      this.directWritable = null;
+      return false;
+    }
+  }
+
+  private async writeDirectChunk(bytes: Uint8Array): Promise<void> {
+    if (bytes.byteLength === 0) return;
+    const view =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+        ? bytes
+        : bytes.slice();
+    await this.directWritable!.write(view as unknown as FileSystemWriteChunkType);
+  }
+
+  private ensureSyncWorker(): Worker | null {
+    if (!this.useSyncWorker || syncAccessWorkerUnsupportedGlobal) return null;
+    if (this.syncWorker) return this.syncWorker;
+    try {
+      const w = new Worker(new URL('../../../workers/heavy/opfsSyncWriterWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      w.addEventListener('message', (ev: MessageEvent<SyncWorkerReply>) => {
+        const res = ev.data;
+        if (!res || typeof res.id !== 'number') return;
+        const entry = this.syncPending.get(res.id);
+        if (!entry) return;
+        this.syncPending.delete(res.id);
+        clearTimeout(entry.timer);
+        entry.resolve(res);
+      });
+      w.addEventListener('error', () => {
+        syncAccessWorkerUnsupportedGlobal = true;
+        this.useSyncWorker = false;
+        this.disposeSyncWorker(true);
+      });
+      w.addEventListener('messageerror', () => {
+        syncAccessWorkerUnsupportedGlobal = true;
+        this.useSyncWorker = false;
+        this.disposeSyncWorker(true);
+      });
+      this.syncWorker = w;
+      return w;
+    } catch {
+      syncAccessWorkerUnsupportedGlobal = true;
+      this.useSyncWorker = false;
+      return null;
+    }
+  }
+
+  private callSyncWorker(
+    payload: { cmd: 'open' | 'write' | 'close' | 'abort'; dirName?: string; fileName?: string; buffer?: ArrayBuffer },
+    transfer?: Transferable[]
+  ): Promise<SyncWorkerReply> {
+    const w = this.ensureSyncWorker();
+    if (!w) return Promise.resolve({ id: 0, ok: false, unsupported: true });
+    const id = ++this.syncSeq;
+    const timeoutMs = payload.cmd === 'open' ? 8_000 : 20_000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncPending.delete(id);
+        if (payload.cmd === 'open') {
+          syncAccessWorkerUnsupportedGlobal = true;
+          this.useSyncWorker = false;
+        }
+        this.disposeSyncWorker(payload.cmd === 'open');
+        resolve({
+          id,
+          ok: false,
+          unsupported: payload.cmd === 'open',
+          error: 'OPFS sync worker timeout',
+        });
+      }, timeoutMs);
+      this.syncPending.set(id, { resolve, timer });
+      try {
+        if (transfer && transfer.length > 0) {
+          w.postMessage({ id, ...payload }, transfer);
+        } else {
+          w.postMessage({ id, ...payload });
+        }
+      } catch (err) {
+        this.syncPending.delete(id);
+        clearTimeout(timer);
+        resolve({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
+
+  private disposeSyncWorker(markUnsupported = false): void {
+    const w = this.syncWorker;
+    this.syncWorker = null;
+    this.usingSyncHandle = false;
+    this.inFlightSyncWrite = null;
+    for (const [, entry] of this.syncPending) {
+      clearTimeout(entry.timer);
+      entry.resolve({
+        id: 0,
+        ok: false,
+        unsupported: markUnsupported,
+        error: 'Sync worker disposed',
+      });
+    }
+    this.syncPending.clear();
+    if (w) {
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private pushBlobSegment(blob: Blob): void {
@@ -387,7 +739,7 @@ export class OpfsDiskStreamWriter {
         if (typeof est.quota === 'number' && typeof est.usage === 'number' && est.quota > 0) {
           const avail = est.quota - est.usage;
           // Only stop opening new OPFS segments when remaining browser quota drops below 384 MB
-          if (avail < OPFS_MIN_HEADROOM_BYTES) {
+          if (avail < this.minHeadroomBytes) {
             return false;
           }
         }
@@ -411,10 +763,71 @@ export class OpfsDiskStreamWriter {
 
     try {
       const handle = await this.opfsDir.getFileHandle(fileName, { create: true });
+
+      // Fast path 1 (Dedicated Worker thread): Direct native SyncAccessHandle -> ZERO nested worker IPC & ZERO .crswap!
+      const maybeCreateSync = (
+        handle as unknown as {
+          createSyncAccessHandle?: () => Promise<{
+            write: (buf: ArrayBufferView | ArrayBuffer, opts?: { at?: number }) => number;
+            flush?: () => void;
+            close: () => void;
+            truncate?: (newSize: number) => void;
+          }>;
+        }
+      ).createSyncAccessHandle;
+      if (typeof window === 'undefined' && typeof maybeCreateSync === 'function') {
+        try {
+          const syncH = await maybeCreateSync.call(handle);
+          try {
+            syncH.truncate?.(0);
+          } catch {
+            // ignore
+          }
+          this.opfsHandle = handle;
+          this.opfsFileName = fileName;
+          this.writable = null;
+          this.directSyncHandle = syncH;
+          this.directSyncOffset = 0;
+          this.usingSyncHandle = false;
+          this.inFlightSyncWrite = null;
+          this.currentSegBytes = 0;
+          this.writerOpfsFileNames.push(fileName);
+          createdOpfsFiles.push(fileName);
+          return true;
+        } catch {
+          // Fall through cleanly to Sync Worker / createWritable
+        }
+      }
+
+      // Fast path 2 (Main thread opt-in): Dedicated SyncAccessHandle Worker (5×–10× faster direct native OS writes, 0 .crswap stalls!)
+      if (this.useSyncWorker && !syncAccessWorkerUnsupportedGlobal) {
+        const openRes = await this.callSyncWorker({ cmd: 'open', dirName: OPFS_DIR_NAME, fileName });
+        if (openRes.ok) {
+          this.opfsHandle = handle;
+          this.opfsFileName = fileName;
+          this.writable = null;
+          this.directSyncHandle = null;
+          this.usingSyncHandle = true;
+          this.inFlightSyncWrite = null;
+          this.currentSegBytes = 0;
+          this.writerOpfsFileNames.push(fileName);
+          createdOpfsFiles.push(fileName);
+          return true;
+        }
+        if (openRes.unsupported || !openRes.ok) {
+          if (openRes.unsupported) {
+            syncAccessWorkerUnsupportedGlobal = true;
+          }
+          this.useSyncWorker = false;
+          this.disposeSyncWorker(Boolean(openRes.unsupported));
+        }
+      }
+
       const writable = await handle.createWritable();
       this.opfsHandle = handle;
       this.opfsFileName = fileName;
       this.writable = writable;
+      this.usingSyncHandle = false;
       this.currentSegBytes = 0;
       this.writerOpfsFileNames.push(fileName);
       createdOpfsFiles.push(fileName);
@@ -432,35 +845,87 @@ export class OpfsDiskStreamWriter {
 
   private async sealCurrentOpfsSegment(): Promise<void> {
     const w = this.writable;
+    const directSync = this.directSyncHandle;
+    const wasSync = this.usingSyncHandle;
+    const pendingSync = this.inFlightSyncWrite;
     const h = this.opfsHandle;
     const fileName = this.opfsFileName;
     const expectedSegBytes = this.currentSegBytes;
 
     this.writable = null;
+    this.directSyncHandle = null;
+    this.directSyncOffset = 0;
+    this.usingSyncHandle = false;
+    this.inFlightSyncWrite = null;
     this.opfsHandle = null;
     this.opfsFileName = '';
     this.currentSegBytes = 0;
 
-    if (!w || !h) return;
+    if ((!w && !directSync && !wasSync) || !h) return;
 
-    if (expectedSegBytes === 0) {
+    if (directSync) {
       try {
-        await w.abort();
-      } catch {
-        // ignore
-      }
-      if (fileName) {
-        openOpfsFileNames.delete(fileName);
+        if (expectedSegBytes > 0) {
+          directSync.flush?.();
+        }
+      } finally {
         try {
-          if (this.opfsDir) await this.opfsDir.removeEntry(fileName);
+          directSync.close();
         } catch {
           // ignore
         }
       }
-      return;
+      if (expectedSegBytes === 0) {
+        if (fileName) {
+          openOpfsFileNames.delete(fileName);
+          try {
+            if (this.opfsDir) await this.opfsDir.removeEntry(fileName);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+    } else if (wasSync) {
+      if (pendingSync) {
+        await pendingSync;
+      }
+      if (expectedSegBytes === 0) {
+        await this.callSyncWorker({ cmd: 'abort' });
+        if (fileName) {
+          openOpfsFileNames.delete(fileName);
+          try {
+            if (this.opfsDir) await this.opfsDir.removeEntry(fileName);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      const closeRes = await this.callSyncWorker({ cmd: 'close' });
+      if (!closeRes.ok) {
+        throw new Error(closeRes.error || 'Failed to finalize OPFS sync segment.');
+      }
+    } else if (w) {
+      if (expectedSegBytes === 0) {
+        try {
+          await w.abort();
+        } catch {
+          // ignore
+        }
+        if (fileName) {
+          openOpfsFileNames.delete(fileName);
+          try {
+            if (this.opfsDir) await this.opfsDir.removeEntry(fileName);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      await w.close();
     }
 
-    await w.close();
     const diskFile = await h.getFile();
     if (diskFile.size !== expectedSegBytes) {
       throw new Error(
@@ -494,12 +959,13 @@ export class OpfsDiskStreamWriter {
         ? bytes
         : bytes.slice();
 
-    // Rotate to a clean new 256 MB OPFS segment before crossing segment cap
-    if (this.writable && this.currentSegBytes > 0 && this.currentSegBytes + view.byteLength > OPFS_SEGMENT_MAX_BYTES) {
+    // Rotate to a clean new OPFS segment before crossing segment cap
+    const hasOpenSeg = Boolean(this.writable || this.directSyncHandle || this.usingSyncHandle);
+    if (hasOpenSeg && this.currentSegBytes > 0 && this.currentSegBytes + view.byteLength > this.segmentMaxBytes) {
       await this.sealCurrentOpfsSegment();
     }
 
-    if (!this.writable) {
+    if (!this.writable && !this.directSyncHandle && !this.usingSyncHandle) {
       const opened = await this.openNextOpfsSegment();
       if (!opened) {
         // Seamless quota-safe fallback: keep all earlier verified OPFS segments & append remaining as Blobs
@@ -507,6 +973,45 @@ export class OpfsDiskStreamWriter {
         this.pushBlobSegment(new Blob([view as unknown as BlobPart]));
         return;
       }
+    }
+
+    if (this.directSyncHandle) {
+      const written = this.directSyncHandle.write(view, { at: this.directSyncOffset });
+      if (written !== view.byteLength) {
+        throw new Error(`OPFS direct sync short write (${written}/${view.byteLength} bytes).`);
+      }
+      this.directSyncOffset += written;
+      this.currentSegBytes += written;
+      return;
+    }
+
+    if (this.usingSyncHandle) {
+      // Wait for at most 1 previous overlapped background write to finish (strictly bounded 1-buffer double-buffering!)
+      if (this.inFlightSyncWrite) {
+        try {
+          await this.inFlightSyncWrite;
+          this.inFlightSyncWrite = null;
+        } catch (syncErr) {
+          this.inFlightSyncWrite = null;
+          // If the background sync write failed/timed out, gracefully disable sync worker & recover cleanly
+          this.useSyncWorker = false;
+          this.disposeSyncWorker();
+          this.opfsMode = 'disabled';
+          throw syncErr;
+        }
+      }
+      const byteLen = view.byteLength;
+      const sendBuf = view.buffer as ArrayBuffer;
+      const writePromise = this.callSyncWorker({ cmd: 'write', buffer: sendBuf }, [sendBuf]).then((res) => {
+        if (!res.ok) {
+          throw new Error(res.error || 'OPFS sync write failed');
+        }
+      });
+      this.currentSegBytes += byteLen;
+      this.inFlightSyncWrite = writePromise;
+      // Attach immediate error catcher so unhandled rejections never occur before next await
+      writePromise.catch(() => {});
+      return;
     }
 
     try {
@@ -567,8 +1072,10 @@ export class OpfsDiskStreamWriter {
       }
       this.opfsDir = dir;
 
-      // Clean up stale old OPFS files while keeping all protected/open segments safe
-      await cleanupOldOpfsOutputs(2);
+      // Clean up stale old OPFS files on main thread only (workers share the same OPFS dir with main-thread & sibling writers!)
+      if (typeof window !== 'undefined') {
+        await cleanupOldOpfsOutputs(2);
+      }
 
       const opened = await this.openNextOpfsSegment();
       if (!opened) {
@@ -593,6 +1100,7 @@ export class OpfsDiskStreamWriter {
       // Restore pre-spill segments untouched and clean up every OPFS file created during failed activation
       const badWritable = this.writable;
       this.writable = null;
+      this.disposeSyncWorker();
       this.opfsHandle = null;
       this.opfsFileName = '';
       this.currentSegBytes = 0;
@@ -636,6 +1144,11 @@ export class OpfsDiskStreamWriter {
     const slice = this.stageBuf.slice(0, len);
     this.stagePos = 0;
 
+    if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
+      await this.writeDirectChunk(slice);
+      return;
+    }
+
     if (this.opfsMode === 'pending' && (this.expectedBytes >= AUTO_SPILL_BYTES || this.byteCursor >= AUTO_SPILL_BYTES)) {
       await this.tryActivateOpfs();
     }
@@ -655,14 +1168,20 @@ export class OpfsDiskStreamWriter {
     }
     this.byteCursor += len;
 
-    if (this.opfsMode === 'pending' && (this.expectedBytes >= AUTO_SPILL_BYTES || this.byteCursor >= AUTO_SPILL_BYTES)) {
+    if (
+      !this.directFileHandle &&
+      this.opfsMode === 'pending' &&
+      (this.expectedBytes >= AUTO_SPILL_BYTES || this.byteCursor >= AUTO_SPILL_BYTES)
+    ) {
       await this.flushStage();
       await this.tryActivateOpfs();
     }
 
     if (len >= this.stageCap) {
       await this.flushStage();
-      if (this.opfsMode === 'active') {
+      if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
+        await this.writeDirectChunk(bytes);
+      } else if (this.opfsMode === 'active') {
         await this.enqueueOpfsWrite(bytes.slice());
       } else {
         this.pushBlobSegment(new Blob([bytes.slice() as unknown as BlobPart]));
@@ -724,6 +1243,7 @@ export class OpfsDiskStreamWriter {
     if (actualLen <= 0) return;
 
     const preferZeroCopy =
+      !this.directFileHandle &&
       this.opfsMode === 'disabled' &&
       this.allowZeroCopyFallback &&
       !this.trackCrc32 &&
@@ -735,6 +1255,29 @@ export class OpfsDiskStreamWriter {
         : new Uint8Array(await file.slice(safeStart, safeEnd).arrayBuffer());
       await this.writeBytes(chunk);
       onSliceProgress?.(actualLen, actualLen);
+      return;
+    }
+
+    if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
+      await this.flushStage();
+      let written = 0;
+      for (let pos = safeStart; pos < safeEnd; pos += OPFS_STAGE_BYTES) {
+        const end = Math.min(safeEnd, pos + OPFS_STAGE_BYTES);
+        const step = end - pos;
+        const bytes = seqReader
+          ? (await seqReader.readRange(pos, step)).slice()
+          : new Uint8Array(await file.slice(pos, end).arrayBuffer());
+        if (this.trackCrc32) {
+          this.runningCrc32 = crc32Update(this.runningCrc32, bytes);
+        }
+        await this.writeDirectChunk(bytes);
+        written += step;
+        this.byteCursor += step;
+        if (onSliceProgress && (written % (OPFS_STAGE_BYTES * 2) === 0 || written >= actualLen)) {
+          onSliceProgress(written, actualLen);
+        }
+        await this.yieldIfNeeded();
+      }
       return;
     }
 
@@ -823,7 +1366,10 @@ export class OpfsDiskStreamWriter {
   async writeBlob(blob: Blob, onBlobProgress?: (written: number, total: number) => void): Promise<void> {
     if (!blob || blob.size === 0) return;
 
-    if (blob.size < this.stageCap && (this.opfsMode !== 'disabled' || this.trackCrc32 || blob.size < 256 * 1024)) {
+    if (
+      blob.size < this.stageCap &&
+      (Boolean(this.directFileHandle) || this.opfsMode !== 'disabled' || this.trackCrc32 || blob.size < 256 * 1024)
+    ) {
       const bytes = new Uint8Array(await blob.arrayBuffer());
       await this.writeBytes(bytes);
       onBlobProgress?.(blob.size, blob.size);
@@ -831,6 +1377,25 @@ export class OpfsDiskStreamWriter {
     }
 
     await this.flushStage();
+
+    if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
+      let written = 0;
+      for (let off = 0; off < blob.size; off += OPFS_STAGE_BYTES) {
+        const end = Math.min(blob.size, off + OPFS_STAGE_BYTES);
+        const bytes = new Uint8Array(await blob.slice(off, end).arrayBuffer());
+        if (this.trackCrc32) {
+          this.runningCrc32 = crc32Update(this.runningCrc32, bytes);
+        }
+        await this.writeDirectChunk(bytes);
+        written += end - off;
+        this.byteCursor += end - off;
+        if (onBlobProgress && (written % (OPFS_STAGE_BYTES * 2) === 0 || written >= blob.size)) {
+          onBlobProgress(written, blob.size);
+        }
+        await this.yieldIfNeeded();
+      }
+      return;
+    }
 
     if (
       this.opfsMode === 'pending' &&
@@ -888,7 +1453,34 @@ export class OpfsDiskStreamWriter {
       throw new Error('OpfsDiskStreamWriter already finalized.');
     }
     await this.flushStage();
+
+    if (this.directWritable) {
+      const dw = this.directWritable;
+      const dh = this.directFileHandle;
+      this.directWritable = null;
+      await dw.close();
+      this.savedToDirectFile = true;
+      this.closed = true;
+      this.stageBuf = new Uint8Array(0);
+      this.completedSegments = [];
+      let directBlob: Blob;
+      try {
+        const diskFile = dh ? await dh.getFile() : null;
+        directBlob =
+          diskFile && diskFile.size > 0
+            ? diskFile.slice(0, diskFile.size, mimeType)
+            : new Blob([], { type: mimeType });
+      } catch {
+        directBlob = new Blob([], { type: mimeType });
+      }
+      if (this.trackCrc32) {
+        blobCrc32Cache.set(directBlob, this.runningCrc32 >>> 0);
+      }
+      return directBlob;
+    }
+
     await this.sealCurrentOpfsSegment();
+    this.disposeSyncWorker();
     this.closed = true;
     this.stageBuf = new Uint8Array(0);
 
@@ -952,6 +1544,23 @@ export class OpfsDiskStreamWriter {
     this.stageBuf = new Uint8Array(0);
     this.completedSegments = [];
     try {
+      if (this.directWritable) {
+        const dw = this.directWritable;
+        this.directWritable = null;
+        await dw.abort();
+      }
+      if (this.directSyncHandle) {
+        try {
+          this.directSyncHandle.close();
+        } catch {
+          // ignore
+        }
+        this.directSyncHandle = null;
+        this.directSyncOffset = 0;
+      }
+      if (this.usingSyncHandle) {
+        await this.callSyncWorker({ cmd: 'abort' });
+      }
       if (this.writable) {
         await this.writable.abort();
         this.writable = null;
@@ -959,6 +1568,7 @@ export class OpfsDiskStreamWriter {
     } catch {
       // ignore
     }
+    this.disposeSyncWorker();
     this.opfsHandle = null;
     this.opfsFileName = '';
     this.currentSegBytes = 0;

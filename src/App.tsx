@@ -41,13 +41,59 @@ import {
   buildToolSeoTitle,
 } from './utilities/seoMeta';
 
-const ToolWorkspace = React.lazy(() =>
+const CHUNK_RELOAD_GUARD_KEY = 'smart_pdf_chunk_reload_at';
+
+function isDynamicImportFetchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Loading chunk/i.test(
+    msg
+  );
+}
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    const retryDelaysMs = [250, 650, 1300];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      try {
+        return await factory();
+      } catch (err) {
+        lastError = err;
+        if (!isDynamicImportFetchError(err)) {
+          throw err;
+        }
+        if (attempt < retryDelaysMs.length) {
+          await new Promise<void>((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+        }
+      }
+    }
+
+    // All retries failed due to stale bundle/server restart: perform at most one guarded reload per 15s
+    try {
+      const now = Date.now();
+      const prevReload = Number(sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) || '0');
+      if (!Number.isFinite(prevReload) || now - prevReload > 15_000) {
+        sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(now));
+        window.location.reload();
+        return await new Promise<{ default: T }>(() => {});
+      }
+    } catch {
+      // Ignore storage/reload restrictions and fall through to ErrorBoundary
+    }
+
+    throw lastError;
+  });
+}
+
+const ToolWorkspace = lazyWithRetry(() =>
   import('./components/ToolWorkspace').then((m) => ({ default: m.ToolWorkspace }))
 );
-const SmartToolsWorkspace = React.lazy(() =>
+const SmartToolsWorkspace = lazyWithRetry(() =>
   import('./components/SmartToolsWorkspace').then((m) => ({ default: m.SmartToolsWorkspace }))
 );
-const CommandPalette = React.lazy(() =>
+const CommandPalette = lazyWithRetry(() =>
   import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
 );
 
@@ -59,10 +105,10 @@ const SMART_TOOL_ID_SET = new Set([
   'pdf-privacy-sanitizer',
   'spot-diff-pdf',
 ]);
-const SitePageView = React.lazy(() =>
+const SitePageView = lazyWithRetry(() =>
   import('./components/SitePageView').then((m) => ({ default: m.SitePageView }))
 );
-const SitemapView = React.lazy(() =>
+const SitemapView = lazyWithRetry(() =>
   import('./components/SitemapView').then((m) => ({ default: m.SitemapView }))
 );
 

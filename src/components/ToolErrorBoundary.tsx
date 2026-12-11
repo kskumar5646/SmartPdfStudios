@@ -11,6 +11,7 @@ interface ToolErrorBoundaryProps {
 
 interface ToolErrorBoundaryState {
   hasError: boolean;
+  isChunkError: boolean;
 }
 
 const ERROR_UI_TEXT: Record<SupportedLanguage, { title: string; desc: string; retry: string; home: string }> = {
@@ -82,16 +83,21 @@ export class ToolErrorBoundary extends React.Component<
 > {
   constructor(props: ToolErrorBoundaryProps) {
     super(props);
-    this.state = { hasError: false };
+    this.state = { hasError: false, isChunkError: false };
   }
 
-  static getDerivedStateFromError(): ToolErrorBoundaryState {
-    return { hasError: true };
+  static getDerivedStateFromError(error: unknown): ToolErrorBoundaryState {
+    const msg = error instanceof Error ? error.message : String(error || '');
+    const isChunkError =
+      /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Loading chunk/i.test(
+        msg
+      );
+    return { hasError: true, isChunkError };
   }
 
   componentDidUpdate(prevProps: ToolErrorBoundaryProps) {
     if (prevProps.toolId !== this.props.toolId && this.state.hasError) {
-      this.setState({ hasError: false });
+      this.setState({ hasError: false, isChunkError: false });
     }
   }
 
@@ -111,7 +117,13 @@ export class ToolErrorBoundary extends React.Component<
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               <button
                 type="button"
-                onClick={() => this.setState({ hasError: false })}
+                onClick={() => {
+                  if (this.state.isChunkError) {
+                    window.location.reload();
+                    return;
+                  }
+                  this.setState({ hasError: false, isChunkError: false });
+                }}
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] text-white text-sm font-bold transition cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />

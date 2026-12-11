@@ -12,7 +12,6 @@ import {
   cleanupPdfJsPage,
   clampCanvasScale,
   openPdfJsDocumentFromFile,
-  drawOfficialStampImprint,
 } from '../shared';
 import {
   canUseQpdfWasmForBytes,
@@ -30,6 +29,7 @@ import { isIsolatedWorkerAvailable, runIsolatedHeavyWorker } from './workerRegis
 import { signPdfDiskSlicedEngine } from './diskSlicePdfOverlay';
 import { DiskSliceEncryptedPdfError } from './diskSlicePdfSplitter';
 import { unlockPdfDiskSlicedEngine } from './diskSlicePdfUnlock';
+import { computeRealisticSignatureSize, renderUnifiedSignaturePng } from './signatureArtwork';
 import type { SignPdfWorkerJob } from '../../../workers/heavy/signPdfWorker';
 
 export interface SignPdfOptions {
@@ -72,238 +72,30 @@ function createSignWorker(): Worker {
 async function renderSignatureStampPng(
   options: SignPdfOptions
 ): Promise<{ pngBytes: ArrayBuffer; badgeAspectRatio: number }> {
-  const ink = options.inkColor || '#072a66';
-  const nameText = options.signerName?.trim() || 'Authorized Signatory';
-  const now = new Date();
-  const dateLabel = !options.addDate
-    ? ''
-    : options.dateFormat === 'iso'
-      ? now.toISOString().slice(0, 10)
-      : options.dateFormat === 'short'
-        ? now.toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' })
-        : now.toLocaleDateString();
-
-  const metaParts = [options.signerTitle?.trim(), options.reason?.trim(), dateLabel].filter(Boolean);
-  const subText = metaParts.join(' • ');
-  const stampId = `SIG-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-
-  if (options.mode === 'stamp' && options.hasStampedPad && options.stampCanvasDataUrl) {
-    const padImg = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const im = new Image();
-      im.onload = () => resolve(im);
-      im.onerror = () => reject(new Error('Could not read stamp imprint.'));
-      im.src = options.stampCanvasDataUrl!;
-    });
-    const temp = document.createElement('canvas');
-    let outCanvas: HTMLCanvasElement = temp;
-    try {
-      temp.width = Math.max(1, padImg.naturalWidth || padImg.width || 1);
-      temp.height = Math.max(1, padImg.naturalHeight || padImg.height || 1);
-      const tctx = temp.getContext('2d');
-      if (!tctx) throw new Error('Canvas unavailable.');
-      tctx.drawImage(padImg, 0, 0);
-      const px = tctx.getImageData(0, 0, temp.width, temp.height).data;
-      let minX = temp.width;
-      let minY = temp.height;
-      let maxX = 0;
-      let maxY = 0;
-      for (let y = 0; y < temp.height; y++) {
-        for (let x = 0; x < temp.width; x++) {
-          if (px[(y * temp.width + x) * 4 + 3] > 10) {
-            if (x < minX) minX = x;
-            if (y < minY) minY = y;
-            if (x > maxX) maxX = x;
-            if (y > maxY) maxY = y;
-          }
-        }
-      }
-      if (maxX > minX + 8 && maxY > minY + 8) {
-        const pad = 12;
-        const sx = Math.max(0, minX - pad);
-        const sy = Math.max(0, minY - pad);
-        const sw = Math.min(temp.width - sx, maxX - minX + pad * 2);
-        const sh = Math.min(temp.height - sy, maxY - minY + pad * 2);
-        outCanvas = document.createElement('canvas');
-        outCanvas.width = sw;
-        outCanvas.height = sh;
-        outCanvas.getContext('2d')?.drawImage(temp, sx, sy, sw, sh, 0, 0, sw, sh);
-      }
-      const badgeAspectRatio = outCanvas.height / Math.max(1, outCanvas.width);
-      const pngBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
-        outCanvas.toBlob(
-          (b) => (b ? b.arrayBuffer().then(resolve) : reject(new Error('Stamp pad export failed.'))),
-          'image/png'
-        );
-      });
-      return { pngBytes, badgeAspectRatio };
-    } finally {
-      if (outCanvas !== temp) releaseCanvas(outCanvas);
-      releaseCanvas(temp);
-    }
-  }
-
-  const cw = 640;
-  const ch =
-    options.mode === 'stamp' &&
-    (options.stampStyle === 'round' || options.stampStyle === 'oval' || options.stampStyle === 'photo')
-      ? 460
-      : 240;
-  const badgeAspectRatio = ch / cw;
-  const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
-
-  try {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas unavailable.');
-
-    if (options.mode === 'stamp') {
-      if (options.showCardBg) {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-        ctx.fillRect(0, 0, cw, ch);
-      }
-      await drawOfficialStampImprint(ctx, {
-        cx: cw / 2,
-        cy: ch / 2,
-        radius: Math.min(cw, ch) * 0.42,
-        style: options.stampStyle || 'round',
-        inkColor: ink,
-        signerName: nameText,
-        signerTitle: options.signerTitle,
-        reason: options.reason,
-        addDate: options.addDate,
-        intensity: 0.92,
-        rotationDeg: -4,
-        extractedPhotoUrl: options.extractedStampPhotoUrl,
-      });
-    } else {
-      if (options.showCardBg) {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
-        ctx.fillRect(4, 4, cw - 8, ch - 8);
-        ctx.strokeStyle = ink;
-        ctx.lineWidth = 3;
-        ctx.strokeRect(4, 4, cw - 8, ch - 8);
-      }
-
-      if (
-        (options.mode === 'draw' && options.hasDrawnSignature && options.drawnSignatureDataUrl) ||
-        (options.mode === 'upload' && options.uploadedSignatureDataUrl)
-      ) {
-        const srcUrl = options.mode === 'upload' ? options.uploadedSignatureDataUrl! : options.drawnSignatureDataUrl!;
-        const sigImg = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const s = new Image();
-          s.onload = () => resolve(s);
-          s.onerror = () => reject(new Error('Could not read signature image.'));
-          s.src = srcUrl;
-        });
-        const hasMeta = Boolean(options.signerName?.trim() || subText || options.includeVerificationBadge);
-        const drawH = hasMeta ? 142 : ch - 28;
-        const boxW = cw - 48;
-        const imgW = Math.max(1, sigImg.naturalWidth || sigImg.width || 1);
-        const imgH = Math.max(1, sigImg.naturalHeight || sigImg.height || 1);
-        const fitScale = Math.min(boxW / imgW, drawH / imgH);
-        const dw = options.mode === 'upload' ? imgW * fitScale : boxW;
-        const dh = options.mode === 'upload' ? imgH * fitScale : drawH;
-        const dx = 24 + (boxW - dw) / 2;
-        const dy = 16 + (drawH - dh) / 2;
-
-        if (options.mode === 'upload' && options.uploadedRemoveWhiteBg) {
-          const cleanCanvas = document.createElement('canvas');
-          cleanCanvas.width = Math.max(1, Math.min(900, imgW));
-          cleanCanvas.height = Math.max(1, Math.min(450, imgH));
-          try {
-            const cctx = cleanCanvas.getContext('2d');
-            if (cctx) {
-              cctx.drawImage(sigImg, 0, 0, cleanCanvas.width, cleanCanvas.height);
-              const imgData = cctx.getImageData(0, 0, cleanCanvas.width, cleanCanvas.height);
-              const px = imgData.data;
-              for (let i = 0; i < px.length; i += 4) {
-                const lum = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
-                if (lum > 225) px[i + 3] = 0;
-              }
-              cctx.putImageData(imgData, 0, 0);
-              ctx.drawImage(cleanCanvas, dx, dy, dw, dh);
-            } else {
-              ctx.drawImage(sigImg, dx, dy, dw, dh);
-            }
-          } finally {
-            releaseCanvas(cleanCanvas);
-          }
-        } else {
-          ctx.drawImage(sigImg, dx, dy, dw, dh);
-        }
-
-        if (hasMeta) {
-          ctx.strokeStyle = ink;
-          ctx.globalAlpha = 0.35;
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(24, 166);
-          ctx.lineTo(cw - 24, 166);
-          ctx.stroke();
-          ctx.globalAlpha = 1;
-
-          ctx.fillStyle = '#0f172a';
-          ctx.font = 'bold 22px sans-serif';
-          ctx.fillText(nameText, 24, 196, cw - 48);
-          if (subText) {
-            ctx.fillStyle = '#475569';
-            ctx.font = '16px sans-serif';
-            ctx.fillText(subText, 24, 222, cw - (options.includeVerificationBadge ? 180 : 48));
-          }
-          if (options.includeVerificationBadge) {
-            ctx.fillStyle = ink;
-            ctx.font = 'bold 15px monospace';
-            ctx.textAlign = 'right';
-            ctx.fillText(`VERIFIED ${stampId}`, cw - 24, 222);
-            ctx.textAlign = 'left';
-          }
-        }
-      } else {
-        const typedStyle = options.typedFontStyle || 'serif-italic';
-        ctx.fillStyle = ink;
-        ctx.font =
-          typedStyle === 'cursive'
-            ? 'italic 68px "Brush Script MT", "Segoe Script", "Apple Chancery", cursive, Georgia, serif'
-            : typedStyle === 'bold-sans'
-              ? '700 54px "Segoe UI", system-ui, Arial, sans-serif'
-              : 'italic bold 64px Georgia, "Times New Roman", serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(nameText, cw / 2, 118, cw - 48);
-
-        ctx.strokeStyle = ink;
-        ctx.globalAlpha = 0.4;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(64, 146);
-        ctx.lineTo(cw - 64, 146);
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-
-        if (subText) {
-          ctx.fillStyle = '#334155';
-          ctx.font = '600 18px sans-serif';
-          ctx.fillText(subText, cw / 2, 182, cw - 56);
-        }
-        if (options.includeVerificationBadge) {
-          ctx.fillStyle = ink;
-          ctx.font = 'bold 15px monospace';
-          ctx.fillText(`E-SIGNED • ${stampId}`, cw / 2, 214);
-        }
-        ctx.textAlign = 'left';
-      }
-    }
-
-    const pngBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? b.arrayBuffer().then(resolve) : reject(new Error('Signature stamp render failed.'))),
-        'image/png'
-      );
-    });
-    return { pngBytes, badgeAspectRatio };
-  } finally {
-    releaseCanvas(canvas);
-  }
+  const rendered = await renderUnifiedSignaturePng({
+    mode: options.mode,
+    drawnSignatureDataUrl: options.drawnSignatureDataUrl,
+    hasDrawnSignature: options.hasDrawnSignature,
+    uploadedSignatureDataUrl: options.uploadedSignatureDataUrl,
+    uploadedRemoveWhiteBg: options.uploadedRemoveWhiteBg,
+    typedFontStyle: options.typedFontStyle,
+    stampStyle: options.stampStyle,
+    stampCanvasDataUrl: options.stampCanvasDataUrl,
+    hasStampedPad: options.hasStampedPad,
+    extractedStampPhotoUrl: options.extractedStampPhotoUrl,
+    signerName: options.signerName,
+    signerTitle: options.signerTitle,
+    reason: options.reason,
+    inkColor: options.inkColor,
+    addDate: options.addDate,
+    dateFormat: options.dateFormat,
+    includeVerificationBadge: options.includeVerificationBadge,
+    showCardBg: options.showCardBg,
+  });
+  return {
+    pngBytes: rendered.pngBytes,
+    badgeAspectRatio: rendered.badgeAspectRatio,
+  };
 }
 
 /**
@@ -374,8 +166,13 @@ async function signPdfRangeTransportStreaming(
         if (targetSet.has(pNum)) {
           const pW = canvas.width;
           const pH = canvas.height;
-          const sigW = pW * scaleFrac;
-          const sigH = badgeAspectRatio * sigW;
+          const { sigW, sigH } = computeRealisticSignatureSize(
+            pW,
+            pH,
+            scaleFrac,
+            badgeAspectRatio,
+            options.mode === 'stamp'
+          );
           const margin = Math.max(20 * (pW / Math.max(1, baseVp.width)), pW * 0.045);
 
           // Canvas Y increases downward (mirror of PDF Y upward)
@@ -559,6 +356,7 @@ export async function signPdfFileEngine(
             pageScope: options.pageScope,
             customPageRange: options.customPageRange,
             compressOutput: options.compressOutput,
+            isStampMode: options.mode === 'stamp',
           },
         }),
         { transfer: [workerPngCopy] }

@@ -52,19 +52,73 @@ function formatEta(seconds: number, isHi: boolean): string {
   return isHi ? `~${hrs} घं ${remMin} मि बाकी` : `~${hrs}h ${remMin}m left`;
 }
 
+function parseNumericToken(raw: string): number {
+  return parseInt(raw.replace(/,/g, ''), 10);
+}
+
+interface ParsedPageProgress {
+  partLabel?: string;
+  rangeStart?: number;
+  rangeEnd?: number;
+  currentPage?: number;
+  totalPages?: number;
+}
+
+function parsePageProgressDetails(stageMessage: string): ParsedPageProgress | null {
+  if (!stageMessage) return null;
+  let partLabel: string | undefined;
+  let rangeStart: number | undefined;
+  let rangeEnd: number | undefined;
+  let currentPage: number | undefined;
+  let totalPages: number | undefined;
+
+  const partMatch = stageMessage.match(
+    /(Parts?\s+\d+(?:(?:\s*[–-]\s*\d+)|(?:,\d+)+)?\s*\/\s*\d+(?:\s*\(\d+×\s*Parallel\))?)/i
+  );
+  if (partMatch) {
+    partLabel = partMatch[1].trim();
+  }
+
+  const rangeMatch = stageMessage.match(/(?:Pages|pp\.)\s+([\d,]+)\s*[–-]\s*([\d,]+)/i);
+  if (rangeMatch) {
+    const s = parseNumericToken(rangeMatch[1]);
+    const e = parseNumericToken(rangeMatch[2]);
+    if (Number.isFinite(s) && Number.isFinite(e) && s >= 1 && e >= s) {
+      rangeStart = s;
+      rangeEnd = e;
+    }
+  }
+
+  const pageCounterMatch = stageMessage.match(/(?:Compressing\s+)?Page\s+([\d,]+)\s*(?:of|\/)\s*([\d,]+)/i);
+  if (pageCounterMatch) {
+    const cur = parseNumericToken(pageCounterMatch[1]);
+    const tot = parseNumericToken(pageCounterMatch[2]);
+    if (Number.isFinite(cur) && Number.isFinite(tot) && tot >= 1 && cur >= 0 && cur <= tot) {
+      currentPage = cur;
+      totalPages = tot;
+    }
+  }
+
+  if (rangeStart === undefined && currentPage === undefined) return null;
+  return { partLabel, rangeStart, rangeEnd, currentPage, totalPages };
+}
+
 function parseItemProgress(stageMessage: string): { current: number; total: number } | null {
-  const parenMatch = stageMessage.match(/\(?\s*(\d{1,7})\s*\/\s*(\d{1,7})\s*\)?/);
-  if (parenMatch) {
-    const current = parseInt(parenMatch[1], 10);
-    const total = parseInt(parenMatch[2], 10);
+  // Prioritize explicit Page/Item counters (with commas like 1,234 / 5,000) before generic N/M like Parts 1-4/10!
+  const ofMatch = stageMessage.match(
+    /(?:page|pages|image|images|file|files|item|items|slide|slides)\s+([\d,]+)\s*(?:of|\/)\s*([\d,]+)/i
+  );
+  if (ofMatch) {
+    const current = parseNumericToken(ofMatch[1]);
+    const total = parseNumericToken(ofMatch[2]);
     if (Number.isFinite(current) && Number.isFinite(total) && total >= 3 && current >= 0 && current <= total) {
       return { current, total };
     }
   }
-  const ofMatch = stageMessage.match(/(?:page|pages|file|files|item|items|slide|slides)\s+(\d{1,7})\s+(?:of|\/)\s+(\d{1,7})/i);
-  if (ofMatch) {
-    const current = parseInt(ofMatch[1], 10);
-    const total = parseInt(ofMatch[2], 10);
+  const parenMatch = stageMessage.match(/\(?\s*([\d,]+)\s*\/\s*([\d,]+)\s*\)?/);
+  if (parenMatch) {
+    const current = parseNumericToken(parenMatch[1]);
+    const total = parseNumericToken(parenMatch[2]);
     if (Number.isFinite(current) && Number.isFinite(total) && total >= 3 && current >= 0 && current <= total) {
       return { current, total };
     }
@@ -720,6 +774,7 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
 
   const wasActiveRef = useRef<boolean>(active);
   const targetPctRef = useRef<number>(rawClampedProgress);
+  const hasLivePageCountRef = useRef<boolean>(false);
   const visualPctRef = useRef<number>(active ? Math.max(4, Math.min(12, rawClampedProgress || 4)) : 0);
   const lastIntPctRef = useRef<number>(Math.round(visualPctRef.current));
   const lastHurdleBucketRef = useRef<number>(0);
@@ -770,7 +825,11 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
   // Sync incoming real target progress without causing teleportation
   useEffect(() => {
     targetPctRef.current = rawClampedProgress;
-  }, [rawClampedProgress]);
+    const parsed = parsePageProgressDetails(stageMessage || '');
+    hasLivePageCountRef.current = Boolean(
+      parsed && typeof parsed.currentPage === 'number' && typeof parsed.totalPages === 'number' && parsed.totalPages >= 10
+    );
+  }, [rawClampedProgress, stageMessage]);
 
   // Lifecycle state transitions: idle -> running -> finishing (smooth sprint to 100%) -> celebrating -> fading -> idle
   useEffect(() => {
@@ -851,14 +910,21 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
 
       if (phase === 'running') {
         const rawTarget = Math.max(4, Math.min(97, targetPctRef.current));
-        if (v < rawTarget) {
+        const livePageCounting = hasLivePageCountRef.current;
+        if (livePageCounting && v > rawTarget + 6) {
+          // Cleanly re-sync if a multi-tier engine handed off (e.g. Tier 1 scan -> Tier 2 page render)
+          v = Math.max(rawTarget, v - Math.max(18, (v - rawTarget) * 3.5) * dt);
+        } else if (v < rawTarget) {
           // Responsive, velocity-capped glide toward genuine tool progress (never teleports 50% in 1 frame)
           const gap = rawTarget - v;
           const speed = Math.max(9, Math.min(46, gap * 2.5));
           v = Math.min(rawTarget, v + speed * dt);
         } else if (v < 94) {
-          // Modest, honest keep-alive anticipation glide (stays within +8%..+16% of real progress — NEVER races to 86%!)
-          const buffer = Math.min(16, Math.max(8, (94 - rawTarget) * 0.22));
+          // When real Page X / Y counting is active, stay tightly locked (+1.5% max) to honest page progress;
+          // otherwise use modest keep-alive anticipation glide for opaque single-step tools.
+          const buffer = livePageCounting
+            ? 1.5
+            : Math.min(16, Math.max(8, (94 - rawTarget) * 0.22));
           const softCap = Math.min(94, rawTarget + buffer);
           if (v < softCap) {
             const creepSpeed = Math.max(0.22, Math.min(1.35, (softCap - v) * 0.12));
@@ -1002,6 +1068,11 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
     return parts.join(' · ');
   }, [fileLabel, fileCount, totalBytes, isHi]);
 
+  const pageProgressInfo = useMemo(
+    () => (isComplete ? null : parsePageProgressDetails(stageMessage || '')),
+    [stageMessage, isComplete]
+  );
+
   if (!isVisible) {
     return null;
   }
@@ -1086,6 +1157,38 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
           )}
         </div>
       </div>
+
+      {/* Live Page-Range & Page-Counting Strip (shows exact active range & real-time page counter) */}
+      {pageProgressInfo && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50/90 dark:bg-slate-800/60 border border-slate-200/80 dark:border-sky-400/15 text-xs">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            {pageProgressInfo.rangeStart !== undefined && pageProgressInfo.rangeEnd !== undefined ? (
+              <span className="font-semibold text-[#172b4d] dark:text-slate-100 tabular-nums">
+                {isHi
+                  ? `पेज ${pageProgressInfo.rangeStart.toLocaleString()}–${pageProgressInfo.rangeEnd.toLocaleString()} कंप्रेस हो रहे हैं`
+                  : `Compressing Pages ${pageProgressInfo.rangeStart.toLocaleString()}–${pageProgressInfo.rangeEnd.toLocaleString()}`}
+              </span>
+            ) : (
+              <span className="font-semibold text-[#172b4d] dark:text-slate-100">
+                {isHi ? 'पेज कंप्रेस हो रहे हैं' : 'Compressing Pages'}
+              </span>
+            )}
+            {pageProgressInfo.partLabel && (
+              <span className="text-[11px] font-medium text-[#0b5ed7] dark:text-sky-300 tabular-nums">
+                · {pageProgressInfo.partLabel}
+              </span>
+            )}
+          </div>
+
+          {pageProgressInfo.currentPage !== undefined && pageProgressInfo.totalPages !== undefined && (
+            <div className="font-mono font-bold text-[#072a66] dark:text-sky-300 tabular-nums whitespace-nowrap">
+              {isHi
+                ? `पेज ${pageProgressInfo.currentPage.toLocaleString()} / ${pageProgressInfo.totalPages.toLocaleString()}`
+                : `Page ${pageProgressInfo.currentPage.toLocaleString()} / ${pageProgressInfo.totalPages.toLocaleString()}`}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Isolated Pure-GPU Memoized Runner Road Track */}
       <RunnerRoadStage

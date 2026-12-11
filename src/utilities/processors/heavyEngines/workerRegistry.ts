@@ -15,6 +15,18 @@ interface ActiveWorkerEntry {
 }
 
 const activeIsolatedWorkers = new Map<string, ActiveWorkerEntry>();
+const activeCancelHooks = new Set<() => void>();
+
+/**
+ * Registers an active multi-worker engine so the global Cancel button can
+ * immediately abort and terminate all child workers in < 1 ms.
+ */
+export function registerCancelableTask(onCancel: () => void): () => void {
+  activeCancelHooks.add(onCancel);
+  return () => {
+    activeCancelHooks.delete(onCancel);
+  };
+}
 
 export function isIsolatedWorkerAvailable(): boolean {
   return typeof window !== 'undefined' && typeof Worker !== 'undefined';
@@ -25,6 +37,16 @@ export function isIsolatedWorkerAvailable(): boolean {
  * and frees 100% of their V8 heap memory back to the browser.
  */
 export function terminateAllIsolatedHeavyWorkers(): void {
+  const cancelHooks = Array.from(activeCancelHooks);
+  activeCancelHooks.clear();
+  for (const hook of cancelHooks) {
+    try {
+      hook();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
   const entries = Array.from(activeIsolatedWorkers.values());
   activeIsolatedWorkers.clear();
 

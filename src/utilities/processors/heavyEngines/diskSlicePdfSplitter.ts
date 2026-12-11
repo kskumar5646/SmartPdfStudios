@@ -415,7 +415,7 @@ class CompactXRefStore {
 
   ensureCapacity(size: number) {
     if (this.useMap) return;
-    if (size > 2_500_000) {
+    if (size > 4_000_000) {
       // Switch to sparse Map if PDF declares absurdly sparse object IDs
       const map = new Map<number, XRefEntry>();
       for (let i = 0; i < this.cap; i++) {
@@ -432,7 +432,7 @@ class CompactXRefStore {
       return;
     }
     if (size <= this.cap) return;
-    const newCap = Math.max(size, Math.min(2_500_000, Math.max(4096, this.cap * 2)));
+    const newCap = Math.max(size, Math.min(4_000_000, Math.max(4096, this.cap * 2)));
     const nt = new Uint8Array(newCap);
     const n1 = new Float64Array(newCap);
     const n2 = new Int32Array(newCap);
@@ -484,6 +484,37 @@ class CompactXRefStore {
     this.types[objNum] = type;
     this.f1[objNum] = field1;
     this.f2[objNum] = field2;
+  }
+
+  /** Zero-allocation primitive XRef type getter (returns 1 for top-level, 2 for ObjStm, 0 for absent/free) */
+  getType(objNum: number): 0 | 1 | 2 {
+    if (objNum <= 0) return 0;
+    if (this.useMap) {
+      const e = this.sparseMap!.get(objNum);
+      if (!e || (e.type !== 1 && e.type !== 2)) return 0;
+      return e.type;
+    }
+    if (objNum >= this.cap) return 0;
+    const t = this.types[objNum];
+    return t === 1 || t === 2 ? t : 0;
+  }
+
+  /** Zero-allocation primitive XRef field1 getter (byte offset for type 1, ObjStm num for type 2) */
+  getField1(objNum: number): number {
+    if (objNum <= 0) return 0;
+    if (this.useMap) {
+      return this.sparseMap!.get(objNum)?.field1 ?? 0;
+    }
+    return objNum < this.cap ? this.f1[objNum] : 0;
+  }
+
+  /** Zero-allocation primitive XRef field2 getter (generation for type 1, index in ObjStm for type 2) */
+  getField2(objNum: number): number {
+    if (objNum <= 0) return 0;
+    if (this.useMap) {
+      return this.sparseMap!.get(objNum)?.field2 ?? 0;
+    }
+    return objNum < this.cap ? this.f2[objNum] : 0;
   }
 
   get(objNum: number): XRefEntry | null {
@@ -554,9 +585,10 @@ export class PdfDiskDocument {
   private objStmCache = new Map<number, DecodedObjStm>();
   private objStmOrder: number[] = [];
 
-  // 4-slot x 2 MB aligned LRU Block Cache (max 8 MB RAM) — turns 50,000 tiny header `file.slice()` IPC calls into ~20 sequential reads!
+  // Aligned 2 MB LRU Block Cache: 10 slots (20 MB) on Desktop so 4 parallel lanes never thrash each other,
+  // and 6 slots (12 MB) on Mobile so 2 parallel lanes stay 100% cache-hot without RAM pressure!
   private static readonly BLOCK_SIZE = 2 * 1024 * 1024;
-  private static readonly MAX_BLOCKS = 4;
+  private readonly maxBlocks: number;
   private blockCache = new Map<number, Uint8Array>();
   private blockInFlight = new Map<number, Promise<Uint8Array>>();
 
@@ -566,6 +598,10 @@ export class PdfDiskDocument {
 
   constructor(file: File) {
     this.file = file;
+    const isMob = typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+    const devMem =
+      typeof navigator !== 'undefined' ? (navigator as unknown as { deviceMemory?: number }).deviceMemory : undefined;
+    this.maxBlocks = isMob || (typeof devMem === 'number' && devMem <= 6) ? 6 : 10;
   }
 
   clearObjStmCache() {
@@ -598,7 +634,7 @@ export class PdfDiskDocument {
         const u8 = new Uint8Array(ab);
         this.blockInFlight.delete(blockIdx);
         this.blockCache.set(blockIdx, u8);
-        if (this.blockCache.size > PdfDiskDocument.MAX_BLOCKS) {
+        if (this.blockCache.size > this.maxBlocks) {
           const oldestKey = this.blockCache.keys().next().value;
           if (oldestKey !== undefined) this.blockCache.delete(oldestKey);
         }
@@ -1064,15 +1100,35 @@ export class PdfDiskDocument {
     return data;
   }
 
-  private async readStreamAtOffset(offset: number, expectedObjNum?: number): Promise<ParsedDiskObject | null> {
+  private async readStreamAtOffset(
+    offset: number,
+    expectedObjNum?: number,
+    opts?: {
+      directSlice?: boolean;
+      seqReader?: {
+        readRange(start: number, len: number): Promise<Uint8Array>;
+        containsRange?(start: number, len: number): boolean;
+      };
+    }
+  ): Promise<ParsedDiskObject | null> {
     // Dynamically grow header window ONLY for huge non-stream objects or giant dicts (never reading binary stream payload!)
     let activeOffset = offset;
-    let windowLen = 16384;
+    let windowLen = opts?.directSlice || opts?.seqReader ? 4096 : 16384;
     const MAX_HEADER_WINDOW = 16 * 1024 * 1024;
     let triedResync = false;
 
+    const fetchHeaderWindow = async (off: number, len: number): Promise<Uint8Array> => {
+      if (opts?.directSlice) {
+        return readFileSliceBytes(this.file, off, len);
+      }
+      if (opts?.seqReader && len <= 512 * 1024) {
+        return opts.seqReader.readRange(off, len);
+      }
+      return this.readCachedWindow(off, len);
+    };
+
     while (windowLen <= MAX_HEADER_WINDOW) {
-      const buf = await this.readCachedWindow(activeOffset, windowLen);
+      const buf = await fetchHeaderWindow(activeOffset, windowLen);
       if (buf.length === 0) return null;
 
       // Expect `N G obj`
@@ -1084,7 +1140,7 @@ export class PdfDiskDocument {
         if (!triedResync) {
           triedResync = true;
           const scanStart = Math.max(0, activeOffset - 64);
-          const scanBuf = await this.readCachedWindow(scanStart, 640);
+          const scanBuf = await fetchHeaderWindow(scanStart, 640);
           const scanStr = LATIN1_DECODER.decode(scanBuf);
           const pattern = expectedObjNum
             ? new RegExp(`(?:^|[\\r\\n\\s])${expectedObjNum}\\s+\\d+\\s+obj\\b`)
@@ -1144,7 +1200,16 @@ export class PdfDiskDocument {
         if (typeof lenVal === 'number' && lenVal >= 0) {
           streamLen = Math.floor(lenVal);
         } else if (lenVal && typeof lenVal === 'object' && lenVal.type === 'ref') {
-          const resolvedLen = await this.readObject(lenVal.num);
+          const refEntry = this.xref.get(lenVal.num);
+          const useHotSeq =
+            Boolean(opts?.seqReader?.containsRange) &&
+            refEntry &&
+            refEntry.type === 1 &&
+            opts!.seqReader!.containsRange!(refEntry.field1, 4096);
+          const resolvedLen = await this.readObject(
+            lenVal.num,
+            useHotSeq ? { seqReader: opts!.seqReader } : undefined
+          );
           if (resolvedLen && resolvedLen.kind === 'plain' && typeof resolvedLen.value === 'number') {
             streamLen = Math.floor(resolvedLen.value);
           }
@@ -1260,12 +1325,21 @@ export class PdfDiskDocument {
     return decoded;
   }
 
-  async readObject(objNum: number): Promise<ParsedDiskObject | null> {
+  async readObject(
+    objNum: number,
+    opts?: {
+      directSlice?: boolean;
+      seqReader?: {
+        readRange(start: number, len: number): Promise<Uint8Array>;
+        containsRange?(start: number, len: number): boolean;
+      };
+    }
+  ): Promise<ParsedDiskObject | null> {
     const entry = this.xref.get(objNum);
     if (!entry) return null;
 
     if (entry.type === 1) {
-      return this.readStreamAtOffset(entry.field1, objNum);
+      return this.readStreamAtOffset(entry.field1, objNum, opts);
     }
 
     if (entry.type === 2) {

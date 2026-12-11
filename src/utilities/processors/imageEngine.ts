@@ -9,7 +9,6 @@ import {
   loadImageFromFile,
   parseHexToRgb,
   rgbToColorFormats,
-  drawOfficialStampImprint,
   clampCanvasDimensions,
   releaseCanvas,
   yieldToMain,
@@ -2040,7 +2039,7 @@ export async function extractTextFromImageOcr(
   }
 }
 
-// 52. Real Sign Image Processor (Drawn Signature PNG / Uploaded Image / Typed Script / Official Stamp)
+// 52. Real Sign Image Processor (Pure Realistic Transparent Ink / Drawn / Uploaded / Typed / Official Stamp)
 export async function signImageFile(
   file: File,
   options: {
@@ -2049,6 +2048,7 @@ export async function signImageFile(
     hasDrawnSignature?: boolean;
     uploadedSignatureDataUrl?: string;
     uploadedRemoveWhiteBg?: boolean;
+    typedFontStyle?: 'serif-italic' | 'cursive' | 'bold-sans';
     stampStyle?: 'round' | 'oval' | 'rect' | 'photo';
     stampCanvasDataUrl?: string;
     hasStampedPad?: boolean;
@@ -2067,6 +2067,9 @@ export async function signImageFile(
     quality?: number;
   }
 ): Promise<{ blob: Blob; width: number; height: number }> {
+  const { computeRealisticSignatureSize, renderUnifiedSignatureCanvas } = await import(
+    './heavyEngines/signatureArtwork'
+  );
   const img = await loadImageFromFile(file);
   const safeSign = clampCanvasDimensions(img.width, img.height);
   const baseW = safeSign.width;
@@ -2074,8 +2077,7 @@ export async function signImageFile(
   const canvas = document.createElement('canvas');
   canvas.width = baseW;
   canvas.height = baseH;
-  let tempStampCanvas: HTMLCanvasElement | null = null;
-  let croppedStampCanvas: HTMLCanvasElement | null = null;
+  let sigArtworkCanvas: HTMLCanvasElement | null = null;
 
   try {
     const ctx = canvas.getContext('2d');
@@ -2087,54 +2089,35 @@ export async function signImageFile(
     }
     ctx.drawImage(img, 0, 0, baseW, baseH);
 
-    const scalePct = Math.max(12, Math.min(65, options.scalePercent || 28)) / 100;
-    const sigW = Math.round(baseW * scalePct);
-    let sigH = Math.round(sigW * (options.mode === 'stamp' ? 0.72 : 0.36));
+    const renderedSig = await renderUnifiedSignatureCanvas({
+      mode: options.mode,
+      drawnSignatureDataUrl: options.drawnSignatureDataUrl,
+      hasDrawnSignature: options.hasDrawnSignature,
+      uploadedSignatureDataUrl: options.uploadedSignatureDataUrl,
+      uploadedRemoveWhiteBg: options.uploadedRemoveWhiteBg,
+      typedFontStyle: options.typedFontStyle,
+      stampStyle: options.stampStyle,
+      stampCanvasDataUrl: options.stampCanvasDataUrl,
+      hasStampedPad: options.hasStampedPad,
+      extractedStampPhotoUrl: options.extractedStampPhotoUrl,
+      signerName: options.signerName,
+      signerTitle: options.signerTitle,
+      inkColor: options.inkColor,
+      addDate: options.addDate,
+      showCardBg: options.showCardBg,
+    });
+    sigArtworkCanvas = renderedSig.canvas;
 
-    if (options.mode === 'stamp' && options.hasStampedPad && options.stampCanvasDataUrl) {
-      const padImg = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const im = new Image();
-        im.onload = () => resolve(im);
-        im.onerror = () => reject(new Error('Could not read stamp imprint.'));
-        im.src = options.stampCanvasDataUrl!;
-      });
-      tempStampCanvas = document.createElement('canvas');
-      tempStampCanvas.width = padImg.width;
-      tempStampCanvas.height = padImg.height;
-      const tctx = tempStampCanvas.getContext('2d');
-      if (tctx) {
-        tctx.drawImage(padImg, 0, 0);
-        const px = tctx.getImageData(0, 0, tempStampCanvas.width, tempStampCanvas.height).data;
-        let minX = tempStampCanvas.width;
-        let minY = tempStampCanvas.height;
-        let maxX = 0;
-        let maxY = 0;
-        for (let y = 0; y < tempStampCanvas.height; y++) {
-          for (let x = 0; x < tempStampCanvas.width; x++) {
-            if (px[(y * tempStampCanvas.width + x) * 4 + 3] > 10) {
-              if (x < minX) minX = x;
-              if (y < minY) minY = y;
-              if (x > maxX) maxX = x;
-              if (y > maxY) maxY = y;
-            }
-          }
-        }
-        if (maxX > minX + 8 && maxY > minY + 8) {
-          const pad = 10;
-          const sx = Math.max(0, minX - pad);
-          const sy = Math.max(0, minY - pad);
-          const sw = Math.min(tempStampCanvas.width - sx, maxX - minX + pad * 2);
-          const sh = Math.min(tempStampCanvas.height - sy, maxY - minY + pad * 2);
-          croppedStampCanvas = document.createElement('canvas');
-          croppedStampCanvas.width = sw;
-          croppedStampCanvas.height = sh;
-          croppedStampCanvas.getContext('2d')?.drawImage(tempStampCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
-          sigH = Math.max(24, Math.round(sigW * (sh / Math.max(1, sw))));
-        } else {
-          croppedStampCanvas = tempStampCanvas;
-        }
-      }
-    }
+    const scaleFrac = Math.max(0.12, Math.min(0.65, (options.scalePercent || 28) / 100));
+    const { sigW: rawSigW, sigH: rawSigH } = computeRealisticSignatureSize(
+      baseW,
+      baseH,
+      scaleFrac,
+      renderedSig.badgeAspectRatio,
+      options.mode === 'stamp'
+    );
+    const sigW = Math.max(12, Math.round(rawSigW));
+    const sigH = Math.max(12, Math.round(rawSigH));
 
     const margin = Math.max(16, Math.round(baseW * 0.03));
 
@@ -2163,105 +2146,10 @@ export async function signImageFile(
     }
 
     ctx.save();
-    ctx.globalAlpha = Math.max(0.25, Math.min(1, options.opacity ?? 0.95));
-
-    if (options.showCardBg) {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-      ctx.fillRect(boxX, boxY, sigW, sigH);
-      ctx.strokeStyle = options.inkColor || '#072a66';
-      ctx.lineWidth = Math.max(2, Math.round(sigW * 0.012));
-      ctx.strokeRect(boxX, boxY, sigW, sigH);
-    }
-
-    const labelFontSize = Math.max(11, Math.round(sigH * 0.16));
-    const subText = [options.signerTitle?.trim(), options.addDate ? new Date().toLocaleDateString() : '']
-      .filter(Boolean)
-      .join(' • ');
-
-    if (options.mode === 'stamp') {
-      if (croppedStampCanvas) {
-        ctx.drawImage(croppedStampCanvas, boxX, boxY, sigW, sigH);
-      } else {
-        await drawOfficialStampImprint(ctx, {
-          cx: boxX + sigW / 2,
-          cy: boxY + sigH / 2,
-          radius: Math.min(sigW, sigH) * 0.42,
-          style: options.stampStyle || 'round',
-          inkColor: options.inkColor || '#072a66',
-          signerName: options.signerName || 'AUTHORIZED OFFICE',
-          signerTitle: options.signerTitle,
-          addDate: options.addDate,
-          intensity: 0.92,
-          rotationDeg: -4,
-          extractedPhotoUrl: options.extractedStampPhotoUrl,
-        });
-      }
-    } else if (
-      (options.mode === 'draw' && options.hasDrawnSignature && options.drawnSignatureDataUrl) ||
-      (options.mode === 'upload' && options.uploadedSignatureDataUrl)
-    ) {
-      const srcUrl = options.mode === 'upload' ? options.uploadedSignatureDataUrl! : options.drawnSignatureDataUrl!;
-      const sigImg = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const s = new Image();
-        s.onload = () => resolve(s);
-        s.onerror = () => reject(new Error('Could not read signature image.'));
-        s.src = srcUrl;
-      });
-      const padX = Math.round(sigW * 0.06);
-      const padY = Math.round(sigH * 0.08);
-      const drawAreaH = subText || options.signerName ? sigH * 0.64 : sigH - padY * 2;
-      const boxMaxW = sigW - padX * 2;
-      const fitScale = Math.min(boxMaxW / Math.max(1, sigImg.width), drawAreaH / Math.max(1, sigImg.height));
-      const dw = sigImg.width * fitScale;
-      const dh = sigImg.height * fitScale;
-      const dx = boxX + padX + (boxMaxW - dw) / 2;
-      const dy = boxY + padY + (drawAreaH - dh) / 2;
-
-      if (options.mode === 'upload' && options.uploadedRemoveWhiteBg) {
-        const cleanCanvas = document.createElement('canvas');
-        cleanCanvas.width = Math.max(1, Math.min(900, sigImg.width));
-        cleanCanvas.height = Math.max(1, Math.min(450, sigImg.height));
-        try {
-          const cctx = cleanCanvas.getContext('2d');
-          if (cctx) {
-            cctx.drawImage(sigImg, 0, 0, cleanCanvas.width, cleanCanvas.height);
-            const imgData = cctx.getImageData(0, 0, cleanCanvas.width, cleanCanvas.height);
-            const p = imgData.data;
-            for (let i = 0; i < p.length; i += 4) {
-              const lum = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
-              if (lum > 225) p[i + 3] = 0;
-            }
-            cctx.putImageData(imgData, 0, 0);
-            ctx.drawImage(cleanCanvas, dx, dy, dw, dh);
-          } else {
-            ctx.drawImage(sigImg, dx, dy, dw, dh);
-          }
-        } finally {
-          releaseCanvas(cleanCanvas);
-        }
-      } else {
-        ctx.drawImage(sigImg, dx, dy, dw, dh);
-      }
-
-      if (options.signerName || subText) {
-        ctx.fillStyle = options.inkColor || '#072a66';
-        ctx.font = `bold ${labelFontSize}px sans-serif`;
-        ctx.textAlign = 'left';
-        const footerLine = [options.signerName?.trim(), subText].filter(Boolean).join(' — ');
-        ctx.fillText(footerLine, boxX + padX, boxY + sigH - Math.round(sigH * 0.1), sigW - padX * 2);
-      }
-    } else {
-      const scriptSize = Math.max(18, Math.round(sigH * 0.42));
-      ctx.fillStyle = options.inkColor || '#072a66';
-      ctx.font = `italic bold ${scriptSize}px Georgia, "Times New Roman", serif`;
-      ctx.textAlign = 'center';
-      ctx.fillText(options.signerName || 'Authorized Signature', boxX + sigW / 2, boxY + sigH * 0.5, sigW * 0.9);
-      if (subText) {
-        ctx.font = `600 ${Math.max(10, Math.round(sigH * 0.14))}px sans-serif`;
-        ctx.fillText(subText, boxX + sigW / 2, boxY + sigH * 0.82, sigW * 0.9);
-      }
-    }
-
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.globalAlpha = Math.max(0.25, Math.min(1, options.opacity ?? 1));
+    ctx.drawImage(sigArtworkCanvas, boxX, boxY, sigW, sigH);
     ctx.restore();
 
     const blob = await canvasToBlobAsync(
@@ -2271,8 +2159,7 @@ export async function signImageFile(
     );
     return { blob, width: baseW, height: baseH };
   } finally {
-    if (croppedStampCanvas && croppedStampCanvas !== tempStampCanvas) releaseCanvas(croppedStampCanvas);
-    if (tempStampCanvas) releaseCanvas(tempStampCanvas);
+    if (sigArtworkCanvas) releaseCanvas(sigArtworkCanvas);
     releaseCanvas(canvas);
   }
 }

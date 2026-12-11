@@ -23,6 +23,7 @@ export interface SignPdfWorkerJob {
     pageScope: 'last-page' | 'first-page' | 'all-pages' | 'custom';
     customPageRange?: string;
     compressOutput?: boolean;
+    isStampMode?: boolean;
   };
 }
 
@@ -127,8 +128,17 @@ self.onmessage = async (event: MessageEvent<SignPdfWorkerJob>) => {
       const pW = pageRot === 90 || pageRot === 270 ? bh : bw;
       const pH = pageRot === 90 || pageRot === 270 ? bw : bh;
 
-      const sigW = pW * scaleFrac;
-      const sigH = job.badgeAspectRatio * sigW;
+      const safeAspect = Number.isFinite(job.badgeAspectRatio) && job.badgeAspectRatio > 0.04 ? job.badgeAspectRatio : 0.35;
+      const maxHeightFrac = opts.isStampMode
+        ? Math.min(0.42, Math.max(0.18, scaleFrac * 1.05))
+        : Math.min(0.3, Math.max(0.12, scaleFrac * 0.72));
+      const maxSigH = pH * maxHeightFrac;
+      let sigW = pW * scaleFrac;
+      let sigH = safeAspect * sigW;
+      if (sigH > maxSigH) {
+        sigH = maxSigH;
+        sigW = sigH / safeAspect;
+      }
       const margin = Math.max(20, pW * 0.045);
 
       let sigX = pW - sigW - margin;

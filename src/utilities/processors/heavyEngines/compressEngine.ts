@@ -21,7 +21,7 @@ import {
   runQpdfCompressLosslessWasm,
   runQpdfRecompressBytesWasm,
 } from '../../qpdfWasmEngine';
-import { countPdfPagesZeroCopy } from './pdfHeavyShared';
+import { countPdfPagesZeroCopy, detectDeviceFormFactor } from './pdfHeavyShared';
 import { isIsolatedWorkerAvailable, runIsolatedHeavyWorker } from './workerRegistry';
 import {
   applySubtleDownscaleSharpenRgba,
@@ -37,8 +37,16 @@ import type {
 import {
   compressPdfDiskSlicedEngine,
   type DiskImageTranscodeRequest,
+  type DiskImageCalibrateBatchRequest,
+  type DiskSliceCompressEncoderSession,
 } from './diskSlicePdfCompress';
-import { compressPdfByPartsDiskSlicedEngine } from './diskSliceCompressByParts';
+import type {
+  FastDiskWorkerRequest,
+  FastDiskWorkerResponse,
+  FastDiskTranscodeSuccess,
+  FastDiskCalibrateBatchSuccess,
+} from '../../../workers/heavy/fastDiskImageWorker';
+import { runCompressByPartEngine } from './compressByPartEngine';
 import { OpfsDiskStreamWriter } from './opfsDiskStreamWriter';
 
 export interface CompressPdfOptions {
@@ -59,6 +67,20 @@ export interface CompressPdfOptions {
   partCount?: number;
   /** Internal flag set only by Compress by Parts Tier 2 to skip redundant per-part QPDF Level-9 packing before merging */
   skipPerPartQpdfFinisher?: boolean;
+  /** Internal flag set only by Compress by Parts Tier 2 when Tier 1 already ran on the master file */
+  skipPartDiskSlicePrepass?: boolean;
+  /** Internal flag set only by Compress by Parts Tier 2 on a tightened raster retry */
+  skipPartVectorPrepass?: boolean;
+  /** Internal RAM cap for per-part in-memory vector optimization in Compress by Parts Tier 2 */
+  maxPartVectorRamBytes?: number;
+  /** Internal CPU worker cap per parallel part so 4× Desktop / 2× Mobile Tier 2 parts share cores cleanly */
+  maxPartWorkers?: number;
+  /** Internal speed boost flag for large parallel parts in Compress by Parts Tier 2 */
+  ultraFastPartWasm?: boolean;
+  /** Internal shared calibration from Part 1 reused across Parts 2–10 in Compress by Parts Tier 2 */
+  sharedTier2Calibration?: { dpi: number; quality: number };
+  /** Opt-in user-picked OS FileSystemFileHandle for Direct-to-Disk streaming (Compress by Part ONLY) */
+  directFileHandle?: FileSystemFileHandle;
   onProgress?: (progress: number, message: string) => void;
 }
 
@@ -77,10 +99,17 @@ export interface CompressPdfResult {
   optimizedImagesCount?: number;
   withinTarget?: boolean;
   partsProcessed?: number;
+  savedDirectlyToDisk?: boolean;
 }
 
 function createCompressWorker(): Worker {
   return new Worker(new URL('../../../workers/heavy/compressPdfWorker.ts', import.meta.url), {
+    type: 'module',
+  });
+}
+
+function createFastDiskImageWorker(): Worker {
+  return new Worker(new URL('../../../workers/heavy/fastDiskImageWorker.ts', import.meta.url), {
     type: 'module',
   });
 }
@@ -157,6 +186,7 @@ interface MozJpegPageEncodeOpts {
   crispChroma?: boolean;
   fastMode?: boolean;
   ultraFast?: boolean;
+  hardwareFastJpeg?: boolean;
   sharpenStrength?: number;
 }
 
@@ -220,19 +250,27 @@ function extractCanvasRgbaOnce(canvas: HTMLCanvasElement): {
  * Terminates every worker immediately on dispose() so 100% of WASM heap returns to the OS.
  */
 function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false): MozJpegPageEncoderSession {
-  const isMobileUa =
-    typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+  const deviceForm = detectDeviceFormFactor();
+  const isMobileUa = prewarmAll
+    ? deviceForm.isMobileOrTablet
+    : typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
   const deviceMem =
     typeof navigator !== 'undefined' ? (navigator as unknown as { deviceMemory?: number }).deviceMemory : undefined;
   const isTightRam = typeof deviceMem === 'number' && deviceMem <= 4;
   const hwCores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-  const defaultPoolCap = isTightRam
+  const defaultPoolCap = prewarmAll
+    ? isMobileUa
+      ? typeof deviceMem === 'number' && deviceMem >= 8 && hwCores >= 8
+        ? 3
+        : 2
+      : isTightRam
+      ? 4
+      : Math.min(12, Math.max(4, hwCores))
+    : isTightRam
     ? 2
     : isMobileUa
-    ? hwCores >= 6
-      ? 4
-      : 2
-    : Math.min(8, Math.max(2, Math.floor(hwCores * 0.85)));
+    ? 2
+    : Math.min(6, Math.max(2, Math.floor(hwCores * 0.75)));
   const targetPoolSize = isIsolatedWorkerAvailable()
     ? Math.max(1, Math.min(maxWorkers ?? defaultPoolCap, defaultPoolCap))
     : 1;
@@ -241,19 +279,65 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
     worker: Worker;
     inFlight: number;
     broken: boolean;
+    pendingAborts: Set<() => void>;
   }
 
   const slots: WorkerSlot[] = [];
   let workerBroken = !isIsolatedWorkerAvailable();
+  let consecutivePoolFailures = 0;
   let seq = 0;
+  const jobTimeoutMs = prewarmAll ? 20_000 : 25_000;
+  const maxPoolFailures = prewarmAll ? 32 : 6;
+
+  const spawnWorkerSlot = (): WorkerSlot | null => {
+    try {
+      const slot: WorkerSlot = {
+        worker: createCompressWorker(),
+        inFlight: 0,
+        broken: false,
+        pendingAborts: new Set(),
+      };
+      slots.push(slot);
+      return slot;
+    } catch {
+      return null;
+    }
+  };
+
+  const abortBrokenSlot = (slot: WorkerSlot, countFailure = true) => {
+    if (slot.broken) return;
+    slot.broken = true;
+    const idx = slots.indexOf(slot);
+    if (idx >= 0) slots.splice(idx, 1);
+    try {
+      slot.worker.terminate();
+    } catch {
+      // ignore
+    }
+    if (countFailure) {
+      consecutivePoolFailures++;
+      if (consecutivePoolFailures >= maxPoolFailures) {
+        workerBroken = true;
+      }
+    }
+    // Immediately unblock any sibling jobs queued on this terminated worker (zero cascading 30s stalls!)
+    const aborts = Array.from(slot.pendingAborts);
+    slot.pendingAborts.clear();
+    for (const fn of aborts) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   // Pre-warm initial worker(s) immediately so MozJPEG WASM compiles in parallel with disk indexing
   if (!workerBroken) {
     const prewarmCount = prewarmAll ? targetPoolSize : Math.min(2, targetPoolSize);
     for (let i = 0; i < prewarmCount; i++) {
-      try {
-        slots.push({ worker: createCompressWorker(), inFlight: 0, broken: false });
-      } catch {
+      const created = spawnWorkerSlot();
+      if (!created) {
         if (slots.length === 0) workerBroken = true;
         break;
       }
@@ -262,20 +346,16 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
 
   const pickSlot = (): WorkerSlot | null => {
     if (workerBroken) return null;
-    // Grow pool lazily up to targetPoolSize only when concurrent work actually arrives
+    // Grow or auto-respawn replacement workers up to targetPoolSize so 1 timed-out image never degrades the pool!
     const live = slots.filter((s) => !s.broken);
     const idle = live.find((s) => s.inFlight === 0);
     if (idle) return idle;
     if (live.length < targetPoolSize) {
-      try {
-        const slot: WorkerSlot = { worker: createCompressWorker(), inFlight: 0, broken: false };
-        slots.push(slot);
-        return slot;
-      } catch {
-        if (live.length === 0) {
-          workerBroken = true;
-          return null;
-        }
+      const created = spawnWorkerSlot();
+      if (created) return created;
+      if (live.length === 0) {
+        workerBroken = true;
+        return null;
       }
     }
     if (live.length === 0) {
@@ -299,34 +379,49 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
     const jobId = `enc_${++seq}_${Date.now()}`;
 
     return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const cleanupListeners = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        slot.pendingAborts.delete(abortFromSibling);
         slot.inFlight = Math.max(0, slot.inFlight - 1);
         w.removeEventListener('message', onMsg);
         w.removeEventListener('error', onErr);
       };
+      const finish = (val: { bytes: Uint8Array; isGrayscale: boolean } | null) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolve(val);
+      };
+      const abortFromSibling = () => finish(null);
+      slot.pendingAborts.add(abortFromSibling);
+
       const onMsg = (ev: MessageEvent<{ id?: string; type?: string; data?: EncodePageJpegWorkerResult }>) => {
         const msg = ev.data;
         if (!msg || msg.id !== jobId) return;
-        cleanupListeners();
         if (msg.type === 'success' && msg.data?.jpegBuffer) {
-          resolve({
+          consecutivePoolFailures = 0;
+          finish({
             bytes: new Uint8Array(msg.data.jpegBuffer),
             isGrayscale: Boolean(msg.data.isGrayscale),
           });
         } else {
-          resolve(null);
+          finish(null);
         }
       };
       const onErr = () => {
-        cleanupListeners();
-        slot.broken = true;
-        try {
-          w.terminate();
-        } catch {
-          // ignore
-        }
-        resolve(null);
+        abortBrokenSlot(slot, true);
+        finish(null);
       };
+      timer = setTimeout(() => {
+        // Watchdog recovery: terminate stuck worker & let pickSlot() auto-respawn a clean replacement!
+        abortBrokenSlot(slot, true);
+        finish(null);
+      }, jobTimeoutMs);
       w.addEventListener('message', onMsg);
       w.addEventListener('error', onErr);
       try {
@@ -343,13 +438,13 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
           crispChroma: opts.crispChroma,
           fastMode: opts.fastMode,
           ultraFast: opts.ultraFast,
+          hardwareFastJpeg: opts.hardwareFastJpeg,
           sharpenStrength: opts.sharpenStrength,
         };
         w.postMessage(payload, [rgbaBuffer]);
       } catch {
-        cleanupListeners();
-        slot.broken = true;
-        resolve(null);
+        abortBrokenSlot(slot, true);
+        finish(null);
       }
     });
   };
@@ -366,19 +461,37 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
     const jobId = `tr_${++seq}_${Date.now()}`;
 
     return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const cleanupListeners = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        slot.pendingAborts.delete(abortFromSibling);
         slot.inFlight = Math.max(0, slot.inFlight - 1);
         w.removeEventListener('message', onMsg);
         w.removeEventListener('error', onErr);
       };
+      const finish = (
+        val: { bytes: Uint8Array; width: number; height: number; isGrayscale: boolean } | null
+      ) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolve(val);
+      };
+      const abortFromSibling = () => finish(null);
+      slot.pendingAborts.add(abortFromSibling);
+
       const onMsg = (
         ev: MessageEvent<{ id?: string; type?: string; data?: TranscodeDiskImageWorkerResult; error?: string }>
       ) => {
         const msg = ev.data;
         if (!msg || msg.id !== jobId) return;
-        cleanupListeners();
         if (msg.type === 'success' && msg.data?.jpegBuffer) {
-          resolve({
+          consecutivePoolFailures = 0;
+          finish({
             bytes: new Uint8Array(msg.data.jpegBuffer),
             width: msg.data.width,
             height: msg.data.height,
@@ -388,26 +501,32 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
           if (msg.error && /OffscreenCanvas|createImageBitmap/i.test(msg.error)) {
             diskTranscodeUnsupported = true;
           }
-          resolve(null);
+          finish(null);
         }
       };
       const onErr = () => {
-        cleanupListeners();
-        slot.broken = true;
-        try {
-          w.terminate();
-        } catch {
-          // ignore
-        }
-        resolve(null);
+        abortBrokenSlot(slot, true);
+        finish(null);
       };
+      timer = setTimeout(() => {
+        // Watchdog recovery: terminate stuck worker & auto-respawn a fresh replacement on next job!
+        abortBrokenSlot(slot, true);
+        finish(null);
+      }, jobTimeoutMs);
       w.addEventListener('message', onMsg);
       w.addEventListener('error', onErr);
       try {
+        if (req.colorType === 'indexed') {
+          finish(null);
+          return;
+        }
         const payload: CompressWorkerJob = {
           id: jobId,
           kind: 'transcode-disk-image',
           rawBuffer: req.rawBuffer,
+          sourceFile: req.sourceFile,
+          fileStart: req.fileStart,
+          fileLen: req.fileLen,
           streamKind: req.streamKind,
           srcWidth: req.srcWidth,
           srcHeight: req.srcHeight,
@@ -423,13 +542,19 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
           crispChroma: req.crispChroma,
           fastMode: req.fastMode,
           ultraFast: req.ultraFast,
+          hardwareFastJpeg: req.hardwareFastJpeg,
+          fastGiantDecode: req.fastGiantDecode,
+          allowGpuCanvas: req.allowGpuCanvas,
           sharpenBoost: req.sharpenBoost,
         };
-        w.postMessage(payload, [req.rawBuffer]);
+        if (req.rawBuffer) {
+          w.postMessage(payload, [req.rawBuffer]);
+        } else {
+          w.postMessage(payload);
+        }
       } catch {
-        cleanupListeners();
-        slot.broken = true;
-        resolve(null);
+        abortBrokenSlot(slot, true);
+        finish(null);
       }
     });
   };
@@ -503,6 +628,50 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
       throw new Error('JPEG encoding failed for page buffer.');
     },
     encodeCanvas: async (canvas, opts) => {
+      // ULTRA-FAST ZERO-READBACK DIRECT NATIVE JPEG PATH (Compress by Part Tier 2):
+      // Skips 20 MB getImageData readback + worker transfer + 20 MB putImageData upload!
+      // Runs directly on Chromium's native C++ multithreaded libjpeg-turbo encoder thread pool,
+      // now including hardware ctx.filter acceleration for Grayscale & Enhance Text Contrast!
+      if (opts.hardwareFastJpeg) {
+        try {
+          const needsFilter = Boolean(opts.grayscale || opts.enhanceTextContrast);
+          if (!needsFilter) {
+            const directBytes = await canvasToJpegBytes(canvas, opts.quality);
+            if (directBytes && directBytes.byteLength >= 64) {
+              return { bytes: directBytes, isGrayscale: false };
+            }
+          } else {
+            const tmp = document.createElement('canvas');
+            tmp.width = canvas.width;
+            tmp.height = canvas.height;
+            try {
+              const tCtx = tmp.getContext('2d', { willReadFrequently: true });
+              if (tCtx && 'filter' in tCtx) {
+                const filterStr =
+                  opts.grayscale && opts.enhanceTextContrast
+                    ? 'grayscale(1) contrast(1.24) brightness(1.04)'
+                    : opts.grayscale
+                    ? 'grayscale(1)'
+                    : 'contrast(1.22) brightness(1.03)';
+                tCtx.filter = filterStr;
+                const applied = typeof tCtx.filter === 'string' && tCtx.filter !== 'none';
+                if (applied) {
+                  tCtx.drawImage(canvas, 0, 0);
+                  tCtx.filter = 'none';
+                  const directBytes = await canvasToJpegBytes(tmp, opts.quality);
+                  if (directBytes && directBytes.byteLength >= 64) {
+                    return { bytes: directBytes, isGrayscale: false };
+                  }
+                }
+              }
+            } finally {
+              releaseCanvas(tmp);
+            }
+          }
+        } catch {
+          // Fall through cleanly to worker encoder below
+        }
+      }
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -530,12 +699,414 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
       ? (req) => transcodeDiskImageInWorker(req)
       : undefined,
     dispose: () => {
-      for (const s of slots) {
-        try {
-          s.worker.terminate();
-        } catch {
-          // ignore
+      const snapshot = [...slots];
+      for (const s of snapshot) {
+        abortBrokenSlot(s, false);
+      }
+      slots.length = 0;
+    },
+  };
+}
+
+/**
+ * Ultra-Lightweight Dedicated Fast Disk-Image Worker Pool (Compress by Part ONLY).
+ * - Uses `fastDiskImageWorker.ts`: ZERO `pdf-lib`, ZERO static WASM (<10 ms startup, <4 MB RAM/worker!)
+ * - Registers the master `File` ONCE per worker (`init-source-file`) -> eliminates 5,000+ File IPC clones!
+ * - Supports 1-shot single-decode `calibrate-image-batch` + `/Indexed` palette images + zero-copy ArrayBuffer transfer!
+ * - Strictly isolated to Compress by Part (Normal PDF Compressor stays on `createMozJpegPageEncoderSession`).
+ */
+function createFastDiskImageWorkerSession(): DiskSliceCompressEncoderSession & { dispose: () => void } {
+  const deviceForm = detectDeviceFormFactor();
+  const isMobileOrTablet = deviceForm.isMobileOrTablet;
+  const deviceMem =
+    typeof navigator !== 'undefined' ? (navigator as unknown as { deviceMemory?: number }).deviceMemory : undefined;
+  const hwCores =
+    typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+
+  // Lightweight worker (<4 MB RAM each, zero pdf-lib, zero static WASM):
+  // Balanced sweet spot on Mobile/Tablet (3–4 workers -> saturates big cores WITHOUT Android Chrome GC pauses
+  // or CPU thermal throttling against OPFS/main threads!) and 4–8 workers on Desktop/Laptop.
+  const targetPoolSize = isMobileOrTablet
+    ? typeof deviceMem === 'number' && deviceMem <= 3
+      ? 2
+      : typeof deviceMem === 'number' && deviceMem <= 4
+      ? 3
+      : Math.min(4, Math.max(3, Math.floor(hwCores * 0.5)))
+    : typeof deviceMem === 'number' && deviceMem <= 4
+    ? 4
+    : Math.min(8, Math.max(4, hwCores));
+
+  interface FastWorkerSlot {
+    worker: Worker;
+    inFlight: number;
+    broken: boolean;
+    fileRegistered: boolean;
+    pendingAborts: Set<() => void>;
+  }
+
+  const slots: FastWorkerSlot[] = [];
+  let workerBroken = !isIsolatedWorkerAvailable();
+  let consecutivePoolFailures = 0;
+  let currentSourceFile: File | null = null;
+  let seq = 0;
+  const MAX_POOL_FAILURES = 32;
+  const TRANSCODE_TIMEOUT_MS = 18_000;
+  const CALIBRATE_TIMEOUT_MS = 24_000;
+
+  const postInitFileToSlot = (slot: FastWorkerSlot, file: File | null): Promise<void> => {
+    if (slot.broken) return Promise.resolve();
+    const w = slot.worker;
+    const jobId = `finit_${++seq}_${Date.now()}`;
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        slot.pendingAborts.delete(done);
+        w.removeEventListener('message', onMsg);
+        w.removeEventListener('error', onErr);
+        resolve();
+      };
+      const onMsg = (ev: MessageEvent<FastDiskWorkerResponse>) => {
+        if (!ev.data || ev.data.id !== jobId) return;
+        slot.fileRegistered = Boolean(file);
+        done();
+      };
+      const onErr = () => {
+        done();
+      };
+      slot.pendingAborts.add(done);
+      timer = setTimeout(done, 4000);
+      w.addEventListener('message', onMsg);
+      w.addEventListener('error', onErr);
+      try {
+        const msg: FastDiskWorkerRequest = { id: jobId, kind: 'init-source-file', file };
+        w.postMessage(msg);
+      } catch {
+        done();
+      }
+    });
+  };
+
+  const spawnSlot = (): FastWorkerSlot | null => {
+    try {
+      const slot: FastWorkerSlot = {
+        worker: createFastDiskImageWorker(),
+        inFlight: 0,
+        broken: false,
+        fileRegistered: false,
+        pendingAborts: new Set(),
+      };
+      slots.push(slot);
+      // If master File is already registered, queue init-source-file immediately in FIFO order before any job!
+      if (currentSourceFile) {
+        const msg: FastDiskWorkerRequest = {
+          id: `finit_auto_${++seq}`,
+          kind: 'init-source-file',
+          file: currentSourceFile,
+        };
+        slot.worker.postMessage(msg);
+        slot.fileRegistered = true;
+      }
+      return slot;
+    } catch {
+      return null;
+    }
+  };
+
+  const abortBrokenSlot = (slot: FastWorkerSlot, countFailure = true) => {
+    if (slot.broken) return;
+    slot.broken = true;
+    const idx = slots.indexOf(slot);
+    if (idx >= 0) slots.splice(idx, 1);
+    try {
+      slot.worker.terminate();
+    } catch {
+      // ignore
+    }
+    if (countFailure) {
+      consecutivePoolFailures++;
+      if (consecutivePoolFailures >= MAX_POOL_FAILURES) {
+        workerBroken = true;
+      }
+    }
+    const aborts = Array.from(slot.pendingAborts);
+    slot.pendingAborts.clear();
+    for (const fn of aborts) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  // Pre-warm all lightweight workers immediately (<10 ms total, <4 MB each!)
+  if (!workerBroken) {
+    for (let i = 0; i < targetPoolSize; i++) {
+      const created = spawnSlot();
+      if (!created) {
+        if (slots.length === 0) workerBroken = true;
+        break;
+      }
+    }
+  }
+
+  const pickSlot = (): FastWorkerSlot | null => {
+    if (workerBroken) return null;
+    const live = slots.filter((s) => !s.broken);
+    const idle = live.find((s) => s.inFlight === 0);
+    if (idle) return idle;
+    if (live.length < targetPoolSize) {
+      const created = spawnSlot();
+      if (created) return created;
+      if (live.length === 0) {
+        workerBroken = true;
+        return null;
+      }
+    }
+    if (live.length === 0) {
+      workerBroken = true;
+      return null;
+    }
+    live.sort((a, b) => a.inFlight - b.inFlight);
+    return live[0];
+  };
+
+  const registerSourceFile = async (file: File | null): Promise<void> => {
+    currentSourceFile = file;
+    const live = slots.filter((s) => !s.broken);
+    if (live.length === 0) return;
+    await Promise.all(live.map((s) => postInitFileToSlot(s, file)));
+  };
+
+  const transcodeDiskImage = (
+    req: DiskImageTranscodeRequest
+  ): Promise<{ bytes: Uint8Array; width: number; height: number; isGrayscale: boolean } | null> => {
+    if (workerBroken) return Promise.resolve(null);
+    const slot = pickSlot();
+    if (!slot) return Promise.resolve(null);
+    const w = slot.worker;
+    slot.inFlight++;
+    const jobId = `ftx_${++seq}_${Date.now()}`;
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
         }
+        slot.pendingAborts.delete(abortFromSibling);
+        slot.inFlight = Math.max(0, slot.inFlight - 1);
+        w.removeEventListener('message', onMsg);
+        w.removeEventListener('error', onErr);
+      };
+      const finish = (
+        val: { bytes: Uint8Array; width: number; height: number; isGrayscale: boolean } | null
+      ) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+      const abortFromSibling = () => finish(null);
+      slot.pendingAborts.add(abortFromSibling);
+
+      const onMsg = (ev: MessageEvent<FastDiskWorkerResponse>) => {
+        const msg = ev.data;
+        if (!msg || msg.id !== jobId) return;
+        if (msg.type === 'success' && msg.data && 'jpegBuffer' in msg.data) {
+          const ok = msg.data as FastDiskTranscodeSuccess;
+          consecutivePoolFailures = 0;
+          finish({
+            bytes: new Uint8Array(ok.jpegBuffer),
+            width: ok.width,
+            height: ok.height,
+            isGrayscale: Boolean(ok.isGrayscale),
+          });
+        } else {
+          finish(null);
+        }
+      };
+      const onErr = () => {
+        abortBrokenSlot(slot, true);
+        finish(null);
+      };
+      timer = setTimeout(() => {
+        abortBrokenSlot(slot, true);
+        finish(null);
+      }, TRANSCODE_TIMEOUT_MS);
+
+      w.addEventListener('message', onMsg);
+      w.addEventListener('error', onErr);
+
+      try {
+        const payload: FastDiskWorkerRequest = {
+          id: jobId,
+          kind: 'transcode-disk-image',
+          rawBuffer: req.rawBuffer,
+          sourceFile: req.rawBuffer || slot.fileRegistered ? undefined : req.sourceFile,
+          fileStart: req.fileStart,
+          fileLen: req.fileLen,
+          streamKind: req.streamKind,
+          srcWidth: req.srcWidth,
+          srcHeight: req.srcHeight,
+          colorType: req.colorType,
+          indexedPalette: req.indexedPalette,
+          indexedBaseComps: req.indexedBaseComps,
+          invertedDecode: req.invertedDecode,
+          predictor: req.predictor,
+          predictorColors: req.predictorColors,
+          predictorColumns: req.predictorColumns,
+          maxEdge: req.maxEdge,
+          quality: req.quality,
+          grayscale: req.grayscale,
+          enhanceTextContrast: req.enhanceTextContrast,
+          fastGiantDecode: req.fastGiantDecode,
+        };
+        if (req.rawBuffer) {
+          w.postMessage(payload, [req.rawBuffer]);
+        } else {
+          w.postMessage(payload);
+        }
+      } catch {
+        abortBrokenSlot(slot, true);
+        finish(null);
+      }
+    });
+  };
+
+  const calibrateDiskImageBatch = (req: DiskImageCalibrateBatchRequest): Promise<number[] | null> => {
+    if (workerBroken) return Promise.resolve(null);
+    const slot = pickSlot();
+    if (!slot) return Promise.resolve(null);
+    const w = slot.worker;
+    slot.inFlight++;
+    const jobId = `fcal_${++seq}_${Date.now()}`;
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        slot.pendingAborts.delete(abortFromSibling);
+        slot.inFlight = Math.max(0, slot.inFlight - 1);
+        w.removeEventListener('message', onMsg);
+        w.removeEventListener('error', onErr);
+      };
+      const finish = (val: number[] | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+      const abortFromSibling = () => finish(null);
+      slot.pendingAborts.add(abortFromSibling);
+
+      const onMsg = (ev: MessageEvent<FastDiskWorkerResponse>) => {
+        const msg = ev.data;
+        if (!msg || msg.id !== jobId) return;
+        if (msg.type === 'success' && msg.data && 'sizes' in msg.data) {
+          const ok = msg.data as FastDiskCalibrateBatchSuccess;
+          consecutivePoolFailures = 0;
+          finish(ok.sizes);
+        } else {
+          finish(null);
+        }
+      };
+      const onErr = () => {
+        abortBrokenSlot(slot, true);
+        finish(null);
+      };
+      timer = setTimeout(() => {
+        abortBrokenSlot(slot, true);
+        finish(null);
+      }, CALIBRATE_TIMEOUT_MS);
+
+      w.addEventListener('message', onMsg);
+      w.addEventListener('error', onErr);
+
+      try {
+        const payload: FastDiskWorkerRequest = {
+          id: jobId,
+          kind: 'calibrate-image-batch',
+          rawBuffer: req.rawBuffer,
+          sourceFile: req.rawBuffer || slot.fileRegistered ? undefined : req.sourceFile,
+          fileStart: req.fileStart,
+          fileLen: req.fileLen,
+          streamKind: req.streamKind,
+          srcWidth: req.srcWidth,
+          srcHeight: req.srcHeight,
+          colorType: req.colorType,
+          indexedPalette: req.indexedPalette,
+          indexedBaseComps: req.indexedBaseComps,
+          invertedDecode: req.invertedDecode,
+          predictor: req.predictor,
+          predictorColors: req.predictorColors,
+          predictorColumns: req.predictorColumns,
+          grayscale: req.grayscale,
+          enhanceTextContrast: req.enhanceTextContrast,
+          fastGiantDecode: req.fastGiantDecode,
+          points: req.points,
+        };
+        if (req.rawBuffer) {
+          w.postMessage(payload, [req.rawBuffer]);
+        } else {
+          w.postMessage(payload);
+        }
+      } catch {
+        abortBrokenSlot(slot, true);
+        finish(null);
+      }
+    });
+  };
+
+  const encodeRgbaLocalStub = async (
+    rgbaBytes: Uint8ClampedArray,
+    width: number,
+    height: number,
+    opts: { quality: number }
+  ): Promise<{ bytes: Uint8Array; isGrayscale: boolean }> => {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        const outData = ctx.createImageData(width, height);
+        outData.data.set(rgbaBytes);
+        ctx.putImageData(outData, 0, 0);
+      }
+      return {
+        bytes: await canvasToJpegBytes(canvas, opts.quality),
+        isGrayscale: false,
+      };
+    } finally {
+      releaseCanvas(canvas);
+    }
+  };
+
+  return {
+    poolSize: targetPoolSize,
+    registerSourceFile,
+    transcodeDiskImage,
+    calibrateDiskImageBatch,
+    encodeRgbaCopy: (rgbaBytes, width, height, opts) =>
+      encodeRgbaLocalStub(new Uint8ClampedArray(rgbaBytes), width, height, opts),
+    encodeRgbaOwned: (rgbaBuffer, width, height, opts) =>
+      encodeRgbaLocalStub(new Uint8ClampedArray(rgbaBuffer), width, height, opts),
+    dispose: () => {
+      currentSourceFile = null;
+      const snapshot = [...slots];
+      for (const s of snapshot) {
+        abortBrokenSlot(s, false);
       }
       slots.length = 0;
     },
@@ -2337,6 +2908,9 @@ async function runStreamingLargePdfCompress(
     smallestTextPriority?: boolean;
     respectUserDpi?: boolean;
     skipExtraRefinementPass?: boolean;
+    maxWorkers?: number;
+    ultraFastWasm?: boolean;
+    presetCalibration?: { dpi: number; quality: number };
     onProgress?: (progress: number, message: string) => void;
   }
 ): Promise<{
@@ -2348,7 +2922,7 @@ async function runStreamingLargePdfCompress(
 }> {
   const pdfjsLib = await getPdfJs();
   const { pdf: pdfJsDoc, cleanup } = await openPdfJsDocumentFromFile(pdfjsLib, file);
-  const encoderSession = createMozJpegPageEncoderSession();
+  const encoderSession = createMozJpegPageEncoderSession(opts.maxWorkers);
 
   try {
     const totalPages = pdfJsDoc.numPages;
@@ -2423,8 +2997,10 @@ async function runStreamingLargePdfCompress(
       }
     };
 
-    // Fast parallel pre-calibration on up to 5 interior-weighted sample pages
-    const samplePages = selectRepresentativeSamplePages(targetPages);
+    // Fast parallel pre-calibration on up to 5 interior-weighted sample pages (3 samples in ultra-fast Compress by Part Tier 2)
+    const samplePages = opts.ultraFastWasm
+      ? selectRepresentativeSamplePages(targetPages).slice(0, 3)
+      : selectRepresentativeSamplePages(targetPages);
 
     const isCrispDocTransform = Boolean(opts.grayscale || opts.enhanceTextContrast);
     const isTextPrioritySmallest = Boolean(
@@ -2447,7 +3023,17 @@ async function runStreamingLargePdfCompress(
         : initialPerPageBudget >= 24 * 1024
         ? 160
         : 132;
-    const maxStartDpi = hasTarget
+    const partTurboDpiCap =
+      opts.ultraFastWasm && (numPages >= 80 || file.size >= 80 * 1024 * 1024)
+        ? isTextPrioritySmallest
+          ? 115
+          : 140
+        : opts.ultraFastWasm && (numPages >= 40 || file.size >= 40 * 1024 * 1024)
+        ? isTextPrioritySmallest
+          ? 125
+          : 150
+        : 300;
+    const rawMaxStartDpi = hasTarget
       ? opts.respectUserDpi
         ? Math.max(96, Math.min(300, Math.min(budgetStartDpi, Math.round(userDpiCap * 1.2))))
         : budgetStartDpi
@@ -2460,6 +3046,7 @@ async function runStreamingLargePdfCompress(
           Math.max(150, Math.round(opts.dpi || 165)),
           file.size > 300 * 1024 * 1024 && numPages > 500 ? 185 : 225
         );
+    const maxStartDpi = Math.min(rawMaxStartDpi, partTurboDpiCap);
 
     const dpiTiers = Array.from(
       new Set(
@@ -2499,137 +3086,175 @@ async function runStreamingLargePdfCompress(
       ? Math.max(0.32, Math.min(requestedQ, 0.56))
       : Math.min(requestedQ, 0.58);
 
-    // Render streaming calibration sample pages ONCE at top DPI, then downscale in ~1ms for lower tiers!
-    const topStreamDpi = dpiTiers[0];
-    const baseStreamSamples: Array<{ canvas: HTMLCanvasElement; widthPt: number; heightPt: number }> = [];
-    try {
-      for (const pNum of samplePages) {
-        baseStreamSamples.push(await renderSampleCanvas(pNum, topStreamDpi));
-      }
-
-      for (let t = 0; t < dpiTiers.length; t++) {
-        const testDpi = dpiTiers[t];
-        const isLast = t === dpiTiers.length - 1;
-        opts.onProgress?.(
-          5 + Math.round((t / dpiTiers.length) * 6),
-          `Balancing clarity & file size (${testDpi} DPI)...`
-        );
-        const tempCanvases: HTMLCanvasElement[] = [];
-        const cachedRgbaFrames: Array<{ rgba: Uint8ClampedArray; width: number; height: number }> = [];
-        try {
-          const ratio = testDpi / Math.max(1, topStreamDpi);
-          for (const base of baseStreamSamples) {
-            let targetCanvas = base.canvas;
-            if (ratio < 0.995) {
-              const tw = Math.max(32, Math.round(base.canvas.width * ratio));
-              const th = Math.max(32, Math.round(base.canvas.height * ratio));
-              targetCanvas = renderDownscaledCanvas(base.canvas, base.canvas.width, base.canvas.height, tw, th);
-              tempCanvases.push(targetCanvas);
-            }
-            const extracted = extractCanvasRgbaOnce(targetCanvas);
-            if (extracted) cachedRgbaFrames.push(extracted);
-          }
-
-          const measureProj = async (q: number): Promise<number> => {
-            const encs = await Promise.all(
-              cachedRgbaFrames.map((f) =>
-                encoderSession.encodeRgbaCopy(f.rgba, f.width, f.height, {
-                  quality: q,
-                  grayscale: opts.grayscale,
-                  enhanceTextContrast: opts.enhanceTextContrast,
-                  // In Smallest Text-Priority mode, disable paper-white clipping so faint watermarks & tinted backgrounds stay 100% intact!
-                  cleanPaperBackground: !isTextPrioritySmallest,
-                  crispChroma: q >= 0.82 && initialPerPageBudget >= 240 * 1024,
-                  fastMode: true,
-                  sharpenStrength: 0,
-                })
-              )
-            );
-            const sum = encs.reduce((acc, r) => acc + r.bytes.byteLength, 0);
-            return (sum / Math.max(1, cachedRgbaFrames.length)) * numPages;
-          };
-
-          const hiQ = hasTarget ? 0.88 : requestedQ;
-          const hiProj = await measureProj(hiQ);
-          if (hiProj <= totalJpegBudget * 0.98) {
-            appliedDpi = testDpi;
-            startQuality = hiQ;
-            break;
-          }
-
-          const loQ = isCrispDocTransform
-            ? isLast
-              ? 0.56
-              : testDpi >= 210
-              ? 0.68
-              : testDpi >= 185
-              ? 0.62
-              : 0.58
-            : isTextPrioritySmallest
-            ? isLast
-              ? 0.3
-              : testDpi >= 175
-              ? 0.54
-              : testDpi >= 140
-              ? 0.44
-              : 0.36
-            : isLast
-            ? 0.26
-            : testDpi >= 180
-            ? 0.58
-            : testDpi >= 145
-            ? 0.5
-            : testDpi >= 110
-            ? 0.42
-            : 0.34;
-          const estQ = Math.max(
-            loQ,
-            Math.min(hiQ - 0.03, hiQ * Math.pow(totalJpegBudget / Math.max(1, hiProj), 0.78))
-          );
-          const estProj = await measureProj(estQ);
-          let lo = loQ;
-          let hi = hiQ;
-          let winQ = -1;
-
-          if (estProj <= totalJpegBudget * 0.975) {
-            winQ = estQ;
-            lo = estQ;
-          } else {
-            hi = estQ;
-            if (estQ > loQ + 0.025) {
-              const loProj = await measureProj(loQ);
-              if (loProj <= totalJpegBudget * 0.98 || isLast) {
-                winQ = loQ;
-                lo = loQ;
-              }
-            } else if (isLast) {
-              winQ = loQ;
-            }
-          }
-
-          if (winQ > 0) {
-            for (let s = 0; s < 3; s++) {
-              if (hi - lo < 0.03) break;
-              const mid = (lo + hi) / 2;
-              const midProj = await measureProj(mid);
-              if (midProj <= totalJpegBudget * 0.975) {
-                winQ = mid;
-                lo = mid;
-              } else {
-                hi = mid;
-              }
-            }
-            appliedDpi = testDpi;
-            startQuality = Number(winQ.toFixed(2));
-            break;
-          }
-        } finally {
-          tempCanvases.forEach((c) => releaseCanvas(c));
+    // Compress by Part Tier 2 shared calibration reuse: skip sample rendering & calibration completely on Parts 2–10!
+    if (
+      opts.presetCalibration &&
+      opts.presetCalibration.dpi >= 72 &&
+      opts.presetCalibration.quality > 0
+    ) {
+      appliedDpi = Math.max(72, Math.min(300, Math.round(opts.presetCalibration.dpi)));
+      startQuality = Math.max(0.24, Math.min(0.92, Number(opts.presetCalibration.quality.toFixed(2))));
+    } else {
+      // Render streaming calibration sample pages ONCE at top DPI, then downscale in ~1ms for lower tiers!
+      const topStreamDpi = dpiTiers[0];
+      const baseStreamSamples: Array<{ canvas: HTMLCanvasElement; widthPt: number; heightPt: number }> = [];
+      try {
+        for (const pNum of samplePages) {
+          baseStreamSamples.push(await renderSampleCanvas(pNum, topStreamDpi));
         }
-        await maybeYield();
+
+        for (let t = 0; t < dpiTiers.length; t++) {
+          const testDpi = dpiTiers[t];
+          const isLast = t === dpiTiers.length - 1;
+          opts.onProgress?.(
+            5 + Math.round((t / dpiTiers.length) * 6),
+            `Balancing clarity & file size (${testDpi} DPI)...`
+          );
+          const tempCanvases: HTMLCanvasElement[] = [];
+          const directCanvases: HTMLCanvasElement[] = [];
+          const cachedRgbaFrames: Array<{ rgba: Uint8ClampedArray; width: number; height: number }> = [];
+          try {
+            const ratio = testDpi / Math.max(1, topStreamDpi);
+            for (const base of baseStreamSamples) {
+              let targetCanvas = base.canvas;
+              if (ratio < 0.995) {
+                const tw = Math.max(32, Math.round(base.canvas.width * ratio));
+                const th = Math.max(32, Math.round(base.canvas.height * ratio));
+                targetCanvas = renderDownscaledCanvas(base.canvas, base.canvas.width, base.canvas.height, tw, th);
+                tempCanvases.push(targetCanvas);
+              }
+              if (opts.ultraFastWasm) {
+                // Direct hardware-native JPEG calibration (0 getImageData readback, 0 WASM -> 15×–25× faster!)
+                directCanvases.push(targetCanvas);
+              } else {
+                const extracted = extractCanvasRgbaOnce(targetCanvas);
+                if (extracted) cachedRgbaFrames.push(extracted);
+              }
+            }
+
+            const measureProj = async (q: number): Promise<number> => {
+              if (opts.ultraFastWasm) {
+                const encs = await Promise.all(
+                  directCanvases.map((c) =>
+                    encoderSession.encodeCanvas(c, {
+                      quality: q,
+                      grayscale: opts.grayscale,
+                      enhanceTextContrast: opts.enhanceTextContrast,
+                      cleanPaperBackground: !isTextPrioritySmallest,
+                      crispChroma: false,
+                      fastMode: true,
+                      ultraFast: true,
+                      hardwareFastJpeg: true,
+                      sharpenStrength: 0,
+                    })
+                  )
+                );
+                const sum = encs.reduce((acc, r) => acc + r.bytes.byteLength, 0);
+                return (sum / Math.max(1, directCanvases.length)) * numPages;
+              }
+              const encs = await Promise.all(
+                cachedRgbaFrames.map((f) =>
+                  encoderSession.encodeRgbaCopy(f.rgba, f.width, f.height, {
+                    quality: q,
+                    grayscale: opts.grayscale,
+                    enhanceTextContrast: opts.enhanceTextContrast,
+                    // In Smallest Text-Priority mode, disable paper-white clipping so faint watermarks & tinted backgrounds stay 100% intact!
+                    cleanPaperBackground: !isTextPrioritySmallest,
+                    crispChroma: q >= 0.82 && initialPerPageBudget >= 240 * 1024,
+                    fastMode: true,
+                    ultraFast: false,
+                    hardwareFastJpeg: false,
+                    sharpenStrength: 0,
+                  })
+                )
+              );
+              const sum = encs.reduce((acc, r) => acc + r.bytes.byteLength, 0);
+              return (sum / Math.max(1, cachedRgbaFrames.length)) * numPages;
+            };
+
+            const hiQ = hasTarget ? 0.88 : requestedQ;
+            const hiProj = await measureProj(hiQ);
+            if (hiProj <= totalJpegBudget * 0.98) {
+              appliedDpi = testDpi;
+              startQuality = hiQ;
+              break;
+            }
+
+            const loQ = isCrispDocTransform
+              ? isLast
+                ? 0.56
+                : testDpi >= 210
+                ? 0.68
+                : testDpi >= 185
+                ? 0.62
+                : 0.58
+              : isTextPrioritySmallest
+              ? isLast
+                ? 0.3
+                : testDpi >= 175
+                ? 0.54
+                : testDpi >= 140
+                ? 0.44
+                : 0.36
+              : isLast
+              ? 0.26
+              : testDpi >= 180
+              ? 0.58
+              : testDpi >= 145
+              ? 0.5
+              : testDpi >= 110
+              ? 0.42
+              : 0.34;
+            const estQ = Math.max(
+              loQ,
+              Math.min(hiQ - 0.03, hiQ * Math.pow(totalJpegBudget / Math.max(1, hiProj), 0.78))
+            );
+            const estProj = await measureProj(estQ);
+            let lo = loQ;
+            let hi = hiQ;
+            let winQ = -1;
+
+            if (estProj <= totalJpegBudget * 0.975) {
+              winQ = estQ;
+              lo = estQ;
+            } else {
+              hi = estQ;
+              if (estQ > loQ + 0.025) {
+                const loProj = await measureProj(loQ);
+                if (loProj <= totalJpegBudget * 0.98 || isLast) {
+                  winQ = loQ;
+                  lo = loQ;
+                }
+              } else if (isLast) {
+                winQ = loQ;
+              }
+            }
+
+            if (winQ > 0) {
+              const refineSteps = opts.ultraFastWasm ? 1 : 3;
+              for (let s = 0; s < refineSteps; s++) {
+                if (hi - lo < 0.03) break;
+                const mid = (lo + hi) / 2;
+                const midProj = await measureProj(mid);
+                if (midProj <= totalJpegBudget * 0.975) {
+                  winQ = mid;
+                  lo = mid;
+                } else {
+                  hi = mid;
+                }
+              }
+              appliedDpi = testDpi;
+              startQuality = Number(winQ.toFixed(2));
+              break;
+            }
+          } finally {
+            tempCanvases.forEach((c) => releaseCanvas(c));
+          }
+          await maybeYield();
+        }
+      } finally {
+        baseStreamSamples.forEach((s) => releaseCanvas(s.canvas));
       }
-    } finally {
-      baseStreamSamples.forEach((s) => releaseCanvas(s.canvas));
     }
 
     // Clean-Source Multi-Pass Streaming PDF 1.4 OPFS Disk Writer (zero RAM bloat even for 1–4 GB outputs!).
@@ -2731,7 +3356,7 @@ async function runStreamingLargePdfCompress(
           qSum += item.usedQ;
           writtenCount++;
 
-          if (writtenCount === numPages || writtenCount % Math.max(1, batchSize) === 0) {
+          if (writtenCount === 1 || writtenCount === numPages || writtenCount % Math.max(1, Math.min(2, batchSize)) === 0) {
             const mbWritten = (writer.byteCursor / (1024 * 1024)).toFixed(1);
             opts.onProgress?.(
               progressBase + Math.round((writtenCount / numPages) * progressSpan),
@@ -2785,22 +3410,40 @@ async function runStreamingLargePdfCompress(
                 cleanPaperBackground: !isTextPrioritySmallest,
                 crispChroma: usedQ >= 0.82 && snapBudget >= 240 * 1024,
                 fastMode,
+                ultraFast: Boolean(opts.ultraFastWasm),
+                hardwareFastJpeg: Boolean(opts.ultraFastWasm),
                 sharpenStrength:
                   opts.sharpenBoost !== false && !opts.enhanceTextContrast && passDpi <= 165 ? 0.14 : 0,
               });
               let jpgBytes = enc.bytes;
               let isGray = enc.isGrayscale;
 
-              const outlierLimit = snapAhead ? 1.55 : 1.28;
-              const minRetryQ = isCrispDocTransform ? 0.52 : isTextPrioritySmallest ? 0.3 : 0.24;
-              if (jpgBytes.byteLength > snapBudget * outlierLimit && usedQ > minRetryQ) {
+              const outlierLimit = opts.ultraFastWasm
+                ? snapAhead
+                  ? 2.0
+                  : 1.85
+                : snapAhead
+                ? 1.48
+                : 1.2;
+              const minRetryQ = isCrispDocTransform ? 0.52 : hasTarget ? 0.2 : isTextPrioritySmallest ? 0.3 : 0.24;
+              if (
+                jpgBytes.byteLength > snapBudget * outlierLimit &&
+                (usedQ > minRetryQ + 0.02 || (hasTarget && Math.max(workCanvas.width, workCanvas.height) > 560))
+              ) {
                 const ratio = snapBudget / jpgBytes.byteLength;
                 let didDownscale = false;
-                const minDownscaleDim = isCrispDocTransform ? 1900 : isTextPrioritySmallest ? 1020 : 600;
-                if (ratio < 0.5 && Math.max(workCanvas.width, workCanvas.height) > minDownscaleDim) {
+                const minDownscaleDim = isCrispDocTransform
+                  ? 1900
+                  : hasTarget
+                  ? 520
+                  : isTextPrioritySmallest
+                  ? 1020
+                  : 600;
+                const downscaleTrigger = hasTarget ? 0.78 : 0.5;
+                if (ratio < downscaleTrigger && Math.max(workCanvas.width, workCanvas.height) > minDownscaleDim) {
                   const downFactor = Math.max(
-                    isCrispDocTransform ? 0.86 : isTextPrioritySmallest ? 0.8 : 0.6,
-                    Math.min(0.88, Math.sqrt(ratio) * 0.95)
+                    isCrispDocTransform ? 0.86 : hasTarget ? 0.56 : isTextPrioritySmallest ? 0.8 : 0.6,
+                    Math.min(0.9, Math.sqrt(ratio) * 0.95)
                   );
                   const smaller = renderDownscaledCanvas(
                     workCanvas,
@@ -2815,7 +3458,7 @@ async function runStreamingLargePdfCompress(
                   imgH = workCanvas.height;
                   didDownscale = true;
                 }
-                const retryQ = Math.max(minRetryQ, Math.min(usedQ - 0.06, usedQ * Math.sqrt(ratio) * 0.95));
+                const retryQ = Math.max(minRetryQ, Math.min(usedQ - 0.05, usedQ * Math.sqrt(ratio) * 0.94));
                 const retry1 = await encoderSession.encodeCanvas(workCanvas, {
                   quality: retryQ,
                   grayscale: opts.grayscale,
@@ -2823,7 +3466,9 @@ async function runStreamingLargePdfCompress(
                   cleanPaperBackground: !isTextPrioritySmallest,
                   crispChroma: false,
                   fastMode,
-                  sharpenStrength: didDownscale && opts.sharpenBoost !== false && !opts.enhanceTextContrast ? 0.12 : 0,
+                  ultraFast: Boolean(opts.ultraFastWasm),
+                  hardwareFastJpeg: Boolean(opts.ultraFastWasm),
+                  sharpenStrength: didDownscale && opts.sharpenBoost !== false && !opts.enhanceTextContrast ? 0.14 : 0,
                 });
                 if (retry1.bytes.byteLength < jpgBytes.byteLength) {
                   jpgBytes = retry1.bytes;
@@ -2906,8 +3551,8 @@ async function runStreamingLargePdfCompress(
     // Clean-Source Iterative Convergence: if Pass-1 overshoots target ceiling (e.g. 100 MB vs 75 MB Balanced),
     // re-compress cleanly from original PDF pages at tightened DPI/Q until locked cleanly inside target!
     const strictCeiling = hasTarget ? rawTarget : effectiveCeiling;
-    const minStreamRetryDpi = isCrispDocTransform ? 162 : isTextPrioritySmallest ? 96 : 72;
-    const minStreamRetryQ = isCrispDocTransform ? 0.52 : isTextPrioritySmallest ? 0.3 : 0.26;
+    const minStreamRetryDpi = isCrispDocTransform ? 162 : hasTarget ? 56 : isTextPrioritySmallest ? 96 : 72;
+    const minStreamRetryQ = isCrispDocTransform ? 0.52 : hasTarget ? 0.2 : isTextPrioritySmallest ? 0.3 : 0.26;
     const maxRefinementPasses = opts.skipExtraRefinementPass ? 1 : 2;
     const retryOvershootMargin = opts.skipExtraRefinementPass ? 1.15 : 1.04;
     for (let retry = 0; retry < maxRefinementPasses; retry++) {
@@ -2971,6 +3616,9 @@ async function runCalibratedSinglePassTargetRaster(
     smallestTextPriority?: boolean;
     preferredMaxDpi?: number;
     preferredQuality?: number;
+    maxWorkers?: number;
+    ultraFastWasm?: boolean;
+    presetCalibration?: { dpi: number; quality: number };
     onProgress?: (progress: number, message: string) => void;
   }
 ): Promise<{
@@ -2983,7 +3631,7 @@ async function runCalibratedSinglePassTargetRaster(
   const { PDFDocument } = await getPdfLib();
   const pdfjsLib = await getPdfJs();
   const { pdf: pdfJsDoc, cleanup } = await openPdfJsDocumentFromFile(pdfjsLib, file);
-  const encoderSession = createMozJpegPageEncoderSession();
+  const encoderSession = createMozJpegPageEncoderSession(opts.maxWorkers);
 
   try {
     const totalPages = pdfJsDoc.numPages;
@@ -3023,8 +3671,10 @@ async function runCalibratedSinglePassTargetRaster(
       ? 8_200_000
       : 5_800_000;
 
-    // Fast parallel calibration on up to 5 interior-weighted representative pages (or all pages if <= 4!)
-    const samplePages = selectRepresentativeSamplePages(targetPages);
+    // Fast parallel calibration on up to 5 interior-weighted representative pages (3 samples in ultra-fast Compress by Part Tier 2)
+    const samplePages = opts.ultraFastWasm
+      ? selectRepresentativeSamplePages(targetPages).slice(0, 3)
+      : selectRepresentativeSamplePages(targetPages);
 
     const renderPageToCanvas = async (
       pageNum: number,
@@ -3096,170 +3746,223 @@ async function runCalibratedSinglePassTargetRaster(
     let chosenQuality = isCrispDocTransform ? 0.56 : isTextPrioritySmallest ? 0.42 : 0.36;
     let directSmallDocBytes: Uint8Array | null = null;
 
-    // Render sample pages ONCE at top DPI, then downscale in ~1ms for lower tiers!
-    const topTargetDpi = dpiTiers[0];
-    const baseTargetSamples: Array<{ canvas: HTMLCanvasElement; widthPt: number; heightPt: number }> = [];
-    try {
-      for (const pNum of samplePages) {
-        baseTargetSamples.push(await renderPageToCanvas(pNum, topTargetDpi));
-      }
-
-      for (let tIdx = 0; tIdx < dpiTiers.length; tIdx++) {
-        const tierDpi = dpiTiers[tIdx];
-        const isLastTier = tIdx === dpiTiers.length - 1;
-        opts.onProgress?.(
-          26 + Math.round((tIdx / dpiTiers.length) * 14),
-          `Balancing clarity & file size (${tierDpi} DPI)...`
-        );
-
-        const tempCanvases: HTMLCanvasElement[] = [];
-        const cachedFrames: Array<{
-          rgba: Uint8ClampedArray;
-          width: number;
-          height: number;
-          widthPt: number;
-          heightPt: number;
-        }> = [];
-        try {
-          const ratio = tierDpi / Math.max(1, topTargetDpi);
-          for (const base of baseTargetSamples) {
-            let targetCanvas = base.canvas;
-            if (ratio < 0.995) {
-              const tw = Math.max(32, Math.round(base.canvas.width * ratio));
-              const th = Math.max(32, Math.round(base.canvas.height * ratio));
-              targetCanvas = renderDownscaledCanvas(base.canvas, base.canvas.width, base.canvas.height, tw, th);
-              tempCanvases.push(targetCanvas);
-            }
-            const extracted = extractCanvasRgbaOnce(targetCanvas);
-            if (extracted) {
-              cachedFrames.push({
-                rgba: extracted.rgba,
-                width: extracted.width,
-                height: extracted.height,
-                widthPt: base.widthPt,
-                heightPt: base.heightPt,
-              });
-            }
-          }
-
-          const measureProjectedJpegTotal = async (q: number): Promise<{ projected: number; encoded: Uint8Array[] }> => {
-            const results = await Promise.all(
-              cachedFrames.map((item) =>
-                encoderSession.encodeRgbaCopy(item.rgba, item.width, item.height, {
-                  quality: q,
-                  grayscale: opts.grayscale,
-                  enhanceTextContrast: opts.enhanceTextContrast,
-                  cleanPaperBackground: !isTextPrioritySmallest,
-                  crispChroma: q >= 0.82 && bytesPerPageBudget >= 240 * 1024,
-                  fastMode: true,
-                  sharpenStrength: 0,
-                })
-              )
-            );
-            const encoded = results.map((r) => r.bytes);
-            const sampleSum = results.reduce((acc, r) => acc + r.bytes.byteLength, 0);
-            return { projected: (sampleSum / Math.max(1, cachedFrames.length)) * numPages, encoded };
-          };
-
-          // Keep Q high enough for clean edges on higher DPI tiers (avoid muddy mosquito ringing at 220 DPI Q=0.32)
-          const minQ = isCrispDocTransform
-            ? isLastTier
-              ? 0.56
-              : tierDpi >= 210
-              ? 0.68
-              : tierDpi >= 185
-              ? 0.62
-              : 0.58
-            : isTextPrioritySmallest
-            ? isLastTier
-              ? 0.42
-              : tierDpi >= 200
-              ? 0.6
-              : tierDpi >= 165
-              ? 0.52
-              : 0.46
-            : isLastTier
-            ? 0.24
-            : tierDpi >= 210
-            ? 0.62
-            : tierDpi >= 175
-            ? 0.56
-            : tierDpi >= 145
-            ? 0.5
-            : tierDpi >= 115
-            ? 0.42
-            : 0.34;
-          const maxQ =
-            typeof opts.preferredQuality === 'number' && opts.preferredQuality > 0
-              ? Math.max(minQ, Math.min(0.94, opts.preferredQuality + 0.1))
-              : 0.92;
-          const lowRes = await measureProjectedJpegTotal(minQ);
-
-          if (lowRes.projected <= totalJpegBudget * 0.98 || isLastTier) {
-            let winQ = minQ;
-            let winEncoded = lowRes.encoded;
-
-            if (lowRes.projected <= totalJpegBudget * 0.98) {
-              // Analytical jump + 3 parallel binary refinements to utilize ~96-97.5% of target MB for max clarity!
-              const estQ = Math.max(
-                minQ,
-                Math.min(maxQ, minQ * Math.pow(totalJpegBudget / Math.max(1, lowRes.projected), 0.72))
-              );
-              const probe1 = estQ > minQ + 0.025 ? await measureProjectedJpegTotal(estQ) : null;
-              let lo = minQ;
-              let hi = maxQ;
-              if (probe1) {
-                if (probe1.projected <= totalJpegBudget * 0.975) {
-                  winQ = estQ;
-                  winEncoded = probe1.encoded;
-                  lo = estQ;
-                } else {
-                  hi = estQ;
-                }
-              }
-              for (let s = 0; s < 3; s++) {
-                if (hi - lo < 0.03) break;
-                const mid = (lo + hi) / 2;
-                const probe = await measureProjectedJpegTotal(mid);
-                if (probe.projected <= totalJpegBudget * 0.975) {
-                  winQ = mid;
-                  winEncoded = probe.encoded;
-                  lo = mid;
-                } else {
-                  hi = mid;
-                }
-              }
-            }
-
-            chosenDpi = tierDpi;
-            chosenQuality = Number(winQ.toFixed(2));
-
-            if (numPages <= 4 && cachedFrames.length === numPages) {
-              const outDoc = await PDFDocument.create();
-              if (opts.stripMetadata) {
-                outDoc.setTitle('');
-                outDoc.setAuthor('');
-                outDoc.setSubject('');
-                outDoc.setKeywords([]);
-                outDoc.setCreator('');
-                outDoc.setProducer('');
-              }
-              for (let i = 0; i < cachedFrames.length; i++) {
-                const embedded = await outDoc.embedJpg(winEncoded[i]);
-                const pg = outDoc.addPage([cachedFrames[i].widthPt, cachedFrames[i].heightPt]);
-                pg.drawImage(embedded, { x: 0, y: 0, width: cachedFrames[i].widthPt, height: cachedFrames[i].heightPt });
-              }
-              directSmallDocBytes = await outDoc.save({ useObjectStreams: true, addDefaultPage: false });
-            }
-            break;
-          }
-        } finally {
-          tempCanvases.forEach((c) => releaseCanvas(c));
+    // Compress by Part Tier 2 shared calibration reuse: skip sample rendering & calibration completely on Parts 2–10!
+    if (
+      opts.presetCalibration &&
+      opts.presetCalibration.dpi >= 72 &&
+      opts.presetCalibration.quality > 0
+    ) {
+      chosenDpi = Math.max(72, Math.min(300, Math.round(opts.presetCalibration.dpi)));
+      chosenQuality = Math.max(0.24, Math.min(0.92, Number(opts.presetCalibration.quality.toFixed(2))));
+    } else {
+      // Render sample pages ONCE at top DPI, then downscale in ~1ms for lower tiers!
+      const topTargetDpi = dpiTiers[0];
+      const baseTargetSamples: Array<{ canvas: HTMLCanvasElement; widthPt: number; heightPt: number }> = [];
+      try {
+        for (const pNum of samplePages) {
+          baseTargetSamples.push(await renderPageToCanvas(pNum, topTargetDpi));
         }
-        await maybeYield();
+
+        for (let tIdx = 0; tIdx < dpiTiers.length; tIdx++) {
+          const tierDpi = dpiTiers[tIdx];
+          const isLastTier = tIdx === dpiTiers.length - 1;
+          opts.onProgress?.(
+            26 + Math.round((tIdx / dpiTiers.length) * 14),
+            `Balancing clarity & file size (${tierDpi} DPI)...`
+          );
+
+          const tempCanvases: HTMLCanvasElement[] = [];
+          const directCanvasFrames: Array<{
+            canvas: HTMLCanvasElement;
+            widthPt: number;
+            heightPt: number;
+          }> = [];
+          const cachedFrames: Array<{
+            rgba: Uint8ClampedArray;
+            width: number;
+            height: number;
+            widthPt: number;
+            heightPt: number;
+          }> = [];
+          try {
+            const ratio = tierDpi / Math.max(1, topTargetDpi);
+            for (const base of baseTargetSamples) {
+              let targetCanvas = base.canvas;
+              if (ratio < 0.995) {
+                const tw = Math.max(32, Math.round(base.canvas.width * ratio));
+                const th = Math.max(32, Math.round(base.canvas.height * ratio));
+                targetCanvas = renderDownscaledCanvas(base.canvas, base.canvas.width, base.canvas.height, tw, th);
+                tempCanvases.push(targetCanvas);
+              }
+              if (opts.ultraFastWasm) {
+                // Direct hardware-native JPEG calibration (0 getImageData readback, 0 WASM -> 15×–25× faster!)
+                directCanvasFrames.push({
+                  canvas: targetCanvas,
+                  widthPt: base.widthPt,
+                  heightPt: base.heightPt,
+                });
+              } else {
+                const extracted = extractCanvasRgbaOnce(targetCanvas);
+                if (extracted) {
+                  cachedFrames.push({
+                    rgba: extracted.rgba,
+                    width: extracted.width,
+                    height: extracted.height,
+                    widthPt: base.widthPt,
+                    heightPt: base.heightPt,
+                  });
+                }
+              }
+            }
+
+            const measureProjectedJpegTotal = async (q: number): Promise<{ projected: number; encoded: Uint8Array[] }> => {
+              if (opts.ultraFastWasm) {
+                const results = await Promise.all(
+                  directCanvasFrames.map((item) =>
+                    encoderSession.encodeCanvas(item.canvas, {
+                      quality: q,
+                      grayscale: opts.grayscale,
+                      enhanceTextContrast: opts.enhanceTextContrast,
+                      cleanPaperBackground: !isTextPrioritySmallest,
+                      crispChroma: false,
+                      fastMode: true,
+                      ultraFast: true,
+                      hardwareFastJpeg: true,
+                      sharpenStrength: 0,
+                    })
+                  )
+                );
+                const encoded = results.map((r) => r.bytes);
+                const sampleSum = results.reduce((acc, r) => acc + r.bytes.byteLength, 0);
+                return { projected: (sampleSum / Math.max(1, directCanvasFrames.length)) * numPages, encoded };
+              }
+              const results = await Promise.all(
+                cachedFrames.map((item) =>
+                  encoderSession.encodeRgbaCopy(item.rgba, item.width, item.height, {
+                    quality: q,
+                    grayscale: opts.grayscale,
+                    enhanceTextContrast: opts.enhanceTextContrast,
+                    cleanPaperBackground: !isTextPrioritySmallest,
+                    crispChroma: q >= 0.82 && bytesPerPageBudget >= 240 * 1024,
+                    fastMode: true,
+                    ultraFast: false,
+                    hardwareFastJpeg: false,
+                    sharpenStrength: 0,
+                  })
+                )
+              );
+              const encoded = results.map((r) => r.bytes);
+              const sampleSum = results.reduce((acc, r) => acc + r.bytes.byteLength, 0);
+              return { projected: (sampleSum / Math.max(1, cachedFrames.length)) * numPages, encoded };
+            };
+
+            // Keep Q high enough for clean edges on higher DPI tiers (avoid muddy mosquito ringing at 220 DPI Q=0.32)
+            const minQ = isCrispDocTransform
+              ? isLastTier
+                ? 0.56
+                : tierDpi >= 210
+                ? 0.68
+                : tierDpi >= 185
+                ? 0.62
+                : 0.58
+              : isTextPrioritySmallest
+              ? isLastTier
+                ? 0.42
+                : tierDpi >= 200
+                ? 0.6
+                : tierDpi >= 165
+                ? 0.52
+                : 0.46
+              : isLastTier
+              ? 0.24
+              : tierDpi >= 210
+              ? 0.62
+              : tierDpi >= 175
+              ? 0.56
+              : tierDpi >= 145
+              ? 0.5
+              : tierDpi >= 115
+              ? 0.42
+              : 0.34;
+            const maxQ =
+              typeof opts.preferredQuality === 'number' && opts.preferredQuality > 0
+                ? Math.max(minQ, Math.min(0.94, opts.preferredQuality + 0.1))
+                : 0.92;
+            const lowRes = await measureProjectedJpegTotal(minQ);
+
+            if (lowRes.projected <= totalJpegBudget * 0.98 || isLastTier) {
+              let winQ = minQ;
+              let winEncoded = lowRes.encoded;
+
+              if (lowRes.projected <= totalJpegBudget * 0.98) {
+                // Analytical jump + binary refinements to utilize ~96-97.5% of target MB for max clarity!
+                const estQ = Math.max(
+                  minQ,
+                  Math.min(maxQ, minQ * Math.pow(totalJpegBudget / Math.max(1, lowRes.projected), 0.72))
+                );
+                const probe1 = estQ > minQ + 0.025 ? await measureProjectedJpegTotal(estQ) : null;
+                let lo = minQ;
+                let hi = maxQ;
+                if (probe1) {
+                  if (probe1.projected <= totalJpegBudget * 0.975) {
+                    winQ = estQ;
+                    winEncoded = probe1.encoded;
+                    lo = estQ;
+                  } else {
+                    hi = estQ;
+                  }
+                }
+                const refineSteps = opts.ultraFastWasm ? 1 : 3;
+                for (let s = 0; s < refineSteps; s++) {
+                  if (hi - lo < 0.03) break;
+                  const mid = (lo + hi) / 2;
+                  const probe = await measureProjectedJpegTotal(mid);
+                  if (probe.projected <= totalJpegBudget * 0.975) {
+                    winQ = mid;
+                    winEncoded = probe.encoded;
+                    lo = mid;
+                  } else {
+                    hi = mid;
+                  }
+                }
+              }
+
+              chosenDpi = tierDpi;
+              chosenQuality = Number(winQ.toFixed(2));
+
+              const directFramesMeta = opts.ultraFastWasm ? directCanvasFrames : cachedFrames;
+              if (numPages <= 4 && directFramesMeta.length === numPages && winEncoded.length === numPages) {
+                const outDoc = await PDFDocument.create();
+                if (opts.stripMetadata) {
+                  outDoc.setTitle('');
+                  outDoc.setAuthor('');
+                  outDoc.setSubject('');
+                  outDoc.setKeywords([]);
+                  outDoc.setCreator('');
+                  outDoc.setProducer('');
+                }
+                for (let i = 0; i < directFramesMeta.length; i++) {
+                  const embedded = await outDoc.embedJpg(winEncoded[i]);
+                  const pg = outDoc.addPage([directFramesMeta[i].widthPt, directFramesMeta[i].heightPt]);
+                  pg.drawImage(embedded, {
+                    x: 0,
+                    y: 0,
+                    width: directFramesMeta[i].widthPt,
+                    height: directFramesMeta[i].heightPt,
+                  });
+                }
+                directSmallDocBytes = await outDoc.save({ useObjectStreams: true, addDefaultPage: false });
+              }
+              break;
+            }
+          } finally {
+            tempCanvases.forEach((c) => releaseCanvas(c));
+          }
+          await maybeYield();
+        }
+      } finally {
+        baseTargetSamples.forEach((s) => releaseCanvas(s.canvas));
       }
-    } finally {
-      baseTargetSamples.forEach((s) => releaseCanvas(s.canvas));
     }
 
     if (directSmallDocBytes && directSmallDocBytes.byteLength <= opts.rawTarget) {
@@ -3368,13 +4071,21 @@ async function runCalibratedSinglePassTargetRaster(
               cleanPaperBackground: !isTextPrioritySmallest,
               crispChroma: usedQ >= 0.82 && snapBudget >= 240 * 1024,
               fastMode,
+              ultraFast: Boolean(opts.ultraFastWasm),
+              hardwareFastJpeg: Boolean(opts.ultraFastWasm),
               sharpenStrength:
                 opts.sharpenBoost !== false && !opts.enhanceTextContrast && passDpi <= 165 ? 0.14 : 0,
             });
             let jpgBytes = enc.bytes;
 
             // VBR outlier guard: don't blur a rich photo/diagram page when earlier text pages saved budget!
-            const outlierLimit = snapAhead ? 1.55 : 1.24;
+            const outlierLimit = opts.ultraFastWasm
+              ? snapAhead
+                ? 2.0
+                : 1.85
+              : snapAhead
+              ? 1.55
+              : 1.24;
             const minRetryQ = isCrispDocTransform ? 0.52 : isTextPrioritySmallest ? 0.4 : 0.24;
             if (jpgBytes.byteLength > snapBudget * outlierLimit && usedQ > minRetryQ) {
               const ratio = snapBudget / jpgBytes.byteLength;
@@ -3404,6 +4115,8 @@ async function runCalibratedSinglePassTargetRaster(
                 cleanPaperBackground: !isTextPrioritySmallest,
                 crispChroma: false,
                 fastMode,
+                ultraFast: Boolean(opts.ultraFastWasm),
+                hardwareFastJpeg: Boolean(opts.ultraFastWasm),
                 sharpenStrength: didDownscale && opts.sharpenBoost !== false && !opts.enhanceTextContrast ? 0.12 : 0,
               });
               if (retry1.bytes.byteLength < jpgBytes.byteLength) {
@@ -3442,6 +4155,7 @@ async function runCalibratedSinglePassTargetRaster(
     let finalQ = result.avgQ;
 
     if (
+      !opts.ultraFastWasm &&
       result.bytes.byteLength > opts.rawTarget &&
       result.bytes.byteLength <= opts.rawTarget * 1.08 &&
       canUseQpdfWasmForBytes(result.bytes.byteLength)
@@ -3454,10 +4168,14 @@ async function runCalibratedSinglePassTargetRaster(
 
     // Clean-Source Multi-Pass Convergence: if Pass 1 overshot target, re-render cleanly from
     // pdfJsDoc (zero double-JPEG generation loss) up to 2 times until locked inside target.
+    // In Compress by Part Tier 2 (ultraFastWasm), allow at most 1 retry and only on >18% overshoot
+    // (small variance is absorbed automatically by the remaining parts' running budget!).
     const minConvergeDpi = isCrispDocTransform ? 162 : isTextPrioritySmallest ? 122 : 58;
     const minConvergeQ = isCrispDocTransform ? 0.52 : isTextPrioritySmallest ? 0.4 : 0.24;
-    for (let convergeAttempt = 1; convergeAttempt <= 2; convergeAttempt++) {
-      if (result.bytes.byteLength <= opts.rawTarget) break;
+    const maxConvergeAttempts = opts.ultraFastWasm ? 1 : 2;
+    const convergeCeiling = opts.ultraFastWasm ? opts.rawTarget * 1.18 : opts.rawTarget;
+    for (let convergeAttempt = 1; convergeAttempt <= maxConvergeAttempts; convergeAttempt++) {
+      if (result.bytes.byteLength <= convergeCeiling) break;
       const overshootRatio = opts.safeTarget / Math.max(1, result.bytes.byteLength);
       const scaleFactor = Math.max(0.62, Math.min(0.95, Math.sqrt(overshootRatio) * 0.94));
       const tightenedDpi = Math.max(minConvergeDpi, Math.round(finalDpi * scaleFactor));
@@ -3514,7 +4232,7 @@ async function enforceNeverBiggerThanOriginal(
     onProgress?: (progress: number, message: string) => void;
   }
 ): Promise<CompressPdfResult> {
-  if (opts.allowLargerDueToTransform || candidate.compressedSize <= file.size) {
+  if (candidate.savedDirectlyToDisk || opts.allowLargerDueToTransform || candidate.compressedSize <= file.size) {
     return candidate;
   }
 
@@ -3622,9 +4340,14 @@ export async function compressPdfAdvancedEngine(
     diskEnhanceContrast?: boolean;
     diskSmallestTextPriority?: boolean;
     parallelParts?: { totalParts: number; batchSize: number; cooldownMs?: number };
+    directFileHandle?: FileSystemFileHandle;
     progressCb?: (p: number, msg: string) => void;
   }) => {
-    const encSession = createMozJpegPageEncoderSession(undefined, Boolean(cfg.parallelParts));
+    const useFastDiskWorker =
+      Boolean(cfg.parallelParts) && isIsolatedWorkerAvailable() && typeof OffscreenCanvas !== 'undefined';
+    const encSession = useFastDiskWorker
+      ? createFastDiskImageWorkerSession()
+      : createMozJpegPageEncoderSession(undefined, Boolean(cfg.parallelParts));
     try {
       return await compressPdfDiskSlicedEngine(file, {
         mode: cfg.diskMode,
@@ -3639,6 +4362,7 @@ export async function compressPdfAdvancedEngine(
         maxPageWidthPx: options.maxPageWidthPx,
         smallestTextPriority: cfg.diskSmallestTextPriority,
         parallelParts: cfg.parallelParts,
+        directFileHandle: cfg.directFileHandle,
         encoderSession: encSession,
         onProgress: cfg.progressCb || options.onProgress,
       });
@@ -3650,145 +4374,13 @@ export async function compressPdfAdvancedEngine(
     }
   };
 
-  // Smart "Compress by Part" (Turbo Zero-Copy 4×/2× Parallel Direct Engine + 10-Part Disk-Merge Fallback):
+  // Brand-New Compress by Part v2 (Clean-Sheet TurboStream Binary & Parallel Direct-Stream Engine):
   if (options.compressByParts) {
-    const isSmallestTextPriority =
-      mode === 'raster-compress' && !options.grayscale && !options.enhanceTextContrast;
-    let bestTier1Fallback: CompressPdfResult | null = null;
-    const byPartsRes = await compressPdfByPartsDiskSlicedEngine(
-      file,
-      {
-        ...options,
-        partCount: options.partCount || 10,
-      },
-      (partFile, partOptions) => compressPdfAdvancedEngine(partFile, partOptions),
-      async (parallelCfg) => {
-        if (mode === 'lossless' || pageRange) return null;
-        const diskMode =
-          mode === 'target-size'
-            ? 'target-size'
-            : mode === 'raster-compress'
-            ? 'raster-compress'
-            : 'smart-hybrid';
-        const isPartsMaxQuality =
-          diskMode === 'smart-hybrid' && quality >= 0.85 && !options.grayscale && !options.enhanceTextContrast;
-        const isPartsSmallest =
-          diskMode === 'raster-compress' ||
-          (diskMode === 'smart-hybrid' && quality <= 0.6 && !options.grayscale && !options.enhanceTextContrast);
-        // Balanced aims at 44% (guarantees strictly < 50% output); Smallest aims at 19-21.5% (guarantees 20-25% output)
-        const partsTargetBytes =
-          diskMode === 'target-size' && options.targetSizeBytes && options.targetSizeBytes > 0
-            ? options.targetSizeBytes
-            : isPartsMaxQuality
-            ? undefined
-            : isPartsSmallest
-            ? Math.max(16384, Math.round(originalSize * (isSmallestTextPriority ? 0.215 : 0.19)))
-            : Math.max(32768, Math.round(originalSize * 0.44));
-
-        const isTier1Accepted = (sizeBytes: number, optCount: number): boolean => {
-          if (diskMode === 'target-size' && options.targetSizeBytes && options.targetSizeBytes > 0) {
-            return sizeBytes <= options.targetSizeBytes * 1.03 && sizeBytes <= originalSize;
-          }
-          if (isPartsMaxQuality) {
-            return sizeBytes <= originalSize * 0.99 || optCount > 0;
-          }
-          if (isPartsSmallest) {
-            return sizeBytes <= originalSize * 0.26;
-          }
-          return sizeBytes <= originalSize * 0.495;
-        };
-
-        let diskRes = await runDiskSlicedGiantCompress({
-          diskMode: isPartsSmallest ? 'raster-compress' : diskMode,
-          diskQuality: quality,
-          diskDpi: dpi,
-          diskTargetBytes: partsTargetBytes,
-          diskGrayscale: options.grayscale,
-          diskEnhanceContrast: options.enhanceTextContrast,
-          diskSmallestTextPriority: isSmallestTextPriority || isPartsSmallest,
-          parallelParts: parallelCfg,
-          progressCb: options.onProgress,
-        });
-        if (!diskRes || !diskRes.blob) return null;
-        if (options.grayscale && diskRes.totalCandidateImageBytes < originalSize * 0.8) {
-          return null;
-        }
-
-        // If Pass 1 overshot the strict target (<50% Balanced / 20-25% Smallest) on a stubborn pre-compressed
-        // image-heavy PDF (>= 55% candidate images), run ONE fast tightened Tier-1 pass before falling back to Tier 2.
-        if (
-          !isPartsMaxQuality &&
-          partsTargetBytes &&
-          !isTier1Accepted(diskRes.blob.size, diskRes.optimizedImagesCount) &&
-          diskRes.optimizedImagesCount > 0 &&
-          diskRes.totalCandidateImageBytes >= originalSize * 0.55 &&
-          diskRes.blob.size > partsTargetBytes
-        ) {
-          const overshootScale = Math.max(0.55, Math.min(0.86, (partsTargetBytes / diskRes.blob.size) * 0.90));
-          const tighterTargetBytes = Math.max(16384, Math.round(partsTargetBytes * overshootScale));
-          const tighterQuality = Math.max(0.26, Math.min(quality, diskRes.appliedQuality) - 0.10);
-          options.onProgress?.(
-            55,
-            `Refining compression to guarantee ${isPartsSmallest ? '20–25%' : 'under 50%'} target size...`
-          );
-          const retryRes = await runDiskSlicedGiantCompress({
-            diskMode: isPartsSmallest ? 'raster-compress' : diskMode,
-            diskQuality: tighterQuality,
-            diskDpi: dpi,
-            diskTargetBytes: tighterTargetBytes,
-            diskGrayscale: options.grayscale,
-            diskEnhanceContrast: options.enhanceTextContrast,
-            diskSmallestTextPriority: isSmallestTextPriority || isPartsSmallest,
-            parallelParts: parallelCfg,
-            progressCb: (p, msg) => {
-              options.onProgress?.(Math.min(98, 55 + Math.round(p * 0.43)), msg);
-            },
-          });
-          if (retryRes && retryRes.blob && retryRes.blob.size < diskRes.blob.size) {
-            diskRes = retryRes;
-          }
-        }
-
-        const outSize = diskRes.blob.size;
-        const savedBytes = Math.max(0, originalSize - outSize);
-        const savedPercent =
-          originalSize > 0 ? Math.max(0, Math.round((savedBytes / originalSize) * 100)) : 0;
-        const tier1Result: CompressPdfResult = {
-          bytes: new Uint8Array(0),
-          blob: diskRes.blob,
-          originalSize,
-          compressedSize: outSize,
-          savedBytes,
-          savedPercent,
-          pageCount: diskRes.totalPages,
-          processedPages: diskRes.processedPages,
-          methodUsed: 'vector-image-optimized',
-          appliedDpi: 0,
-          appliedQuality: diskRes.appliedQuality,
-          optimizedImagesCount: diskRes.optimizedImagesCount,
-          withinTarget:
-            diskMode === 'target-size' && options.targetSizeBytes
-              ? outSize <= options.targetSizeBytes
-              : undefined,
-          partsProcessed: diskRes.partsProcessed || parallelCfg.totalParts,
-        };
-
-        if (!isTier1Accepted(outSize, diskRes.optimizedImagesCount)) {
-          if (outSize < originalSize) {
-            bestTier1Fallback = tier1Result;
-          }
-          // Hand off to Tier 2 (10-part streaming extract -> compress -> merge with strict running budget)
-          return null;
-        }
-        return tier1Result;
-      }
-    );
-    if (byPartsRes) {
-      return await finalize(byPartsRes);
-    }
-    if (bestTier1Fallback && originalSize >= 120 * 1024 * 1024) {
-      return await finalize(bestTier1Fallback);
-    }
+    const byPartsRes = await runCompressByPartEngine(file, {
+      ...options,
+      partCount: options.partCount || 10,
+    });
+    return await finalize(byPartsRes);
   }
 
   // Normal PDF Compressor controls (strictly isolated from Compress by Part above):
@@ -3912,7 +4504,7 @@ export async function compressPdfAdvancedEngine(
     let knownTotalPages = 1;
     let knownProcessedPages = 1;
 
-    if (!pageRange && originalSize >= DISK_SLICE_FAST_MIN_BYTES) {
+    if (!pageRange && !options.skipPartDiskSlicePrepass && originalSize >= DISK_SLICE_FAST_MIN_BYTES) {
       options.onProgress?.(
         6,
         `Running parallel zero-RAM disk-sliced optimizer for ${(originalSize / (1024 * 1024)).toFixed(0)} MB PDF...`
@@ -3958,8 +4550,12 @@ export async function compressPdfAdvancedEngine(
     }
 
     // Even if disk-sliced ran on a 60–240 MB PDF and missed target, allow in-memory vector optimization
-    // (which adds stream deduplication + bloat stripping + QPDF Level-9 packing) unless Crash Guard blocks RAM load!
-    if (originalSize <= effectiveSafeVectorMaxBytes && !isHighMbCrashGuardActive) {
+    // (which adds stream deduplication + bloat stripping + QPDF Level-9 packing) unless Crash Guard or Tier-2 RAM cap blocks it!
+    const targetVectorRamCap =
+      typeof options.maxPartVectorRamBytes === 'number'
+        ? Math.min(effectiveSafeVectorMaxBytes, options.maxPartVectorRamBytes)
+        : effectiveSafeVectorMaxBytes;
+    if (!options.skipPartVectorPrepass && originalSize <= targetVectorRamCap && !isHighMbCrashGuardActive) {
       options.onProgress?.(8, 'Optimizing embedded images while preserving sharp text...');
       try {
         const vectorRes = await runVectorPreservingImageCompress(file, {
@@ -4032,9 +4628,13 @@ export async function compressPdfAdvancedEngine(
         grayscale: options.grayscale,
         enhanceTextContrast: options.enhanceTextContrast,
         sharpenBoost,
+        stripAnnotations,
         pageRange,
         maxPageWidthPx: options.maxPageWidthPx,
-        skipExtraRefinementPass: isHighMbCrashGuardActive,
+        skipExtraRefinementPass: isHighMbCrashGuardActive || Boolean(options.ultraFastPartWasm),
+        maxWorkers: options.maxPartWorkers,
+        ultraFastWasm: options.ultraFastPartWasm,
+        presetCalibration: options.sharedTier2Calibration,
         onProgress: options.onProgress,
       });
 
@@ -4092,8 +4692,12 @@ export async function compressPdfAdvancedEngine(
       enhanceTextContrast: options.enhanceTextContrast,
       sharpenBoost,
       stripMetadata,
+      stripAnnotations,
       pageRange,
       maxPageWidthPx: options.maxPageWidthPx,
+      maxWorkers: options.maxPartWorkers,
+      ultraFastWasm: options.ultraFastPartWasm,
+      presetCalibration: options.sharedTier2Calibration,
       onProgress: options.onProgress,
     });
 
@@ -4249,7 +4853,10 @@ export async function compressPdfAdvancedEngine(
         pageRange,
         maxPageWidthPx: options.maxPageWidthPx,
         respectUserDpi: true,
-        skipExtraRefinementPass: isHighMbCrashGuardActive,
+        skipExtraRefinementPass: isHighMbCrashGuardActive || Boolean(options.ultraFastPartWasm),
+        maxWorkers: options.maxPartWorkers,
+        ultraFastWasm: options.ultraFastPartWasm,
+        presetCalibration: options.sharedTier2Calibration,
         onProgress: (p, msg) => options.onProgress?.(Math.max(10, p), msg),
       });
       const savedBytes = originalSize - streamed.blob.size;
@@ -4286,6 +4893,9 @@ export async function compressPdfAdvancedEngine(
       maxPageWidthPx: options.maxPageWidthPx,
       preferredMaxDpi: desiredStartDpi,
       preferredQuality: desiredStartQ,
+      maxWorkers: options.maxPartWorkers,
+      ultraFastWasm: options.ultraFastPartWasm,
+      presetCalibration: options.sharedTier2Calibration,
       onProgress: options.onProgress,
     });
     const savedBytes = originalSize - raster.bytes.byteLength;
@@ -4484,7 +5094,10 @@ export async function compressPdfAdvancedEngine(
         maxPageWidthPx: options.maxPageWidthPx,
         smallestTextPriority: isTextPrioritySmallest,
         respectUserDpi: true,
-        skipExtraRefinementPass: isHighMbCrashGuardActive,
+        skipExtraRefinementPass: isHighMbCrashGuardActive || Boolean(options.ultraFastPartWasm),
+        maxWorkers: options.maxPartWorkers,
+        ultraFastWasm: options.ultraFastPartWasm,
+        presetCalibration: options.sharedTier2Calibration,
         onProgress: (p, msg) => options.onProgress?.(Math.max(12, p), msg),
       });
       const vecSize = vectorBackupBlob
@@ -4538,6 +5151,9 @@ export async function compressPdfAdvancedEngine(
       smallestTextPriority: isTextPrioritySmallest,
       preferredMaxDpi: userRasterMaxDpi,
       preferredQuality: quality,
+      maxWorkers: options.maxPartWorkers,
+      ultraFastWasm: options.ultraFastPartWasm,
+      presetCalibration: options.sharedTier2Calibration,
       onProgress: options.onProgress,
     });
 
@@ -4810,7 +5426,10 @@ export async function compressPdfAdvancedEngine(
       maxPageWidthPx: options.maxPageWidthPx,
       smallestTextPriority: isSmallestSlider,
       respectUserDpi: true,
-      skipExtraRefinementPass: isHighMbCrashGuardActive,
+      skipExtraRefinementPass: isHighMbCrashGuardActive || Boolean(options.ultraFastPartWasm),
+      maxWorkers: options.maxPartWorkers,
+      ultraFastWasm: options.ultraFastPartWasm,
+      presetCalibration: options.sharedTier2Calibration,
       onProgress: options.onProgress,
     });
     const outSize = streamed.blob.size;
@@ -4867,7 +5486,10 @@ export async function compressPdfAdvancedEngine(
       maxPageWidthPx: options.maxPageWidthPx,
       smallestTextPriority: isSmallestSlider,
       respectUserDpi: true,
-      skipExtraRefinementPass: isHighMbCrashGuardActive,
+      skipExtraRefinementPass: isHighMbCrashGuardActive || Boolean(options.ultraFastPartWasm),
+      maxWorkers: options.maxPartWorkers,
+      ultraFastWasm: options.ultraFastPartWasm,
+      presetCalibration: options.sharedTier2Calibration,
       onProgress: (p, msg) => options.onProgress?.(45 + Math.round((p / 100) * 52), msg),
     });
     const vecSize = bestVectorBlob ? bestVectorBlob.size : bestVectorBaseline ? bestVectorBaseline.byteLength : Infinity;
@@ -4937,6 +5559,9 @@ export async function compressPdfAdvancedEngine(
         smallestTextPriority: isSmallestSlider,
         preferredMaxDpi: userRasterMaxDpi,
         preferredQuality: quality,
+        maxWorkers: options.maxPartWorkers,
+        ultraFastWasm: options.ultraFastPartWasm,
+        presetCalibration: options.sharedTier2Calibration,
         onProgress: (p, msg) => options.onProgress?.(45 + Math.round((p / 100) * 52), msg),
       });
 

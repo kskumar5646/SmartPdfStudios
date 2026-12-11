@@ -329,9 +329,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   // Signature Settings
   const [sigInkColor, setSigInkColor] = useState<string>('#0284c7');
   const [sigStrokeWidth, setSigStrokeWidth] = useState<number>(3);
-  const [signerName, setSignerName] = useState<string>('Authorized Signer');
-  const [signerTitle, setSignerTitle] = useState<string>('Director');
-  const [sigAddDate, setSigAddDate] = useState<boolean>(true);
+  const [signerName, setSignerName] = useState<string>('');
+  const [signerTitle, setSignerTitle] = useState<string>('');
+  const [sigAddDate, setSigAddDate] = useState<boolean>(false);
   const [sigPlacement, setSigPlacement] = useState<
     'bottom-right' | 'bottom-left' | 'bottom-center' | 'top-right' | 'top-left' | 'center' | 'custom'
   >('bottom-right');
@@ -340,10 +340,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [sigPdfCustomX, setSigPdfCustomX] = useState<number>(75);
   const [sigPdfCustomY, setSigPdfCustomY] = useState<number>(84);
   const [sigPdfScalePct, setSigPdfScalePct] = useState<number>(28);
-  const [sigPdfOpacity, setSigPdfOpacity] = useState<number>(0.96);
-  const [sigPdfReason, setSigPdfReason] = useState<string>('Approved & Authorized');
-  const [sigPdfVerifyBadge, setSigPdfVerifyBadge] = useState<boolean>(true);
-  const [sigPdfShowCardBg, setSigPdfShowCardBg] = useState<boolean>(true);
+  const [sigPdfOpacity, setSigPdfOpacity] = useState<number>(1);
+  const [sigPdfReason, setSigPdfReason] = useState<string>('');
+  const [sigPdfVerifyBadge, setSigPdfVerifyBadge] = useState<boolean>(false);
+  const [sigPdfShowCardBg, setSigPdfShowCardBg] = useState<boolean>(false);
   const [sigUploadedDataUrl, setSigUploadedDataUrl] = useState<string>('');
   const [sigUploadedFileName, setSigUploadedFileName] = useState<string>('');
   const [sigUploadedRemoveBg, setSigUploadedRemoveBg] = useState<boolean>(true);
@@ -398,6 +398,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [compressMaxWidthPx, setCompressMaxWidthPx] = useState<number>(0);
   const [compressFastLargeFileSafe, setCompressFastLargeFileSafe] = useState<boolean>(true);
   const [compressByPart, setCompressByPart] = useState<boolean>(false);
+  const [compressDirectDiskSavePref, setCompressDirectDiskSavePref] = useState<boolean | null>(null);
   const [compressOutputFilename, setCompressOutputFilename] = useState<string>('');
 
   // Redaction Settings
@@ -487,12 +488,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [renderedGalleryPages, setRenderedGalleryPages] = useState<
     Array<{ pageNumber: number; dataUrl: string; fileName: string }>
   >([]);
-  const [ocrOutputFormat, setOcrOutputFormat] = useState<'txt' | 'md' | 'json' | 'pdf'>('txt');
+  const [ocrOutputFormat, setOcrOutputFormat] = useState<'txt' | 'md' | 'json' | 'pdf' | 'searchable-pdf'>('txt');
   const [ocrPdfLang, setOcrPdfLang] = useState<OcrLanguageCode>('eng');
   const [ocrPdfPreprocess, setOcrPdfPreprocess] = useState<OcrPreprocessMode>('auto');
   const [ocrPdfLayoutMode, setOcrPdfLayoutMode] = useState<OcrLayoutMode>('auto');
   const [ocrForceImageOcr, setOcrForceImageOcr] = useState<boolean>(false);
   const [ocrMergeLines, setOcrMergeLines] = useState<boolean>(true);
+  const [ocrPdfMergeLines, setOcrPdfMergeLines] = useState<boolean>(false);
   const [ocrIncludePageHeaders, setOcrIncludePageHeaders] = useState<boolean>(true);
   const [ocrPageRange, setOcrPageRange] = useState<string>('all');
   const [ocrStats, setOcrStats] = useState<{ totalPages: number; scannedPages: number; ocrPagesRecognized?: number; wordCount: number } | null>(null);
@@ -821,8 +823,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [sigImgCustomX, setSigImgCustomX] = useState<number>(75);
   const [sigImgCustomY, setSigImgCustomY] = useState<number>(82);
   const [sigImgScalePct, setSigImgScalePct] = useState<number>(30);
-  const [sigImgOpacity, setSigImgOpacity] = useState<number>(0.95);
-  const [sigImgShowCardBg, setSigImgShowCardBg] = useState<boolean>(true);
+  const [sigImgOpacity, setSigImgOpacity] = useState<number>(1);
+  const [sigImgShowCardBg, setSigImgShowCardBg] = useState<boolean>(false);
 
   // Inspector & Comparison States
   const [inspectedInfo, setInspectedInfo] = useState<PdfInfoResult | null>(null);
@@ -1892,6 +1894,45 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     const syncStampPadDataUrl =
       hasStampedPad && stampCanvasRef.current ? stampCanvasRef.current.toDataURL('image/png') : undefined;
 
+    // Direct-to-Disk Save Picker (Compress by Part ONLY, Desktop Chrome/Edge top-level window):
+    // Must execute BEFORE any `await` so Chrome preserves transient user-gesture activation!
+    let pickedDirectFileHandle: FileSystemFileHandle | undefined;
+    const canShowDirectSavePicker =
+      typeof window !== 'undefined' &&
+      window.self === window.top &&
+      typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+    const shouldPromptDirectSave =
+      (tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') &&
+      files.length === 1 &&
+      compressByPart &&
+      canShowDirectSavePicker &&
+      (compressDirectDiskSavePref !== null
+        ? compressDirectDiskSavePref
+        : files[0].size >= 500 * 1024 * 1024);
+
+    if (shouldPromptDirectSave) {
+      const cleanOutName = compressOutputFilename.trim().replace(/\.pdf$/i, '');
+      const baseName = files[0].name.replace(/\.pdf$/i, '');
+      const suggestedName = `${cleanOutName || `compressed_${baseName}`}.pdf`;
+      try {
+        const picker = (window as unknown as {
+          showSaveFilePicker: (opts?: {
+            suggestedName?: string;
+            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+          }) => Promise<FileSystemFileHandle>;
+        }).showSaveFilePicker;
+        pickedDirectFileHandle = await picker({
+          suggestedName,
+          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+        });
+      } catch (pickerErr) {
+        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+          return;
+        }
+        pickedDirectFileHandle = undefined;
+      }
+    }
+
     // Immediately free any previous large output Blob from browser memory before starting a new job
     if (processingState.resultUrl?.startsWith('blob:')) {
       revokeTrackedBlobUrl(processingState.resultUrl);
@@ -1928,6 +1969,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         'watermark-pdf',
         'sign-pdf',
         'pdf-reader',
+        'ocr-pdf',
       ]);
       let preparedFiles = files;
       if (
@@ -2265,6 +2307,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             fastLargeFileSafe: compressFastLargeFileSafe,
             compressByParts: compressByPart,
             partCount: 10,
+            directFileHandle: compressByPart ? pickedDirectFileHandle : undefined,
             onProgress: (progress, stageMessage) => {
               setProcessingState((prev) => ({ ...prev, progress, stageMessage }));
             },
@@ -2272,7 +2315,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
           const blob = res.blob || uint8ArrayToBlob(res.bytes);
           const url = createTrackedBlobUrl(blob);
-          const previewUrl = await generatePdfThumbnailPreview(blob);
+          // Zero-Preview Guard: skip heavy PDF.js thumbnail decode for direct-saved or >= 100 MB Compress by Part outputs
+          const skipHeavyPreview =
+            Boolean(res.savedDirectlyToDisk) || (compressByPart && blob.size >= 100 * 1024 * 1024);
+          const previewUrl = skipHeavyPreview ? undefined : await generatePdfThumbnailPreview(blob);
           const cleanOutName = compressOutputFilename.trim().replace(/\.pdf$/i, '');
           const baseName = files[0].name.replace(/\.pdf$/i, '');
           const qPct = Math.round((res.appliedQuality || 1) * 100);
@@ -2284,6 +2330,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 : res.methodUsed === 'grayscale-recompressed'
                   ? `Grayscale ${res.appliedDpi} DPI • ${qPct}% clarity`
                   : `Crisp ${res.appliedDpi} DPI • ${qPct}% clarity`;
+          const directSavedBadge = res.savedDirectlyToDisk ? 'Saved directly to disk ✓ • ' : '';
           const targetBadge =
             compressMode === 'target-size'
               ? res.withinTarget
@@ -2295,10 +2342,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           setProcessingState({
             status: 'success',
             progress: 100,
-            stageMessage: `${targetBadge}${partsBadge}${res.processedPages} page${res.processedPages > 1 ? 's' : ''} • ${methodLabel}`,
+            stageMessage: `${directSavedBadge}${targetBadge}${partsBadge}${res.processedPages} page${res.processedPages > 1 ? 's' : ''} • ${methodLabel}`,
             resultUrl: url,
             previewUrl,
-            resultFileName: `${cleanOutName || `compressed_${baseName}`}.pdf`,
+            resultFileName:
+              res.savedDirectlyToDisk && pickedDirectFileHandle?.name
+                ? pickedDirectFileHandle.name
+                : `${cleanOutName || `compressed_${baseName}`}.pdf`,
             originalSize: res.originalSize,
             resultSize: blob.size,
           });
@@ -3268,10 +3318,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           return;
         }
 
-        const extracted = await extractPdfContentAdvanced(files[0], {
+        const { runStreamingLineByLineOcrPdf } = await import(
+          '../utilities/processors/heavyEngines/ocrPdfStreamEngine'
+        );
+        const extracted = await runStreamingLineByLineOcrPdf(files[0], {
           format: ocrOutputFormat,
           includePageHeaders: ocrIncludePageHeaders,
-          mergeBrokenLines: ocrMergeLines,
+          mergeBrokenLines: ocrPdfMergeLines,
           pageRange: ocrPageRange,
           language: ocrPdfLang,
           forceOcr: ocrForceImageOcr,
@@ -3307,16 +3360,17 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           previewUrl = undefined;
         }
 
+        const outSuffix = ocrOutputFormat === 'searchable-pdf' ? 'searchable_ocr' : 'ocr_lines';
         const url = createTrackedBlobUrl(extracted.blob);
         setProcessingState({
           status: 'success',
           progress: 100,
           stageMessage:
             extracted.ocrPagesRecognized > 0
-              ? `OCR recognized ${extracted.wordCount} words across ${extracted.ocrPagesRecognized} page(s)${extracted.averageConfidence !== null ? ` (${extracted.averageConfidence}% avg confidence)` : ''} (.${extracted.fileNameExt.toUpperCase()})!`
-              : `Extracted ${extracted.wordCount} words across ${extracted.totalPages} page(s) as .${extracted.fileNameExt.toUpperCase()}!`,
+              ? `Line-by-line OCR extracted ${extracted.lineCount.toLocaleString()} lines (${extracted.wordCount.toLocaleString()} words) across ${extracted.totalPages} page(s)${extracted.averageConfidence !== null ? ` • ${extracted.averageConfidence}% avg confidence` : ''}!`
+              : `Extracted ${extracted.lineCount.toLocaleString()} lines (${extracted.wordCount.toLocaleString()} words) across ${extracted.totalPages} page(s) as .${extracted.fileNameExt.toUpperCase()}!`,
           resultUrl: url,
-          resultFileName: `${base}_extracted.${extracted.fileNameExt}`,
+          resultFileName: `${base}_${outSuffix}.${extracted.fileNameExt}`,
           previewUrl,
           extractedText: extracted.previewText,
           originalSize: files[0].size,
@@ -4479,6 +4533,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             hasDrawnSignature: hasDrawnSig,
             uploadedSignatureDataUrl: sigUploadedDataUrl || undefined,
             uploadedRemoveWhiteBg: sigUploadedRemoveBg,
+            typedFontStyle: sigTypedFontStyle,
             stampStyle,
             stampCanvasDataUrl: stampDataUrl,
             hasStampedPad,
@@ -6305,7 +6360,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     }
 
     const pt = getCanvasPoint(canvas, e);
-    const strokePx = sigStrokeWidth * 2.1;
+    const strokePx = sigStrokeWidth * 3.15;
 
     ctx.fillStyle = sigInkColor;
     ctx.beginPath();
@@ -6336,14 +6391,21 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       return;
     }
 
-    if (Math.hypot(pt.x - lastPt.x, pt.y - lastPt.y) < 0.8) return;
+    const dist = Math.hypot(pt.x - lastPt.x, pt.y - lastPt.y);
+    if (dist < 0.8) return;
+
+    // Natural pen-ink flow: honors chosen stroke thickness while subtly tapering fast sweeps
+    const baseStrokePx = sigStrokeWidth * 3.15;
+    const speedFactor = Math.max(0.86, Math.min(1.06, 1.04 - dist * 0.0045));
+    const pressureFactor =
+      e.pointerType === 'pen' && e.pressure > 0.05 ? Math.max(0.72, Math.min(1.22, 0.72 + e.pressure * 0.55)) : 1;
 
     const newMid = { x: (lastPt.x + pt.x) / 2, y: (lastPt.y + pt.y) / 2 };
     ctx.beginPath();
     ctx.moveTo(prevMid.x, prevMid.y);
     ctx.quadraticCurveTo(lastPt.x, lastPt.y, newMid.x, newMid.y);
     ctx.strokeStyle = sigInkColor;
-    ctx.lineWidth = sigStrokeWidth * 2.1;
+    ctx.lineWidth = baseStrokePx * speedFactor * pressureFactor;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.stroke();
@@ -6360,7 +6422,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         ctx.moveTo(midSigPtRef.current.x, midSigPtRef.current.y);
         ctx.lineTo(lastSigPtRef.current.x, lastSigPtRef.current.y);
         ctx.strokeStyle = sigInkColor;
-        ctx.lineWidth = sigStrokeWidth * 2.1;
+        ctx.lineWidth = sigStrokeWidth * 3.15;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.stroke();
@@ -10925,59 +10987,135 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       : primarySize >= 10 * 1024 * 1024
                         ? `${Math.round(primarySize / (1024 * 1024))} MB → 10 × ~${perPartMb.toFixed(1)} MB`
                         : null;
+                  const isMobileOrTabAuto = (() => {
+                    if (typeof navigator === 'undefined') return false;
+                    const ua = navigator.userAgent || '';
+                    const uaMob = (navigator as unknown as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile;
+                    const maxTouch = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
+                    const isIpadOs = /Macintosh|Mac OS X/i.test(ua) && maxTouch > 1;
+                    if (uaMob === true || isIpadOs || /Android|iPhone|iPad|iPod|Mobile|Tablet|Silk|PlayBook|Kindle/i.test(ua)) {
+                      return true;
+                    }
+                    if (maxTouch > 1 && typeof window !== 'undefined') {
+                      const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+                      const fine = window.matchMedia?.('(pointer: fine)')?.matches ?? false;
+                      const minDim = Math.min(window.screen?.width || 1920, window.screen?.height || 1080);
+                      return coarse && !fine && minDim <= 1366;
+                    }
+                    return false;
+                  })();
+                  const autoParallelText = isMobileOrTabAuto
+                    ? tx('Auto: 2× Parallel (Mobile / Tablet)')
+                    : tx('Auto: 4× Parallel (Desktop)');
+                  const canDirectSave =
+                    typeof window !== 'undefined' &&
+                    window.self === window.top &&
+                    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+                  const isAutoLargeDirect = (files[0]?.size ?? 0) >= 500 * 1024 * 1024;
+                  const directDiskSaveOn =
+                    compressDirectDiskSavePref !== null ? compressDirectDiskSavePref : isAutoLargeDirect;
                   return (
-                    <button
-                      type="button"
-                      onClick={() => setCompressByPart((prev) => !prev)}
-                      aria-pressed={compressByPart}
-                      className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
-                        compressByPart
-                          ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
-                          : isGiantPdf
-                            ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
-                            : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-bold">
-                            {tx('Compress by Part (10 Equal Parts + Auto-Merge)')}
-                          </span>
-                          {isGiantPdf && !compressByPart && (
-                            <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300">
-                              {tx('Recommended for 1 GB+ / 4 GB+')}
-                            </span>
-                          )}
-                          {sizePreview && (
-                            <span
-                              className={`text-[10px] font-mono font-semibold ${
-                                compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
-                              }`}
-                            >
-                              {sizePreview}
-                            </span>
-                          )}
-                        </div>
-                        <p
-                          className={`text-[11px] mt-1 leading-snug ${
-                            compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
-                          {tx(
-                            'Fast 10-part parallel compression engine (4 parts simultaneously on desktop/laptop, 2-part safe parallel on mobile/tablet). Preserves crisp text & photo clarity with instant download on all devices.'
-                          )}
-                        </p>
-                      </div>
-                      <span
-                        className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => setCompressByPart((prev) => !prev)}
+                        aria-pressed={compressByPart}
+                        className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
                           compressByPart
-                            ? 'bg-white text-[#072a66] border-white'
-                            : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                            : isGiantPdf
+                              ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
+                              : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                         }`}
                       >
-                        {compressByPart ? tx('ON') : tx('OFF')}
-                      </span>
-                    </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold">
+                              {tx('Compress by Part (10 Equal Parts + Auto-Merge)')}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold ${
+                                compressByPart ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
+                              }`}
+                            >
+                              · {autoParallelText}
+                            </span>
+                            {isGiantPdf && !compressByPart && (
+                              <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300">
+                                {tx('Recommended for 1 GB+ / 4 GB+')}
+                              </span>
+                            )}
+                            {sizePreview && (
+                              <span
+                                className={`text-[10px] font-mono font-semibold ${
+                                  compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {sizePreview}
+                              </span>
+                            )}
+                          </div>
+                          <p
+                            className={`text-[11px] mt-1 leading-snug ${
+                              compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {tx(
+                              'Splits into 10 parts, compresses in parallel (auto 2 parts on mobile/tablet, auto 4 parts on desktop), and auto-merges into 1 crisp PDF.'
+                            )}
+                          </p>
+                        </div>
+                        <span
+                          className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            compressByPart
+                              ? 'bg-white text-[#072a66] border-white'
+                              : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {compressByPart ? tx('ON') : tx('OFF')}
+                        </span>
+                      </button>
+
+                      {compressByPart && canDirectSave && files.length <= 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setCompressDirectDiskSavePref(!directDiskSaveOn)}
+                          aria-pressed={directDiskSaveOn}
+                          className={`w-full px-3 py-2.5 rounded-xl text-left border transition cursor-pointer flex items-center justify-between gap-3 ${
+                            directDiskSaveOn
+                              ? 'bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 border-emerald-300 dark:border-emerald-700/70'
+                              : 'bg-slate-50/80 dark:bg-slate-800/50 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[11px] font-bold">
+                                {tx('Direct-to-Disk Save (Zero Quota Limit · Best for 1 GB–5 GB)')}
+                              </span>
+                              {compressDirectDiskSavePref === null && isAutoLargeDirect && (
+                                <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  · {tx('Auto ON for 500 MB+')}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] mt-0.5 leading-snug text-slate-600 dark:text-slate-400">
+                              {tx(
+                                'Streams compressed output directly to your chosen .pdf file on disk with 0 browser quota limits and instant finish.'
+                              )}
+                            </p>
+                          </div>
+                          <span
+                            className={`shrink-0 inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                              directDiskSaveOn
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {directDiskSaveOn ? tx('ON') : tx('OFF')}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   );
                 })()}
 
@@ -11315,26 +11453,29 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               <div className="space-y-4">
                 <div className="p-3 rounded-xl bg-blue-50/80 dark:bg-cyan-950/30 border border-blue-200/80 dark:border-cyan-500/30 text-xs text-[#172b4d] dark:text-slate-200">
                   <span className="font-bold text-[#072a66] dark:text-cyan-300">
-                    {tx('Dual-Mode Adaptive OCR Engine:')}
+                    {tx('GB-Scale Streaming Line-by-Line OCR Engine:')}
                   </span>{' '}
-                  {tx('Automatically extracts embedded digital text and runs enhanced 300-DPI optical text recognition with shadow & contrast cleanup on scanned or broken pages.')}
+                  {tx('Streams every page of small or multi-GB PDFs via 64 KB range chunks with bounded RAM, extracts exact reading-order lines, and supports Searchable PDF with an invisible selectable text layer.')}
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
                     {tx('Extracted Output Format')}
                   </label>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                     {[
-                      { id: 'txt', label: tx('Plain Text (.TXT)') },
+                      { id: 'txt', label: tx('Line-by-Line (.TXT)') },
+                      { id: 'searchable-pdf', label: tx('Searchable (.PDF)') },
                       { id: 'md', label: tx('Markdown (.MD)') },
-                      { id: 'json', label: tx('Structured (.JSON)') },
+                      { id: 'json', label: tx('Line Coords (.JSON)') },
                       { id: 'pdf', label: tx('Clean Text (.PDF)') },
                     ].map((opt) => (
                       <button
                         key={opt.id}
                         type="button"
-                        onClick={() => setOcrOutputFormat(opt.id as 'txt' | 'md' | 'json' | 'pdf')}
+                        onClick={() =>
+                          setOcrOutputFormat(opt.id as 'txt' | 'md' | 'json' | 'pdf' | 'searchable-pdf')
+                        }
                         className={`py-2 px-2.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
                           ocrOutputFormat === opt.id
                             ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
@@ -11489,11 +11630,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300">
                       <input
                         type="checkbox"
-                        checked={ocrMergeLines}
-                        onChange={(e) => setOcrMergeLines(e.target.checked)}
+                        checked={ocrPdfMergeLines}
+                        onChange={(e) => setOcrPdfMergeLines(e.target.checked)}
                         className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
                       />
-                      <span>{tx('Merge Broken Line Breaks into Clean Paragraphs')}</span>
+                      <span>{tx('Merge Broken Lines into Paragraphs (Off = Exact Line-by-Line)')}</span>
                     </label>
                   </div>
                 </div>
@@ -14903,8 +15044,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     )}
                     <canvas
                       ref={sigCanvasRef}
-                      width={900}
-                      height={280}
+                      width={1350}
+                      height={420}
                       onPointerDown={startDrawing}
                       onPointerMove={draw}
                       onPointerUp={stopDrawing}
@@ -14916,31 +15057,37 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 ) : sigImgMode === 'type' ? (
                   <div className="space-y-3">
-                    {tool.id === 'sign-pdf' && (
-                      <div className="grid grid-cols-3 gap-2 max-w-lg">
-                        {([
-                          { id: 'serif-italic', label: tx('Serif Italic') },
-                          { id: 'cursive', label: tx('Cursive Flow') },
-                          { id: 'bold-sans', label: tx('Bold Sans') },
-                        ] as const).map((tf) => (
-                          <button
-                            key={tf.id}
-                            type="button"
-                            onClick={() => setSigTypedFontStyle(tf.id)}
-                            className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
-                              sigTypedFontStyle === tf.id
-                                ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
-                                : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                            }`}
-                          >
-                            {tf.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                    <div className="grid grid-cols-3 gap-2 max-w-lg">
+                      {([
+                        { id: 'serif-italic', label: tx('Serif Italic') },
+                        { id: 'cursive', label: tx('Cursive Flow') },
+                        { id: 'bold-sans', label: tx('Bold Sans') },
+                      ] as const).map((tf) => (
+                        <button
+                          key={tf.id}
+                          type="button"
+                          onClick={() => setSigTypedFontStyle(tf.id)}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                            sigTypedFontStyle === tf.id
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                              : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {tf.label}
+                        </button>
+                      ))}
+                    </div>
                     <div
-                      className="w-full max-w-lg p-4 rounded-xl bg-white dark:bg-slate-950 border-2 text-center"
-                      style={{ borderColor: sigInkColor }}
+                      className={`w-full max-w-lg p-4 rounded-xl text-center transition ${
+                        (tool.id === 'sign-pdf' ? sigPdfShowCardBg : sigImgShowCardBg)
+                          ? 'bg-white dark:bg-slate-950 border-2'
+                          : 'bg-slate-50/70 dark:bg-slate-900/50 border border-dashed border-slate-300 dark:border-slate-700'
+                      }`}
+                      style={
+                        (tool.id === 'sign-pdf' ? sigPdfShowCardBg : sigImgShowCardBg)
+                          ? { borderColor: sigInkColor }
+                          : undefined
+                      }
                     >
                       <div
                         className={`text-2xl ${
@@ -14954,11 +15101,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       >
                         {signerName || 'Authorized Signatory'}
                       </div>
-                      <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">
-                        {[signerTitle, tool.id === 'sign-pdf' ? sigPdfReason : '', sigAddDate ? new Date().toLocaleDateString() : '']
-                          .filter(Boolean)
-                          .join(' • ')}
-                      </div>
+                      {[signerTitle, tool.id === 'sign-pdf' ? sigPdfReason : '', sigAddDate ? new Date().toLocaleDateString() : '']
+                        .filter(Boolean).length > 0 && (
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">
+                          {[signerTitle, tool.id === 'sign-pdf' ? sigPdfReason : '', sigAddDate ? new Date().toLocaleDateString() : '']
+                            .filter(Boolean)
+                            .join(' • ')}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ) : sigImgMode === 'upload' ? (
@@ -15279,38 +15429,38 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 <div className={`grid grid-cols-1 ${tool.id === 'sign-pdf' ? 'sm:grid-cols-3' : 'sm:grid-cols-3'} gap-3`}>
                   <div>
                     <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
-                      {t.ws.signerNameLabel} (Hindi / Unicode Supported)
+                      {t.ws.signerNameLabel} ({tx('Optional')})
                     </label>
                     <input
                       type="text"
                       value={signerName}
                       onChange={(e) => setSignerName(e.target.value)}
-                      placeholder={tx('e.g. John Doe')}
+                      placeholder={tx('Leave blank for pure ink signature')}
                       className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
-                      {t.ws.signerTitleLabel}
+                      {t.ws.signerTitleLabel} ({tx('Optional')})
                     </label>
                     <input
                       type="text"
                       value={signerTitle}
                       onChange={(e) => setSignerTitle(e.target.value)}
-                      placeholder={tx('e.g. Managing Director')}
+                      placeholder={tx('Optional title')}
                       className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
                     />
                   </div>
                   {tool.id === 'sign-pdf' ? (
                     <div>
                       <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
-                        {tx('Signing Reason / Note')}
+                        {tx('Signing Reason / Note')} ({tx('Optional')})
                       </label>
                       <input
                         type="text"
                         value={sigPdfReason}
                         onChange={(e) => setSigPdfReason(e.target.value)}
-                        placeholder={tx('e.g. Approved & Authorized')}
+                        placeholder={tx('Optional note')}
                         className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
                       />
                     </div>
@@ -15493,7 +15643,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         onChange={(e) => setSigImgShowCardBg(e.target.checked)}
                         className="rounded accent-[#072a66] w-4 h-4 cursor-pointer"
                       />
-                      <span>{tx('White Stamp Card Backdrop')}</span>
+                      <span>{tx('White Box & Border (Optional)')}</span>
                     </label>
                   )}
 
@@ -15502,7 +15652,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       <>
                         <label className="flex items-center gap-1.5 cursor-pointer text-xs text-[#172b4d] dark:text-slate-300">
                           <input type="checkbox" checked={sigPdfShowCardBg} onChange={(e) => setSigPdfShowCardBg(e.target.checked)} className="rounded accent-[#072a66] w-3.5 h-3.5" />
-                          <span>{tx('White Backdrop')}</span>
+                          <span>{tx('White Box & Border (Optional)')}</span>
                         </label>
                         <label className="flex items-center gap-1.5 cursor-pointer text-xs text-[#172b4d] dark:text-slate-300">
                           <input type="checkbox" checked={sigPdfVerifyBadge} onChange={(e) => setSigPdfVerifyBadge(e.target.checked)} className="rounded accent-[#072a66] w-3.5 h-3.5" />

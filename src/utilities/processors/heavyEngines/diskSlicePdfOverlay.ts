@@ -22,6 +22,7 @@ import {
 } from './diskSlicePdfSplitter';
 import type { SignPdfOptions } from './signEngine';
 import type { WatermarkPdfOptions } from './watermarkEngine';
+import { computeRealisticSignatureSize } from './signatureArtwork';
 import { createYieldController } from './opfsDiskStreamWriter';
 
 const ASCII_ENCODER = new TextEncoder();
@@ -950,8 +951,13 @@ export async function signPdfDiskSlicedEngine(
         let overlayObjId = overlayStreamCache.get(geomKey);
 
         if (!overlayObjId) {
-          const sigW = pW * scaleFrac;
-          const sigH = badgeAspectRatio * sigW;
+          const { sigW, sigH } = computeRealisticSignatureSize(
+            pW,
+            pH,
+            scaleFrac,
+            badgeAspectRatio,
+            options.mode === 'stamp'
+          );
           const margin = Math.max(20, pW * 0.045);
 
           let sigX = pW - sigW - margin;
