@@ -22,6 +22,8 @@ import { countPdfPagesZeroCopy } from './pdfHeavyShared';
 import { isIsolatedWorkerAvailable, runIsolatedHeavyWorker } from './workerRegistry';
 import type { MergeWorkerJob } from '../../../workers/heavy/mergePdfWorker';
 import { mergePdfsDiskSlicedEngine } from './diskSlicePdfMerger';
+import { runUltraScaleMergeEngine } from './ultraScaleMergeEngine';
+import type { UltraSplitSafetyMode } from './ultraScaleSplitEngine';
 
 export interface MergePdfEntry {
   file: File;
@@ -39,6 +41,9 @@ export interface MergePdfAdvancedOptions {
   outputAuthor?: string;
   compressOutput?: boolean;
   skipFirstPagePerFile?: boolean;
+  password?: string;
+  safetyMode?: UltraSplitSafetyMode;
+  directFileHandle?: FileSystemFileHandle;
   onProgress?: (progress: number, message: string) => void;
 }
 
@@ -114,6 +119,9 @@ export async function mergePdfAdvancedEngine(
   blob?: Blob;
   totalPages: number;
   mergedFileCount: number;
+  savedDirectlyToDisk?: boolean;
+  totalOutputBytes?: number;
+  deviceProfileLabel?: string;
 }> {
   if (entries.length < 2) {
     throw new Error('Please select at least 2 PDF files to merge.');
@@ -143,7 +151,7 @@ export async function mergePdfAdvancedEngine(
 
   let lastMergeError: unknown = null;
 
-  // Can use our Zero-RAM OPFS Disk-Sliced Binary Merger (50 MB – 6 GB+ & 500+ files with ~16–32 MB RAM!)?
+  // Can use our Zero-RAM Ultra-Scale Disk-Sliced Binary Merger (20 MB – 10 GB+ & 1,000,000+ pages!)?
   const canUseDiskSlicedMerge =
     mergeMode !== 'interleave' &&
     pageSizeMode === 'original' &&
@@ -151,9 +159,58 @@ export async function mergePdfAdvancedEngine(
     !options?.addPageNumbers &&
     !options?.addTocPage;
 
-  // Tier 0: True Zero-RAM Disk-Sliced OPFS Binary Merger (Primary for >= 35 MB or >= 15 files!)
-  // Streams 1 file at a time straight from disk to OPFS / zero-copy Blob slices (~16–32 MB peak RAM even for 79+ files / 375 MB+ or multi-GB merges!)
-  if (canUseDiskSlicedMerge && (totalMergeBytes >= 35 * 1024 * 1024 || orderedEntries.length >= 15)) {
+  const useUltraMergeFirst =
+    canUseDiskSlicedMerge &&
+    (totalMergeBytes >= 5 * 1024 * 1024 ||
+      orderedEntries.length >= 4 ||
+      Boolean(options?.directFileHandle) ||
+      Boolean(options?.password) ||
+      Boolean(options?.safetyMode && options.safetyMode !== 'auto'));
+
+  // Tier 0: Ultra-Scale Streaming Binary Merger (10 GB+ & 1M+ Pages, Balanced B-Tree /Pages, 64-Bit XRef,
+  // Direct-to-Disk Save, 4 GB Mobile Cool & Safe Guard)
+  if (useUltraMergeFirst) {
+    try {
+      const ultraRes = await runUltraScaleMergeEngine(entries, {
+        mergeMode: mergeMode === 'reverse' ? 'reverse' : 'sequential',
+        insertBlankAfterOdd: options?.insertBlankAfterOdd,
+        skipFirstPagePerFile: options?.skipFirstPagePerFile,
+        outputTitle: hasCustomTitle ? cleanTitle : undefined,
+        outputAuthor: options?.outputAuthor?.trim() || undefined,
+        password: options?.password,
+        safetyMode: options?.safetyMode,
+        directFileHandle: options?.directFileHandle,
+        onProgress: options?.onProgress,
+      });
+      return {
+        bytes: new Uint8Array(0),
+        blob: ultraRes.blob,
+        totalPages: ultraRes.totalPages,
+        mergedFileCount: ultraRes.mergedFileCount,
+        savedDirectlyToDisk: ultraRes.savedDirectlyToDisk,
+        totalOutputBytes: ultraRes.totalOutputBytes,
+        deviceProfileLabel: ultraRes.deviceProfileLabel,
+      };
+    } catch (err) {
+      if (isProcessingCancelledError(err)) throw err;
+      if (
+        err instanceof Error &&
+        /Not enough free browser storage|password-encrypted|password-protected|Could not read pages|No valid PDF pages/i.test(
+          err.message
+        )
+      ) {
+        throw err;
+      }
+      lastMergeError = err;
+      // If directFileHandle was requested or total exceeds safe non-ultra caps (>300 MB), don't mask into RAM worker
+      if (options?.directFileHandle || totalMergeBytes > 300 * 1024 * 1024) {
+        throw err;
+      }
+    }
+  }
+
+  // Tier 0B: Legacy Disk-Sliced Merger fallback (if Ultra-Scale encountered an edge structure on 35–300 MB)
+  if (canUseDiskSlicedMerge && !options?.directFileHandle && (totalMergeBytes >= 35 * 1024 * 1024 || orderedEntries.length >= 15)) {
     try {
       const diskRes = await mergePdfsDiskSlicedEngine(entries, {
         mergeMode: mergeMode === 'reverse' ? 'reverse' : 'sequential',
@@ -171,7 +228,6 @@ export async function mergePdfAdvancedEngine(
       };
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;
-      // Propagate clear per-file encrypted/corrupted errors directly without masking as RAM error
       if (
         err instanceof Error &&
         /password-encrypted|Could not read pages|No valid PDF pages/i.test(err.message)

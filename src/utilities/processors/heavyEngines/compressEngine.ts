@@ -47,6 +47,7 @@ import type {
   FastDiskCalibrateBatchSuccess,
 } from '../../../workers/heavy/fastDiskImageWorker';
 import { runCompressByPartEngine } from './compressByPartEngine';
+import { runUltraScaleDirectEngine } from './ultraScaleCompressEngine';
 import { OpfsDiskStreamWriter } from './opfsDiskStreamWriter';
 
 export interface CompressPdfOptions {
@@ -65,6 +66,8 @@ export interface CompressPdfOptions {
   /** Split heavy PDFs into equal parts (default 10), compress each sequentially with memory flush, and disk-merge back into one PDF */
   compressByParts?: boolean;
   partCount?: number;
+  /** Isolated Ultra-Scale Direct engine (10 GB+ / 1M pages, flat TypedArray XRef, 64-bit XRef stream, auto hardware-adaptive pool) */
+  ultraScaleDirect?: boolean;
   /** Internal flag set only by Compress by Parts Tier 2 to skip redundant per-part QPDF Level-9 packing before merging */
   skipPerPartQpdfFinisher?: boolean;
   /** Internal flag set only by Compress by Parts Tier 2 when Tier 1 already ran on the master file */
@@ -4373,6 +4376,12 @@ export async function compressPdfAdvancedEngine(
       encSession.dispose();
     }
   };
+
+  // Isolated Ultra-Scale Direct Engine (Up to 10 GB+ / 1M Pages · Auto Hardware-Adaptive Boost):
+  if (options.ultraScaleDirect) {
+    const ultraRes = await runUltraScaleDirectEngine(file, options);
+    return await finalize(ultraRes);
+  }
 
   // Brand-New Compress by Part v2 (Clean-Sheet TurboStream Binary & Parallel Direct-Stream Engine):
   if (options.compressByParts) {

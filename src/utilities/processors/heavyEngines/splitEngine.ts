@@ -35,6 +35,13 @@ import {
   DiskSliceEncryptedPdfError,
   splitPdfDiskSlicedEngine,
 } from './diskSlicePdfSplitter';
+import {
+  runUltraScaleSplitEngine,
+  type UltraSplitMode,
+  type UltraSplitOptions,
+  type UltraSplitResult,
+  type UltraSplitSafetyMode,
+} from './ultraScaleSplitEngine';
 
 function createSplitWorker(): Worker {
   return new Worker(new URL('../../../workers/heavy/splitPdfWorker.ts', import.meta.url), {
@@ -244,38 +251,74 @@ async function splitPdfRangeTransportStreaming(
 export async function splitPdfAdvancedEngine(
   file: File,
   options: {
-    mode: 'range' | 'every-page' | 'fixed-chunks' | 'multi-ranges' | 'odd-even';
+    mode: UltraSplitMode;
     rangeInput?: string;
     chunkSize?: number;
+    equalPartsCount?: number;
+    targetPartSizeMb?: number;
     reverseOrder?: boolean;
     prefix?: string;
     compressOutput?: boolean;
+    password?: string;
+    safetyMode?: UltraSplitSafetyMode;
+    directFileHandle?: FileSystemFileHandle;
+    directDirectoryHandle?: FileSystemDirectoryHandle;
     onProgress?: (pct: number, msg: string) => void;
   }
-): Promise<{
-  blob: Blob;
-  isZip: boolean;
-  outputCount: number;
-  totalPagesExtracted: number;
-  ext: 'pdf' | 'zip';
-}> {
+): Promise<UltraSplitResult> {
   const safeWorkerCap = getSafePdfLibLoadCapBytes();
   const pdfJsSafeCap = isLowMemoryMobileDevice() ? 320 * 1024 * 1024 : 950 * 1024 * 1024;
-  let diskSliceError: unknown = null;
+  let ultraSplitError: unknown = null;
 
-  // Tier 0 (Heavy & Ultra-Heavy PDFs > 35 MB up to 10 GB!):
-  // True Zero-Copy Disk-Sliced Binary Splitter (~15-30 MB constant RAM, 100% lossless vector + original images!)
-  if (file.size > 35 * 1024 * 1024) {
+  const isNewUltraMode = options.mode === 'equal-parts' || options.mode === 'target-size';
+  const hasDirectHandles = Boolean(options.directFileHandle || options.directDirectoryHandle);
+  const hasCompactKeyword = /\b(odd|even|end|last)\b/i.test(options.rangeInput || '');
+  const useUltraScaleFirst =
+    file.size > 20 * 1024 * 1024 ||
+    isNewUltraMode ||
+    hasDirectHandles ||
+    hasCompactKeyword ||
+    Boolean(options.password) ||
+    (options.safetyMode && options.safetyMode !== 'auto');
+
+  // Tier 0 (Ultra-Scale Split Engine: 20 MB -> 10 GB+ & 1,000,000+ pages, 4 GB Mobile Cool & Safe Guard,
+  // Balanced B-Tree /Pages, 64-bit XRef, Direct-to-Disk & Direct-to-Folder, Equal Parts & Target Size):
+  if (useUltraScaleFirst) {
     try {
-      return await splitPdfDiskSlicedEngine(file, options);
+      const ultraOpts: UltraSplitOptions = {
+        mode: options.mode,
+        rangeInput: options.rangeInput,
+        chunkSize: options.chunkSize,
+        equalPartsCount: options.equalPartsCount,
+        targetPartSizeMb: options.targetPartSizeMb,
+        reverseOrder: options.reverseOrder,
+        prefix: options.prefix,
+        compressOutput: options.compressOutput,
+        password: options.password,
+        safetyMode: options.safetyMode,
+        directFileHandle: options.directFileHandle,
+        directDirectoryHandle: options.directDirectoryHandle,
+        onProgress: options.onProgress,
+      };
+      return await runUltraScaleSplitEngine(file, ultraOpts);
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;
-      diskSliceError = err;
-      // If file is beyond what PDF.js/pdf-lib can allocate in ArrayBuffer (>320 MB mobile / >950 MB desktop), surface clear reason immediately
-      if (file.size > pdfJsSafeCap) {
+      ultraSplitError = err;
+      // Surface storage quota / every-page safety limit / password / giant-file errors directly
+      if (
+        err instanceof Error &&
+        (err.message.includes('Not enough free browser storage') ||
+          err.message.includes('"Every Page" mode would generate') ||
+          err.message.includes('Target size') ||
+          err.message.includes('password') ||
+          err.message.includes('Password'))
+      ) {
+        throw err;
+      }
+      if (file.size > pdfJsSafeCap || isNewUltraMode || hasDirectHandles) {
         if (err instanceof DiskSliceEncryptedPdfError) {
           throw new Error(
-            'This giant encrypted PDF cannot be zero-copy split while password-encrypted. Please unlock/decrypt it first or use an unencrypted PDF.'
+            'This giant encrypted PDF requires its password to split. Please enter the PDF password or unlock it first.'
           );
         }
         const detail = err instanceof Error ? err.message : 'Unsupported PDF cross-reference structure';
@@ -284,9 +327,11 @@ export async function splitPdfAdvancedEngine(
     }
   }
 
+  const legacyMode = options.mode as 'range' | 'every-page' | 'fixed-chunks' | 'multi-ranges' | 'odd-even';
+
   // Tier 1: Native QPDF WASM fast extraction (device-aware: <= 38 MB mobile / <= 85 MB desktop)
   if (
-    options.mode === 'range' &&
+    legacyMode === 'range' &&
     !options.reverseOrder &&
     canUseQpdfWasmForBytes(file.size)
   ) {
@@ -311,7 +356,14 @@ export async function splitPdfAdvancedEngine(
   if (isIsolatedWorkerAvailable() && file.size <= safeWorkerCap) {
     try {
       options.onProgress?.(45, 'Splitting PDF inside isolated background worker...');
-      const { onProgress: _unused, ...workerOpts } = options;
+      const workerOpts = {
+        mode: legacyMode,
+        rangeInput: options.rangeInput,
+        chunkSize: options.chunkSize,
+        reverseOrder: options.reverseOrder,
+        prefix: options.prefix,
+        compressOutput: options.compressOutput,
+      };
       return await runIsolatedHeavyWorker<
         SplitWorkerJob,
         {
@@ -332,15 +384,20 @@ export async function splitPdfAdvancedEngine(
     }
   }
 
-  // Tier 3: Zero-Copy Disk-Sliced Binary Splitter fallback for <=35 MB files if worker failed
-  if (file.size <= 35 * 1024 * 1024 && !diskSliceError) {
+  // Tier 3: Ultra-Scale / Zero-Copy Disk-Sliced Binary Splitter fallback for <= 20 MB files if worker failed
+  if (file.size <= 20 * 1024 * 1024 && !ultraSplitError) {
     try {
-      return await splitPdfDiskSlicedEngine(file, options);
+      return await runUltraScaleSplitEngine(file, options);
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;
+      try {
+        return await splitPdfDiskSlicedEngine(file, { ...options, mode: legacyMode });
+      } catch (err2) {
+        if (isProcessingCancelledError(err2)) throw err2;
+      }
     }
   }
 
   // Tier 4: PDF.js Range-Transport Streaming Fallback (for files <= pdfJsSafeCap)
-  return splitPdfRangeTransportStreaming(file, options);
+  return splitPdfRangeTransportStreaming(file, { ...options, mode: legacyMode });
 }

@@ -8,6 +8,7 @@ import { FEATURE_TRANSLATIONS } from '../translations/featureTranslations';
 import { isToolCompatibleWithOutput } from '../tools/toolSearchHelper';
 import { BeforeAfterPreview } from './BeforeAfterPreview';
 import { ProcessingProgressCard } from './ProcessingProgressCard';
+import { FolderImagePickerModal } from './FolderImagePickerModal';
 import {
   buildLargeFileErrorGuidance,
   buildUniqueZipEntryName,
@@ -32,6 +33,7 @@ import {
   addPageNumbersToPdf,
   addHeaderFooterToPdf,
   imagesToPdf,
+  imagesToPdfUltraScale,
   cropPdfFile,
   pdfToWordDocx,
   generateQrCodeCanvas,
@@ -184,6 +186,7 @@ import {
   KeyRound,
   Stamp,
   Star,
+  FolderOpen,
 } from 'lucide-react';
 
 
@@ -302,10 +305,18 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [hfPageRange, setHfPageRange] = useState<string>('all');
   const [hfOutputFilename, setHfOutputFilename] = useState<string>('');
 
-  // Split & Extract Settings
+  // Split & Extract Settings (Supports up to 10 GB+ & 1,000,000+ Pages)
   const [splitRange, setSplitRange] = useState<string>('1-2');
-  const [splitMode, setSplitMode] = useState<'range' | 'every-page' | 'fixed-chunks' | 'multi-ranges' | 'odd-even'>('range');
+  const [splitMode, setSplitMode] = useState<
+    'range' | 'every-page' | 'fixed-chunks' | 'multi-ranges' | 'odd-even' | 'equal-parts' | 'target-size'
+  >('range');
   const [splitChunkSize, setSplitChunkSize] = useState<number>(2);
+  const [splitEqualParts, setSplitEqualParts] = useState<number>(2);
+  const [splitTargetSizeMb, setSplitTargetSizeMb] = useState<number>(100);
+  const [splitSafetyMode, setSplitSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
+  const [splitDirectSavePref, setSplitDirectSavePref] = useState<boolean | null>(null);
+  const [splitPassword, setSplitPassword] = useState<string>('');
+  const [showSplitPassword, setShowSplitPassword] = useState<boolean>(false);
   const [splitReverseOrder, setSplitReverseOrder] = useState<boolean>(false);
   const [splitFileNamePrefix, setSplitFileNamePrefix] = useState<string>('split_page');
   const [splitCompressOutput, setSplitCompressOutput] = useState<boolean>(true);
@@ -321,10 +332,29 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [cropPageRange, setCropPageRange] = useState<string>('all');
   const [cropOutputFilename, setCropOutputFilename] = useState<string>('');
 
-  // Images to PDF Settings
+  // Images to PDF Settings (Supports 40,000+ Images Ultra-Scale Streaming)
   const [imgToPdfOrientation, setImgToPdfOrientation] = useState<'auto' | 'portrait' | 'landscape'>('auto');
   const [imgToPdfPageSize, setImgToPdfPageSize] = useState<'a4' | 'letter' | 'fit'>('a4');
   const [imgToPdfMargin, setImgToPdfMargin] = useState<'none' | 'small' | 'normal'>('small');
+  const [imgToPdfSortMode, setImgToPdfSortMode] = useState<'as-selected' | 'natural-asc' | 'natural-desc'>('as-selected');
+  const [imgToPdfQualityMode, setImgToPdfQualityMode] = useState<'lossless' | 'high' | 'compact'>('lossless');
+  const [imgToPdfSafetyMode, setImgToPdfSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
+  const [imgToPdfDirectSavePref, setImgToPdfDirectSavePref] = useState<boolean | null>(null);
+  const [imgToPdfOutputFilename, setImgToPdfOutputFilename] = useState<string>('');
+  const [visibleFileListLimit, setVisibleFileListLimit] = useState<number>(40);
+  const [folderScanStatus, setFolderScanStatus] = useState<string>('');
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const [folderPickerState, setFolderPickerState] = useState<{
+    isOpen: boolean;
+    files: File[];
+    folderName: string;
+    mode: 'add-folder' | 'filter-existing';
+  }>({
+    isOpen: false,
+    files: [],
+    folderName: '',
+    mode: 'add-folder',
+  });
 
   // Signature Settings
   const [sigInkColor, setSigInkColor] = useState<string>('#0284c7');
@@ -390,7 +420,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [compressMode, setCompressMode] = useState<'smart-hybrid' | 'lossless' | 'raster-compress' | 'target-size'>('smart-hybrid');
   const [compressDpi, setCompressDpi] = useState<number>(150);
   const [compressTargetValue, setCompressTargetValue] = useState<number>(500);
+  const [compressTargetInput, setCompressTargetInput] = useState<string>('500');
   const [compressTargetUnit, setCompressTargetUnit] = useState<'KB' | 'MB'>('KB');
+  const [compressReductionPct, setCompressReductionPct] = useState<string>('');
   const [compressStripMetadata, setCompressStripMetadata] = useState<boolean>(true);
   const [compressStripAnnotations, setCompressStripAnnotations] = useState<boolean>(false);
   const [compressEnhanceContrast, setCompressEnhanceContrast] = useState<boolean>(false);
@@ -398,8 +430,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [compressMaxWidthPx, setCompressMaxWidthPx] = useState<number>(0);
   const [compressFastLargeFileSafe, setCompressFastLargeFileSafe] = useState<boolean>(true);
   const [compressByPart, setCompressByPart] = useState<boolean>(false);
+  const [compressUltraScaleDirect, setCompressUltraScaleDirect] = useState<boolean>(false);
   const [compressDirectDiskSavePref, setCompressDirectDiskSavePref] = useState<boolean | null>(null);
   const [compressOutputFilename, setCompressOutputFilename] = useState<string>('');
+  const [compressInputPassword, setCompressInputPassword] = useState<string>('');
+  const [compressShowPassword, setCompressShowPassword] = useState<boolean>(false);
 
   // Redaction Settings
   const [redactKeywords, setRedactKeywords] = useState<string>('CONFIDENTIAL, PRIVATE, SSN');
@@ -426,7 +461,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   >([]);
   const [redactOutputFilename, setRedactOutputFilename] = useState<string>('');
 
-  // Merge Settings
+  // Merge Settings (Ultra-Scale 10 GB+ & 1,000,000+ Pages)
   const [mergeAddBlankPage, setMergeAddBlankPage] = useState<boolean>(false);
   const [mergeMode, setMergeMode] = useState<'sequential' | 'interleave' | 'reverse'>('sequential');
   const [mergePageSizeMode, setMergePageSizeMode] = useState<'original' | 'a4' | 'letter' | 'match-first'>('original');
@@ -438,6 +473,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [mergeSkipFirstPerFile, setMergeSkipFirstPerFile] = useState<boolean>(false);
   const [mergeCompressOutput, setMergeCompressOutput] = useState<boolean>(true);
   const [mergeFileRanges, setMergeFileRanges] = useState<string[]>([]);
+  const [mergeSafetyMode, setMergeSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
+  const [mergeDirectSavePref, setMergeDirectSavePref] = useState<boolean | null>(null);
+  const [mergePassword, setMergePassword] = useState<string>('');
+  const [showMergePassword, setShowMergePassword] = useState<boolean>(false);
 
   // Office & Conversion Tool Specific Settings
   const [pptTheme, setPptTheme] = useState<'navy' | 'light' | 'emerald' | 'crimson'>('navy');
@@ -1614,6 +1653,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     const totalBatchBytes = existingBytes + newFiles.reduce((s, f) => s + f.size, 0);
     const skipHeavyAutoCount = totalBatchBytes > 80 * 1024 * 1024 || newFiles.length > 8;
 
+    // Zero-Lag Guard: never loop over 40,000 images creating 40,000 objectURLs & Image() decoders!
+    let inspectedImageOnce = false;
+    const isMassiveBatch = newFiles.length > 20;
+
     for (const f of newFiles) {
       if (f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf') {
         // Avoid double-loading PDFs on tools that already inspect the file in the thumbnail effect,
@@ -1655,41 +1698,248 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             setDetectedFormFields([]);
           }
         }
-      } else if (f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name)) {
+      } else if (
+        !inspectedImageOnce &&
+        (!isMassiveBatch || tool.category === 'Image') &&
+        (f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name))
+      ) {
+        inspectedImageOnce = true;
         inspectImagePreview(f);
+        if (isMassiveBatch) break;
+      } else if (isMassiveBatch) {
+        break;
       }
     }
   };
 
-  // File Input Handler
+  const isSupportedImageName = (name: string): boolean =>
+    /\.(jpe?g|jfif|png|webp|gif|bmp|avif|svg|ico)$/i.test(name);
+
+  const isSupportedImageForPdf = (file: File): boolean => {
+    const t = (file.type || '').toLowerCase();
+    if (t.startsWith('image/')) return true;
+    return isSupportedImageName(file.name);
+  };
+
+  const appendSelectedFilesFast = (selected: File[], fromFolder = false) => {
+    if (selected.length === 0) return;
+    setVisibleFileListLimit(40);
+    if (
+      tool.inputType === 'multiple-pdf' ||
+      tool.inputType === 'multiple-images' ||
+      tool.id === 'compare-pdfs' ||
+      tool.id === 'scan-to-pdf'
+    ) {
+      setFiles((prev) => (prev.length === 0 ? selected : prev.concat(selected)));
+      if (tool.id === 'merge-pdf') {
+        setMergeFileRanges((prev) => [...prev, ...selected.map(() => 'all')]);
+      }
+      if (fromFolder && tool.id === 'jpg-to-pdf') {
+        setImgToPdfSortMode('natural-asc');
+      }
+    } else {
+      setFiles(selected.slice(0, 1));
+      if (tool.id === 'merge-pdf') setMergeFileRanges(['all']);
+    }
+    detectFilePageCounts(selected);
+    if (processingState.resultUrl?.startsWith('blob:')) {
+      revokeTrackedBlobUrl(processingState.resultUrl);
+    }
+    if (processingState.previewUrl?.startsWith('blob:')) {
+      try { URL.revokeObjectURL(processingState.previewUrl); } catch { /* ignore */ }
+    }
+    setProcessingState({ status: 'idle', progress: 0, stageMessage: '' });
+  };
+
+  // File Input Handler (filters JPG/JPEG/PNG/WebP/BMP/GIF when jpg-to-pdf bypasses Android's 100-file Photo Picker)
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      const selected = Array.from(e.target.files);
-      if (
-        tool.inputType === 'multiple-pdf' ||
-        tool.inputType === 'multiple-images' ||
-        tool.id === 'compare-pdfs' ||
-        tool.id === 'scan-to-pdf'
-      ) {
-        setFiles((prev) => [...prev, ...selected]);
-        setMergeFileRanges((prev) => [...prev, ...selected.map(() => 'all')]);
-      } else {
-        setFiles(selected.slice(0, 1));
-        setMergeFileRanges(['all']);
-      }
-      detectFilePageCounts(selected);
-      if (processingState.resultUrl?.startsWith('blob:')) {
-        revokeTrackedBlobUrl(processingState.resultUrl);
-      }
-      if (processingState.previewUrl?.startsWith('blob:')) {
-        try { URL.revokeObjectURL(processingState.previewUrl); } catch { /* ignore */ }
-      }
-      setProcessingState({ status: 'idle', progress: 0, stageMessage: '' });
+      const raw = Array.from(e.target.files);
       e.target.value = '';
+      if (tool.id === 'jpg-to-pdf') {
+        const imgs = raw.filter(isSupportedImageForPdf);
+        if (imgs.length === 0) {
+          setProcessingState({
+            status: 'error',
+            progress: 0,
+            stageMessage: '',
+            errorMessage:
+              currentLang === 'hi'
+                ? 'कोई समर्थित इमेज (JPG, JPEG, PNG, WebP, BMP, GIF) नहीं मिली। कृपया इमेज फ़ाइलें चुनें।'
+                : 'No supported images (JPG, JPEG, PNG, WebP, BMP, GIF) were found in your selection.',
+          });
+          return;
+        }
+        appendSelectedFilesFast(imgs, false);
+        return;
+      }
+      appendSelectedFilesFast(raw, false);
     }
   };
 
-  // Drag and Drop Handlers
+  // Folder Input Fallback Handler (`webkitdirectory` for Safari / Firefox / Mobile / Iframe)
+  const handleFolderInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      const raw = Array.from(e.target.files);
+      e.target.value = '';
+      setFolderScanStatus(
+        currentLang === 'hi'
+          ? `फोल्डर से ${raw.length.toLocaleString()} फाइलें स्कैन हो रही हैं...`
+          : `Scanning ${raw.length.toLocaleString()} folder files...`
+      );
+      await new Promise((r) => setTimeout(r, 0));
+      const imgs = raw.filter(isSupportedImageForPdf);
+      if (imgs.length > 1) {
+        const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+        imgs.sort((a, b) => {
+          const pa = (a as File & { webkitRelativePath?: string }).webkitRelativePath || a.name;
+          const pb = (b as File & { webkitRelativePath?: string }).webkitRelativePath || b.name;
+          return collator.compare(pa, pb);
+        });
+      }
+      setFolderScanStatus('');
+      if (imgs.length > 0) {
+        const firstRel = (imgs[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+        const folderLabel = firstRel.includes('/')
+          ? firstRel.split('/')[0]
+          : currentLang === 'hi'
+            ? 'चुना गया फोल्डर'
+            : 'Selected Folder';
+        setFolderPickerState({
+          isOpen: true,
+          files: imgs,
+          folderName: folderLabel,
+          mode: 'add-folder',
+        });
+      } else {
+        setProcessingState({
+          status: 'error',
+          progress: 0,
+          stageMessage: '',
+          errorMessage:
+            currentLang === 'hi'
+              ? 'इस फोल्डर में कोई JPG, JPEG, PNG, WebP, BMP या GIF इमेज नहीं मिली।'
+              : 'No JPG, JPEG, PNG, WebP, BMP, or GIF images were found inside the selected folder.',
+        });
+      }
+    }
+  };
+
+  // Native Folder Picker (handles 40,000–100,000+ images without choking OS file dialogs!)
+  const handlePickImageFolder = async () => {
+    const canUseDirPicker =
+      typeof window !== 'undefined' &&
+      window.self === window.top &&
+      typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
+
+    if (!canUseDirPicker) {
+      folderInputRef.current?.click();
+      return;
+    }
+
+    try {
+      const dirPicker = (window as unknown as {
+        showDirectoryPicker: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+      }).showDirectoryPicker;
+      const rootDir = await dirPicker({ mode: 'read' });
+
+      const collected: File[] = [];
+      const stack: Array<{ handle: FileSystemDirectoryHandle; prefix: string }> = [
+        { handle: rootDir, prefix: '' },
+      ];
+      let scanned = 0;
+
+      setFolderScanStatus(
+        currentLang === 'hi' ? 'फोल्डर स्कैन हो रहा है...' : 'Scanning folder for images...'
+      );
+
+      while (stack.length > 0) {
+        const curr = stack.pop()!;
+        const iter = (curr.handle as unknown as {
+          entries?: () => AsyncIterableIterator<[string, FileSystemHandle]>;
+        }).entries;
+        if (typeof iter !== 'function') continue;
+
+        for await (const [name, handle] of iter.call(curr.handle)) {
+          if (handle.kind === 'directory') {
+            stack.push({
+              handle: handle as FileSystemDirectoryHandle,
+              prefix: curr.prefix ? `${curr.prefix}/${name}` : name,
+            });
+          } else if (handle.kind === 'file') {
+            if (isSupportedImageName(name)) {
+              try {
+                const f = await (handle as FileSystemFileHandle).getFile();
+                if (curr.prefix) {
+                  try {
+                    Object.defineProperty(f, 'webkitRelativePath', {
+                      value: `${curr.prefix}/${name}`,
+                      configurable: true,
+                    });
+                  } catch {
+                    // ignore if read-only
+                  }
+                }
+                collected.push(f);
+              } catch {
+                // Skip unreadable file entry
+              }
+            }
+          }
+          scanned++;
+          if (scanned % 400 === 0) {
+            setFolderScanStatus(
+              currentLang === 'hi'
+                ? `फोल्डर स्कैन हो रहा है... ${collected.length.toLocaleString()} इमेज मिलीं`
+                : `Scanning folder... ${collected.length.toLocaleString()} images found`
+            );
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      }
+
+      if (collected.length > 1) {
+        setFolderScanStatus(
+          currentLang === 'hi'
+            ? `${collected.length.toLocaleString()} इमेज को सही क्रम (1→9) में लगा रहे हैं...`
+            : `Sorting ${collected.length.toLocaleString()} images in natural order...`
+        );
+        await new Promise((r) => setTimeout(r, 0));
+        const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+        collected.sort((a, b) => {
+          const pa = (a as File & { webkitRelativePath?: string }).webkitRelativePath || a.name;
+          const pb = (b as File & { webkitRelativePath?: string }).webkitRelativePath || b.name;
+          return collator.compare(pa, pb);
+        });
+      }
+
+      setFolderScanStatus('');
+      if (collected.length > 0) {
+        setFolderPickerState({
+          isOpen: true,
+          files: collected,
+          folderName: rootDir.name || (currentLang === 'hi' ? 'फोल्डर' : 'Folder'),
+          mode: 'add-folder',
+        });
+      } else {
+        setProcessingState({
+          status: 'error',
+          progress: 0,
+          stageMessage: '',
+          errorMessage:
+            currentLang === 'hi'
+              ? 'इस फोल्डर में कोई JPG, JPEG, PNG, WebP, BMP या GIF इमेज नहीं मिली।'
+              : 'No JPG, JPEG, PNG, WebP, BMP, or GIF images were found inside the selected folder.',
+        });
+      }
+    } catch (err) {
+      setFolderScanStatus('');
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      folderInputRef.current?.click();
+    }
+  };
+
+  // Drag and Drop Handlers (including Folder Drop for JPG to PDF!)
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(true);
@@ -1720,9 +1970,94 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     });
   };
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
+
+    // Folder drag-and-drop support for JPG to PDF (handles dropped folders with 40,000+ images!)
+    if (tool.id === 'jpg-to-pdf' && e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+      type FsEntryLike = {
+        isFile: boolean;
+        isDirectory: boolean;
+        fullPath?: string;
+        name: string;
+        file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+        createReader?: () => { readEntries: (cb: (entries: FsEntryLike[]) => void, err?: (e: unknown) => void) => void };
+      };
+      const rawItems = Array.from(e.dataTransfer.items);
+      const entries = rawItems
+        .map(
+          (it) =>
+            (it as unknown as { webkitGetAsEntry?: () => FsEntryLike | null }).webkitGetAsEntry?.() ??
+            null
+        )
+        .filter((en): en is FsEntryLike => en !== null);
+      if (entries.some((en) => en.isDirectory)) {
+        const collected: File[] = [];
+        const stack: FsEntryLike[] = [...entries];
+        setFolderScanStatus(
+          currentLang === 'hi' ? 'ड्रॉप किए गए फोल्डर से इमेज लोड हो रही हैं...' : 'Reading images from dropped folder...'
+        );
+        while (stack.length > 0) {
+          const entry = stack.pop()!;
+          if (entry.isFile && entry.file) {
+            const file = await new Promise<File | null>((res) =>
+              entry.file!((f) => res(f), () => res(null))
+            );
+            if (file && isSupportedImageForPdf(file)) {
+              if (entry.fullPath) {
+                try {
+                  Object.defineProperty(file, 'webkitRelativePath', {
+                    value: entry.fullPath.replace(/^\/+/, ''),
+                    configurable: true,
+                  });
+                } catch {
+                  // ignore
+                }
+              }
+              collected.push(file);
+            }
+          } else if (entry.isDirectory && entry.createReader) {
+            const reader = entry.createReader();
+            let batch: FsEntryLike[] = [];
+            do {
+              batch = await new Promise<FsEntryLike[]>((res) =>
+                reader.readEntries((arr) => res(arr), () => res([]))
+              );
+              for (const child of batch) stack.push(child);
+            } while (batch.length > 0);
+          }
+          if (collected.length > 0 && collected.length % 400 === 0) {
+            setFolderScanStatus(
+              currentLang === 'hi'
+                ? `फोल्डर से ${collected.length.toLocaleString()} इमेज लोड हुईं...`
+                : `Loaded ${collected.length.toLocaleString()} images from folder...`
+            );
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+        if (collected.length > 1) {
+          const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+          collected.sort((a, b) => {
+            const pa = (a as File & { webkitRelativePath?: string }).webkitRelativePath || a.name;
+            const pb = (b as File & { webkitRelativePath?: string }).webkitRelativePath || b.name;
+            return collator.compare(pa, pb);
+          });
+        }
+        setFolderScanStatus('');
+        if (collected.length > 0) {
+          const firstDir = entries.find((en) => en.isDirectory)?.name || (currentLang === 'hi' ? 'ड्रॉप फोल्डर' : 'Dropped Folder');
+          setFolderPickerState({
+            isOpen: true,
+            files: collected,
+            folderName: firstDir,
+            mode: 'add-folder',
+          });
+        }
+        return;
+      }
+    }
+
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const rawDropped = Array.from(e.dataTransfer.files);
       const acceptRule = getFileAcceptConfig().accept;
@@ -1740,26 +2075,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         });
         return;
       }
-      if (
-        tool.inputType === 'multiple-pdf' ||
-        tool.inputType === 'multiple-images' ||
-        tool.id === 'compare-pdfs' ||
-        tool.id === 'scan-to-pdf'
-      ) {
-        setFiles((prev) => [...prev, ...dropped]);
-        setMergeFileRanges((prev) => [...prev, ...dropped.map(() => 'all')]);
-      } else {
-        setFiles(dropped.slice(0, 1));
-        setMergeFileRanges(['all']);
-      }
-      detectFilePageCounts(dropped);
-      if (processingState.resultUrl?.startsWith('blob:')) {
-        revokeTrackedBlobUrl(processingState.resultUrl);
-      }
-      if (processingState.previewUrl?.startsWith('blob:')) {
-        try { URL.revokeObjectURL(processingState.previewUrl); } catch { /* ignore */ }
-      }
-      setProcessingState({ status: 'idle', progress: 0, stageMessage: '' });
+      appendSelectedFilesFast(dropped, false);
     }
   };
 
@@ -1904,11 +2220,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     const shouldPromptDirectSave =
       (tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') &&
       files.length === 1 &&
-      compressByPart &&
+      (compressByPart || compressUltraScaleDirect) &&
       canShowDirectSavePicker &&
       (compressDirectDiskSavePref !== null
         ? compressDirectDiskSavePref
-        : files[0].size >= 500 * 1024 * 1024);
+        : files[0].size >= (compressUltraScaleDirect ? 250 * 1024 * 1024 : 500 * 1024 * 1024));
 
     if (shouldPromptDirectSave) {
       const cleanOutName = compressOutputFilename.trim().replace(/\.pdf$/i, '');
@@ -1930,6 +2246,133 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           return;
         }
         pickedDirectFileHandle = undefined;
+      }
+    }
+
+    // Direct-to-Disk / Direct-to-Folder Save Picker for Ultra-Scale Split PDF (Desktop Chrome/Edge):
+    // Must execute BEFORE any `await` so Chrome preserves transient user-gesture activation!
+    let pickedSplitFileHandle: FileSystemFileHandle | undefined;
+    let pickedSplitDirectoryHandle: FileSystemDirectoryHandle | undefined;
+    const canShowDirectDirPicker =
+      typeof window !== 'undefined' &&
+      window.self === window.top &&
+      typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
+    const isSplitSingleFile = splitMode === 'range';
+    const splitAutoDirect = files[0] ? files[0].size >= 200 * 1024 * 1024 : false;
+    const shouldPromptSplitDirect =
+      tool.id === 'split-pdf' &&
+      files.length === 1 &&
+      (splitDirectSavePref !== null ? splitDirectSavePref : splitAutoDirect);
+
+    if (shouldPromptSplitDirect && isSplitSingleFile && canShowDirectSavePicker) {
+      const base = files[0].name.replace(/\.pdf$/i, '');
+      const cleanPrefix = (splitFileNamePrefix || 'split').trim() || 'split';
+      const customSplitName = splitOutputFilename.trim().replace(/\.(zip|pdf)$/i, '');
+      const suggestedName = `${customSplitName || `${cleanPrefix}_${base}`}.pdf`;
+      try {
+        const picker = (window as unknown as {
+          showSaveFilePicker: (opts?: {
+            suggestedName?: string;
+            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+          }) => Promise<FileSystemFileHandle>;
+        }).showSaveFilePicker;
+        pickedSplitFileHandle = await picker({
+          suggestedName,
+          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+        });
+      } catch (pickerErr) {
+        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+          return;
+        }
+        pickedSplitFileHandle = undefined;
+      }
+    } else if (shouldPromptSplitDirect && !isSplitSingleFile && canShowDirectDirPicker) {
+      try {
+        const dirPicker = (window as unknown as {
+          showDirectoryPicker: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+        }).showDirectoryPicker;
+        pickedSplitDirectoryHandle = await dirPicker({ mode: 'readwrite' });
+      } catch (pickerErr) {
+        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+          return;
+        }
+        pickedSplitDirectoryHandle = undefined;
+      }
+    }
+
+    // Direct-to-Disk Save Picker for Ultra-Scale Merge PDF (Desktop Chrome/Edge, 0 MB OPFS quota for 10 GB+!):
+    let pickedMergeFileHandle: FileSystemFileHandle | undefined;
+    const totalMergeInputBytes = tool.id === 'merge-pdf' ? files.reduce((acc, f) => acc + f.size, 0) : 0;
+    const mergeSupportsUltraDirect =
+      mergeMode !== 'interleave' &&
+      mergePageSizeMode === 'original' &&
+      !mergeAddDividerPages &&
+      !mergeAddPageNumbers &&
+      !mergeAddTocPage;
+    const shouldPromptMergeDirect =
+      tool.id === 'merge-pdf' &&
+      files.length >= 2 &&
+      mergeSupportsUltraDirect &&
+      canShowDirectSavePicker &&
+      (mergeDirectSavePref !== null
+        ? mergeDirectSavePref
+        : totalMergeInputBytes >= 200 * 1024 * 1024);
+
+    if (shouldPromptMergeDirect) {
+      const suggestedMergeName =
+        (mergeOutputFilename.trim() || 'merged_documents').replace(/\.pdf$/i, '') + '.pdf';
+      try {
+        const picker = (window as unknown as {
+          showSaveFilePicker: (opts?: {
+            suggestedName?: string;
+            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+          }) => Promise<FileSystemFileHandle>;
+        }).showSaveFilePicker;
+        pickedMergeFileHandle = await picker({
+          suggestedName: suggestedMergeName,
+          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+        });
+      } catch (pickerErr) {
+        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+          return;
+        }
+        pickedMergeFileHandle = undefined;
+      }
+    }
+
+    // Direct-to-Disk Save Picker for Ultra-Scale JPG to PDF (40,000+ images & 10 GB+ with 0 MB OPFS quota!):
+    let pickedImgToPdfFileHandle: FileSystemFileHandle | undefined;
+    const totalImgInputBytes =
+      tool.id === 'jpg-to-pdf' || tool.id === 'scan-to-pdf'
+        ? files.reduce((acc, f) => acc + f.size, 0)
+        : 0;
+    const shouldPromptImgToPdfDirect =
+      tool.id === 'jpg-to-pdf' &&
+      files.length > 0 &&
+      canShowDirectSavePicker &&
+      (imgToPdfDirectSavePref !== null
+        ? imgToPdfDirectSavePref
+        : totalImgInputBytes >= 200 * 1024 * 1024 || files.length >= 500);
+
+    if (shouldPromptImgToPdfDirect) {
+      const suggestedImgPdfName =
+        (imgToPdfOutputFilename.trim() || 'images_document').replace(/\.pdf$/i, '') + '.pdf';
+      try {
+        const picker = (window as unknown as {
+          showSaveFilePicker: (opts?: {
+            suggestedName?: string;
+            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+          }) => Promise<FileSystemFileHandle>;
+        }).showSaveFilePicker;
+        pickedImgToPdfFileHandle = await picker({
+          suggestedName: suggestedImgPdfName,
+          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+        });
+      } catch (pickerErr) {
+        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+          return;
+        }
+        pickedImgToPdfFileHandle = undefined;
       }
     }
 
@@ -1982,8 +2425,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const throwOnPasswordRequired = tool.id !== 'pdf-info' && tool.id !== 'repair-pdf';
         const unlockedList: File[] = [];
         let anyUnlocked = false;
+        const compressUnlockPwd =
+          (tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') && compressInputPassword.length > 0
+            ? compressInputPassword
+            : undefined;
         for (const f of files) {
           const res = await ensureUnlockedPdfFileForProcessing(f, {
+            password: compressUnlockPwd,
             throwOnPasswordRequired,
             onProgress: (p, m) =>
               setProcessingState((prev) => ({
@@ -2225,12 +2673,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 5. Merge PDF (Multi-Mode, Per-File Page Ranges, Size Normalization, Dividers, TOC & Page Numbers)
+      // 5. Merge PDF (Ultra-Scale 10 GB+ & 1M+ Pages + Multi-Mode, Per-File Ranges, Dividers, TOC & Page Numbers)
       if (tool.id === 'merge-pdf') {
         if (files.length < 2) throw new Error('Please select at least 2 PDF files to merge.');
         setProcessingState((prev) => ({
           ...prev,
-          progress: 55,
+          progress: 12,
           stageMessage: `Merging ${files.length} PDFs (${mergeMode} mode, ${mergePageSizeMode} page sizing)...`,
         }));
 
@@ -2256,6 +2704,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           outputAuthor: mergeOutputAuthor.trim() || undefined,
           compressOutput: mergeCompressOutput,
           skipFirstPagePerFile: mergeSkipFirstPerFile,
+          password: mergePassword.trim() || undefined,
+          safetyMode: mergeSafetyMode,
+          directFileHandle: pickedMergeFileHandle,
           onProgress: (progress, stageMessage) => {
             setProcessingState((prev) => ({ ...prev, progress, stageMessage }));
           },
@@ -2266,18 +2717,26 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           throw new Error('Merged PDF output was empty. Please retry.');
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        // Zero-Preview Guard: never load giant (>35 MB) merged PDFs into PDF.js just for a tiny thumbnail
+        const previewUrl =
+          !mergedResult.savedDirectlyToDisk && blob.size <= 35 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(blob)
+            : undefined;
         const totalOriginalSize = files.reduce((acc, f) => acc + f.size, 0);
+        const directBadge = mergedResult.savedDirectlyToDisk ? 'Saved directly to disk ✓ • ' : '';
 
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: `Merged ${mergedResult.mergedFileCount} PDFs into ${mergedResult.totalPages} total page(s) successfully!`,
+          stageMessage: `${directBadge}Merged ${mergedResult.mergedFileCount.toLocaleString()} PDFs into ${mergedResult.totalPages.toLocaleString()} total page${mergedResult.totalPages > 1 ? 's' : ''} cleanly!`,
           resultUrl: url,
-          resultFileName: cleanOutName,
+          resultFileName:
+            mergedResult.savedDirectlyToDisk && pickedMergeFileHandle?.name
+              ? pickedMergeFileHandle.name
+              : cleanOutName,
           previewUrl,
           originalSize: totalOriginalSize,
-          resultSize: blob.size,
+          resultSize: mergedResult.totalOutputBytes ?? blob.size,
         });
         return;
       }
@@ -2306,8 +2765,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             maxPageWidthPx: compressMaxWidthPx > 0 ? compressMaxWidthPx : undefined,
             fastLargeFileSafe: compressFastLargeFileSafe,
             compressByParts: compressByPart,
+            ultraScaleDirect: compressUltraScaleDirect,
             partCount: 10,
-            directFileHandle: compressByPart ? pickedDirectFileHandle : undefined,
+            directFileHandle: compressByPart || compressUltraScaleDirect ? pickedDirectFileHandle : undefined,
             onProgress: (progress, stageMessage) => {
               setProcessingState((prev) => ({ ...prev, progress, stageMessage }));
             },
@@ -2315,9 +2775,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
           const blob = res.blob || uint8ArrayToBlob(res.bytes);
           const url = createTrackedBlobUrl(blob);
-          // Zero-Preview Guard: skip heavy PDF.js thumbnail decode for direct-saved or >= 100 MB Compress by Part outputs
+          // Zero-Preview Guard: skip heavy PDF.js thumbnail decode for direct-saved or >= 100 MB giant outputs
           const skipHeavyPreview =
-            Boolean(res.savedDirectlyToDisk) || (compressByPart && blob.size >= 100 * 1024 * 1024);
+            Boolean(res.savedDirectlyToDisk) ||
+            ((compressByPart || compressUltraScaleDirect) && blob.size >= 100 * 1024 * 1024);
           const previewUrl = skipHeavyPreview ? undefined : await generatePdfThumbnailPreview(blob);
           const cleanOutName = compressOutputFilename.trim().replace(/\.pdf$/i, '');
           const baseName = files[0].name.replace(/\.pdf$/i, '');
@@ -2379,6 +2840,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             maxPageWidthPx: compressMaxWidthPx > 0 ? compressMaxWidthPx : undefined,
             fastLargeFileSafe: compressFastLargeFileSafe,
             compressByParts: compressByPart,
+            ultraScaleDirect: compressUltraScaleDirect,
             partCount: 10,
             onProgress: (p, msg) => {
               const overall = Math.round(((i + p / 100) / files.length) * 90);
@@ -2410,49 +2872,71 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 7. Split PDF (4 modes: Extract Range 1 PDF, Every Page ZIP, Fixed Chunks ZIP, Multi-Ranges ZIP)
+      // 7. Split PDF (Ultra-Scale 10 GB+ / 1M+ Pages + 4 GB Mobile Cool Guard + 7 Modes + Direct-to-Disk/Folder)
       if (tool.id === 'split-pdf') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
-        setProcessingState((prev) => ({ ...prev, progress: 55, stageMessage: 'Splitting PDF according to your selection...' }));
+        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Initializing Ultra-Scale zero-copy PDF splitter...' }));
 
         const res = await splitPdfAdvanced(files[0], {
           mode: splitMode,
           rangeInput: splitRange,
           chunkSize: splitChunkSize,
+          equalPartsCount: splitEqualParts,
+          targetPartSizeMb: splitTargetSizeMb,
           reverseOrder: splitReverseOrder,
           prefix: splitFileNamePrefix || 'split',
           compressOutput: splitCompressOutput,
+          password: splitPassword.trim() || undefined,
+          safetyMode: splitSafetyMode,
+          directFileHandle: pickedSplitFileHandle,
+          directDirectoryHandle: pickedSplitDirectoryHandle,
           onProgress: (pct, msg) => {
             setProcessingState((prev) => ({
               ...prev,
-              progress: Math.max(15, Math.min(99, pct)),
+              progress: Math.max(12, Math.min(99, pct)),
               stageMessage: msg,
             }));
           },
         });
 
         const url = createTrackedBlobUrl(res.blob);
-        const previewUrl = !res.isZip ? await generatePdfThumbnailPreview(res.blob) : undefined;
+        // Zero-Preview Guard: never load giant (>35 MB) split outputs into PDF.js just for a tiny thumbnail
+        const previewUrl =
+          !res.isZip && !res.savedDirectlyToFolder && res.blob.size <= 35 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(res.blob)
+            : undefined;
         const base = files[0].name.replace(/\.pdf$/i, '');
         const cleanPrefix = (splitFileNamePrefix || 'split').trim() || 'split';
         const customSplitName = splitOutputFilename.trim().replace(/\.(zip|pdf)$/i, '');
-        const outName = customSplitName
-          ? `${customSplitName}.${res.ext}`
-          : res.isZip
-            ? `${cleanPrefix}_${base}_split.zip`
-            : `${cleanPrefix}_${files[0].name}`;
+        const outName = res.savedDirectlyToFolder
+          ? `${cleanPrefix}_${base}_split_summary.txt`
+          : res.savedDirectlyToDisk && pickedSplitFileHandle?.name
+            ? pickedSplitFileHandle.name
+            : customSplitName
+              ? `${customSplitName}.${res.ext}`
+              : res.isZip
+                ? `${cleanPrefix}_${base}_split.zip`
+                : `${cleanPrefix}_${files[0].name}`;
+
+        const directBadge = res.savedDirectlyToFolder
+          ? `Saved ${res.outputCount} PDF files directly to your folder ✓ • `
+          : res.savedDirectlyToDisk
+            ? 'Saved directly to disk ✓ • '
+            : '';
 
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: res.isZip
-            ? `Split into ${res.outputCount} separate PDF files (${res.totalPagesExtracted} pages total) inside ZIP!`
-            : `Extracted ${res.totalPagesExtracted} page${res.totalPagesExtracted > 1 ? 's' : ''} into clean PDF!`,
+          stageMessage: res.savedDirectlyToFolder
+            ? `${directBadge}${res.totalPagesExtracted.toLocaleString()} pages split cleanly (no giant ZIP needed)!`
+            : res.isZip
+              ? `${directBadge}Split into ${res.outputCount.toLocaleString()} separate PDF files (${res.totalPagesExtracted.toLocaleString()} pages total) inside ZIP64!`
+              : `${directBadge}Extracted ${res.totalPagesExtracted.toLocaleString()} page${res.totalPagesExtracted > 1 ? 's' : ''} into clean lossless PDF!`,
           resultUrl: url,
           resultFileName: outName,
           previewUrl,
           originalSize: files[0].size,
-          resultSize: res.blob.size,
+          resultSize: res.totalOutputBytes ?? res.blob.size,
         });
         return;
       }
@@ -3158,9 +3642,76 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 16. JPG / Images to PDF / Scan to PDF
+      // 16. JPG / Images to PDF / Scan to PDF (Ultra-Scale 40,000+ Images Zero-RAM Streaming!)
       if (tool.id === 'jpg-to-pdf' || tool.id === 'scan-to-pdf') {
         if (files.length === 0) throw new Error('Please select or capture image files.');
+        const useUltraStreaming =
+          tool.id === 'jpg-to-pdf' ||
+          files.length >= 10 ||
+          totalImgInputBytes >= 15 * 1024 * 1024;
+
+        if (useUltraStreaming) {
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: 4,
+            stageMessage: `Starting zero-RAM image streaming for ${files.length.toLocaleString()} images...`,
+          }));
+          const ultraRes = await imagesToPdfUltraScale(files, {
+            orientation: imgToPdfOrientation,
+            pageSize: imgToPdfPageSize,
+            margin: imgToPdfMargin,
+            scanFilter: tool.id === 'scan-to-pdf' ? scanFilterMode : 'original',
+            qualityMode: tool.id === 'jpg-to-pdf' ? imgToPdfQualityMode : 'high',
+            jpegQuality:
+              tool.id === 'scan-to-pdf'
+                ? scanJpegQuality
+                : imgToPdfQualityMode === 'compact'
+                  ? 0.82
+                  : 0.96,
+            sortMode: tool.id === 'jpg-to-pdf' ? imgToPdfSortMode : 'as-selected',
+            safetyMode: tool.id === 'jpg-to-pdf' ? imgToPdfSafetyMode : 'auto',
+            directFileHandle: pickedImgToPdfFileHandle,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: pct,
+                stageMessage: msg,
+              }));
+            },
+          });
+
+          const blob = ultraRes.blob;
+          const url = createTrackedBlobUrl(blob);
+          // Zero-Preview Guard: skip heavy PDF.js thumbnail decode on Direct-to-Disk or > 35 MB PDFs!
+          const previewUrl =
+            !ultraRes.savedDirectlyToDisk && blob.size <= 35 * 1024 * 1024
+              ? await generatePdfThumbnailPreview(blob)
+              : undefined;
+          const cleanOutName =
+            tool.id === 'scan-to-pdf'
+              ? scanOutputFilename.trim().replace(/\.pdf$/i, '') || 'scanned_document'
+              : imgToPdfOutputFilename.trim().replace(/\.pdf$/i, '') || 'images_document';
+          const skippedNote =
+            ultraRes.skippedCount > 0
+              ? ` (${ultraRes.skippedCount.toLocaleString()} unreadable skipped)`
+              : '';
+          const directSavedNote = ultraRes.savedDirectlyToDisk
+            ? `Saved directly to disk (${pickedImgToPdfFileHandle?.name || `${cleanOutName}.pdf`}) — `
+            : '';
+
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `${directSavedNote}Converted ${ultraRes.totalPages.toLocaleString()} image${ultraRes.totalPages > 1 ? 's' : ''} to PDF!${skippedNote}`,
+            resultUrl: url,
+            resultFileName: pickedImgToPdfFileHandle?.name || `${cleanOutName}.pdf`,
+            previewUrl,
+            originalSize: totalImgInputBytes,
+            resultSize: ultraRes.totalOutputBytes ?? blob.size,
+          });
+          return;
+        }
+
         setProcessingState((prev) => ({
           ...prev,
           progress: 60,
@@ -5844,6 +6395,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       .then((m) => m.cleanupOldOpfsOutputs(0))
       .catch(() => {});
     setFiles([]);
+    setVisibleFileListLimit(40);
+    setFolderScanStatus('');
     setProcessingState({
       status: 'idle',
       progress: 0,
@@ -7218,10 +7771,20 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       tool.inputType === 'multiple-images' ||
                       tool.id === 'compare-pdfs'
                     }
-                    accept={fileConfig.accept}
+                    accept={tool.id === 'jpg-to-pdf' ? undefined : fileConfig.accept}
                     onChange={handleFileInput}
                     className="hidden"
                   />
+                  {tool.id === 'jpg-to-pdf' && (
+                    <input
+                      ref={folderInputRef}
+                      type="file"
+                      multiple
+                      onChange={handleFolderInputChange}
+                      className="hidden"
+                      {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+                    />
+                  )}
 
                   <div
                     className={`w-14 h-14 rounded-2xl flex items-center justify-center mb-3 ${
@@ -7241,23 +7804,53 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   <div className="flex flex-wrap items-center justify-center gap-2.5 mb-3">
                     <label
                       htmlFor="workspace-file-input"
-                      className="px-7 py-2.5 rounded-lg text-white font-bold text-sm shadow-xs transition cursor-pointer active:scale-98 flex items-center justify-center gap-2 bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] dark:border dark:border-blue-400/35"
+                      className="px-7 py-2.5 rounded-lg text-white font-bold text-sm shadow-xs transition cursor-pointer active:scale-98 flex items-center justify-center gap-2 bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] dark:border dark:border-blue-400/35 whitespace-nowrap"
                     >
                       <Upload className="w-4 h-4" />
-                      <span>{t.chooseFiles}</span>
+                      <span>
+                        {tool.id === 'jpg-to-pdf'
+                          ? currentLang === 'hi'
+                            ? 'फ़ाइलें चुनें (40,000+)'
+                            : 'Choose Files (40,000+)'
+                          : t.chooseFiles}
+                      </span>
                     </label>
+                    {tool.id === 'jpg-to-pdf' && (
+                      <button
+                        type="button"
+                        onClick={handlePickImageFolder}
+                        className="px-5 py-2.5 rounded-lg border font-bold text-xs sm:text-sm transition flex items-center gap-1.5 cursor-pointer bg-white dark:bg-[#0d2754] hover:bg-[#e6eefc] dark:hover:bg-[#12326b] border-[#072a66]/35 dark:border-blue-400/40 text-[#072a66] dark:text-blue-100 shadow-2xs whitespace-nowrap"
+                      >
+                        <FolderOpen className="w-4 h-4" />
+                        <span>
+                          {currentLang === 'hi'
+                            ? 'फोल्डर से चुनें (स्पेसिफिक / सभी)'
+                            : 'Pick from Folder (Specific / All)'}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleLoadDemoFile}
-                      className="px-4 py-2.5 rounded-lg border font-semibold text-xs transition flex items-center gap-1.5 cursor-pointer bg-[#e6eefc] dark:bg-[#0d2754] hover:bg-[#d7e5fb] dark:hover:bg-[#12326b] border-[#072a66]/25 dark:border-blue-400/35 text-[#072a66] dark:text-blue-200"
+                      className="px-4 py-2.5 rounded-lg border font-semibold text-xs transition flex items-center gap-1.5 cursor-pointer bg-[#e6eefc] dark:bg-[#0d2754] hover:bg-[#d7e5fb] dark:hover:bg-[#12326b] border-[#072a66]/25 dark:border-blue-400/35 text-[#072a66] dark:text-blue-200 whitespace-nowrap"
                     >
                       <Sparkles className="w-3.5 h-3.5 text-[#072a66] dark:text-blue-300" />
                       <span>{t.ws.demoSample}</span>
                     </button>
                   </div>
 
-                  <p className="text-[11px] sm:text-xs text-[#64748b] dark:text-slate-400">
-                    {fileConfig.subtitle}
+                  {folderScanStatus && (
+                    <p className="text-xs font-semibold text-[#072a66] dark:text-cyan-300 mb-2">
+                      {folderScanStatus}
+                    </p>
+                  )}
+
+                  <p className="text-[11px] sm:text-xs text-[#64748b] dark:text-slate-400 max-w-xl">
+                    {tool.id === 'jpg-to-pdf'
+                      ? currentLang === 'hi'
+                        ? 'JPG, JPEG, PNG, WebP, BMP, GIF सब एक साथ चुनें · फोल्डर से स्पेसिफिक या 40,000+ इमेज बिना 100-फाइल मोबाइल गैलरी लिमिट के सेलेक्ट करें'
+                        : 'Select JPG, JPEG, PNG, WebP, BMP, GIF together · Pick specific images from any folder or 40,000+ at once (bypasses mobile 100-file gallery cap)'
+                      : fileConfig.subtitle}
                   </p>
                 </div>
               )}
@@ -7278,8 +7871,38 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         : 'text-[#64748b] dark:text-slate-400'
                     }`}
                   >
-                    <span>{t.ws.selectedFiles} ({files.length})</span>
-                    <div className="flex items-center gap-2.5">
+                    <span>{t.ws.selectedFiles} ({files.length.toLocaleString()})</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {tool.id === 'jpg-to-pdf' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFolderPickerState({
+                                isOpen: true,
+                                files,
+                                folderName:
+                                  currentLang === 'hi' ? 'चुनी हुई इमेज' : 'Selected Images',
+                                mode: 'filter-existing',
+                              })
+                            }
+                            className="px-2.5 py-1 rounded-lg border border-[#072a66]/30 dark:border-blue-400/35 bg-[#e6eefc] dark:bg-blue-950/70 hover:bg-[#d7e5fb] dark:hover:bg-blue-900/70 text-[#072a66] dark:text-blue-100 normal-case text-[11px] font-bold flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+                          >
+                            <Sliders className="w-3.5 h-3.5" />
+                            <span>
+                              {currentLang === 'hi' ? 'फ़िल्टर / स्पेसिफिक चुनें' : 'Filter / Pick Specific'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handlePickImageFolder}
+                            className="px-2.5 py-1 rounded-lg border border-[#072a66]/30 dark:border-blue-400/35 bg-white dark:bg-[#0d2754] hover:bg-[#e6eefc] dark:hover:bg-[#12326b] text-[#072a66] dark:text-blue-200 normal-case text-[11px] font-bold flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>{currentLang === 'hi' ? 'फोल्डर जोड़ें' : 'Add Folder'}</span>
+                          </button>
+                        </>
+                      )}
                       {(tool.inputType === 'multiple-pdf' ||
                         tool.inputType === 'multiple-images' ||
                         tool.id === 'compare-pdfs' ||
@@ -7305,7 +7928,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       </button>
                     </div>
                   </div>
-                  {files.map((file, idx) => (
+                  {(files.length > 60 ? files.slice(0, visibleFileListLimit) : files).map((file, idx) => (
                     <div
                       key={`${file.name}-${idx}`}
                       className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2.5 rounded-xl border ${
@@ -7410,6 +8033,23 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       </div>
                     </div>
                   ))}
+
+                  {files.length > 60 && visibleFileListLimit < files.length && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 text-xs text-[#475569] dark:text-slate-300">
+                      <span>
+                        {currentLang === 'hi'
+                          ? `${files.length.toLocaleString()} में से पहले ${Math.min(visibleFileListLimit, files.length).toLocaleString()} दिख रहे हैं (सभी फाइलें कन्वर्ट होंगी)`
+                          : `Showing first ${Math.min(visibleFileListLimit, files.length).toLocaleString()} of ${files.length.toLocaleString()} files (all will be converted)`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setVisibleFileListLimit((prev) => Math.min(files.length, prev + 60))}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-[#072a66] dark:text-cyan-300 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer transition"
+                      >
+                        {currentLang === 'hi' ? 'और 60 दिखाएँ' : 'Show 60 more'}
+                      </button>
+                    </div>
+                  )}
 
                   {/* Large File / Batch Streaming Status Banner (Non-Blocking) */}
                   {(() => {
@@ -8525,8 +9165,120 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </label>
                 </div>
 
+                {/* Ultra-Scale 10 GB+ Device Safety, Direct-to-Disk & Optional Password */}
+                {(() => {
+                  const totalMergeMb = files.reduce((acc, f) => acc + f.size, 0) / (1024 * 1024);
+                  const isMobileOrLowRamEnv =
+                    typeof navigator !== 'undefined' &&
+                    (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ||
+                      (((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8) <= 4));
+                  const canDirectFile =
+                    typeof window !== 'undefined' &&
+                    window.self === window.top &&
+                    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+                  const ultraZeroCopyEligible =
+                    mergeMode !== 'interleave' &&
+                    mergePageSizeMode === 'original' &&
+                    !mergeAddDividerPages &&
+                    !mergeAddPageNumbers &&
+                    !mergeAddTocPage;
+                  const effectiveDirectMergeSave =
+                    mergeDirectSavePref !== null ? mergeDirectSavePref : totalMergeMb >= 200;
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#172b4d] dark:text-slate-200">
+                            {tx('Device Safety & Speed Mode')}
+                          </span>
+                          <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                            {mergeSafetyMode === 'cool' || (mergeSafetyMode === 'auto' && isMobileOrLowRamEnv)
+                              ? tx('Cool & Safe Active • Low RAM & Heat-Free Pacing')
+                              : tx('Ultra-Scale Engine • Supports 10 GB+ & 1M+ Pages')}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                          {[
+                            { id: 'auto', label: tx('Auto (Recommended)'), hint: isMobileOrLowRamEnv ? tx('Mobile Cool Guard') : tx('Hardware Matched') },
+                            { id: 'cool', label: tx('Cool & Safe'), hint: tx('Low heat · 4 GB phone') },
+                            { id: 'balanced', label: tx('Balanced'), hint: tx('16 MB read-ahead') },
+                            { id: 'turbo', label: tx('Turbo SSD'), hint: tx('Max desktop speed') },
+                          ].map((s) => (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() => setMergeSafetyMode(s.id as 'auto' | 'cool' | 'balanced' | 'turbo')}
+                              className={`px-2.5 py-1.5 rounded-lg text-left border transition cursor-pointer ${
+                                mergeSafetyMode === s.id
+                                  ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                                  : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <div className="text-[11px] font-bold">{s.label}</div>
+                              <div className="text-[10px] opacity-80">{s.hint}</div>
+                            </button>
+                          ))}
+                        </div>
+
+                        {canDirectFile && ultraZeroCopyEligible && (
+                          <label className="flex items-start gap-2 pt-1 cursor-pointer text-xs text-[#172b4d] dark:text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={effectiveDirectMergeSave}
+                              onChange={(e) => setMergeDirectSavePref(e.target.checked)}
+                              className="mt-0.5 rounded accent-[#072a66] dark:accent-blue-500 w-4 h-4 cursor-pointer"
+                            />
+                            <span>
+                              <strong className="font-semibold">
+                                {tx('Direct-to-Disk Save (0 MB Browser Quota)')}
+                              </strong>{' '}
+                              <span className="text-[11px] text-[#64748b] dark:text-slate-400">
+                                {tx('Streams the merged PDF directly onto your SSD/HDD for 1 GB–10 GB+ jobs.')}
+                              </span>
+                            </span>
+                          </label>
+                        )}
+
+                        {!ultraZeroCopyEligible && totalMergeMb >= 200 && (
+                          <div className="text-[11px] text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
+                            {tx(
+                              'Tip for giant multi-GB merges: keep "Original Size" and turn off TOC / Divider / Page Number overlays to run the 10 GB+ Zero-Copy streaming engine.'
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                          {tx('PDF Password (If Any Input PDF Is Locked)')}
+                        </label>
+                        <div className="relative max-w-sm">
+                          <input
+                            type={showMergePassword ? 'text' : 'password'}
+                            value={mergePassword}
+                            onChange={(e) => setMergePassword(e.target.value)}
+                            placeholder={tx('Optional')}
+                            autoComplete="off"
+                            className="w-full p-2 pr-12 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
+                          />
+                          {mergePassword && (
+                            <button
+                              type="button"
+                              onClick={() => setShowMergePassword((v) => !v)}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-[#0b5ed7] dark:text-cyan-400 cursor-pointer"
+                            >
+                              {showMergePassword ? tx('Hide') : tx('Show')}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <p className="text-[11px] text-[#64748b] dark:text-slate-400">
-                  {tx('Tip: Use the ↑ / ↓ arrows and page-range box (e.g. "1-3" or "all") next to each file on the left to control exact pages and sequence.')}
+                  {tx('Tip: Use the ↑ / ↓ arrows and page-range box (e.g. "1-3", "odd", or "all") next to each file on the left to control exact pages and sequence.')}
                 </p>
               </div>
             )}
@@ -9499,25 +10251,132 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               </div>
             )}
 
-            {/* 8. Split PDF / Extract Pages */}
-            {tool.id === 'split-pdf' && (
+            {/* 8. Split PDF / Extract Pages (Ultra-Scale 10 GB+ & 1,000,000+ Pages + Mobile Cool Guard) */}
+            {tool.id === 'split-pdf' && (() => {
+              const splitFile = files[0];
+              const totalDetectedPages = splitFile ? detectedPageCounts[splitFile.name] || 0 : 0;
+              const splitFileSizeMb = splitFile ? splitFile.size / (1024 * 1024) : 0;
+              const isGiantSplitPdf = splitFileSizeMb > 60 || totalDetectedPages > 5000;
+
+              // O(tokens) interval parser so 1,000,000-page PDFs NEVER allocate giant arrays on render!
+              const parseSplitRangeSummary = (rangeStr: string, maxP: number) => {
+                if (maxP <= 0) return { count: 0, intervals: [] as Array<{ lo: number; hi: number; step: number }> };
+                const raw = (rangeStr || '').trim();
+                if (!raw || /^all$/i.test(raw)) {
+                  return { count: maxP, intervals: [{ lo: 1, hi: maxP, step: 1 }] };
+                }
+                const intervals: Array<{ lo: number; hi: number; step: number }> = [];
+                let count = 0;
+                for (const tok of raw.split(/[,;]+/).map((s) => s.trim()).filter(Boolean)) {
+                  if (/^all$/i.test(tok)) {
+                    intervals.push({ lo: 1, hi: maxP, step: 1 });
+                    count += maxP;
+                  } else if (/^odd$/i.test(tok)) {
+                    const lastOdd = maxP % 2 === 1 ? maxP : maxP - 1;
+                    if (lastOdd >= 1) {
+                      intervals.push({ lo: 1, hi: lastOdd, step: 2 });
+                      count += Math.floor((lastOdd - 1) / 2) + 1;
+                    }
+                  } else if (/^even$/i.test(tok)) {
+                    const lastEven = maxP % 2 === 0 ? maxP : maxP - 1;
+                    if (lastEven >= 2) {
+                      intervals.push({ lo: 2, hi: lastEven, step: 2 });
+                      count += Math.floor((lastEven - 2) / 2) + 1;
+                    }
+                  } else if (tok.includes('-')) {
+                    const [lStr, rStr] = tok.split('-');
+                    const a = lStr.trim() === '' ? 1 : parseInt(lStr.trim(), 10);
+                    const b = rStr.trim() === '' || /^(end|last|z)$/i.test(rStr.trim()) ? maxP : parseInt(rStr.trim(), 10);
+                    if (Number.isFinite(a) && Number.isFinite(b)) {
+                      const lo = Math.max(1, Math.min(maxP, Math.min(a, b)));
+                      const hi = Math.max(1, Math.min(maxP, Math.max(a, b)));
+                      intervals.push({ lo, hi, step: 1 });
+                      count += hi - lo + 1;
+                    }
+                  } else {
+                    const n = parseInt(tok, 10);
+                    if (Number.isFinite(n) && n >= 1 && n <= maxP) {
+                      intervals.push({ lo: n, hi: n, step: 1 });
+                      count += 1;
+                    }
+                  }
+                }
+                return { count, intervals };
+              };
+
+              const rangeSummary = parseSplitRangeSummary(
+                splitMode === 'range' ? splitRange : splitRange || 'all',
+                totalDetectedPages
+              );
+              const isPageSelectedFast = (pNum: number) =>
+                rangeSummary.intervals.some(
+                  (iv) => pNum >= iv.lo && pNum <= iv.hi && (iv.step <= 1 || (pNum - iv.lo) % iv.step === 0)
+                );
+
+              const isMobileOrLowRamEnv =
+                typeof navigator !== 'undefined' &&
+                (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ||
+                  (((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8) <= 4));
+              const canDirectFile =
+                typeof window !== 'undefined' &&
+                window.self === window.top &&
+                typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+              const canDirectDir =
+                typeof window !== 'undefined' &&
+                window.self === window.top &&
+                typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
+              const directSupportedForMode = splitMode === 'range' ? canDirectFile : canDirectDir;
+              const effectiveDirectSave =
+                splitDirectSavePref !== null ? splitDirectSavePref : splitFileSizeMb >= 200;
+
+              const everyPageOverLimit = splitMode === 'every-page' && rangeSummary.count > 2000;
+              const estTargetParts =
+                splitFile && splitTargetSizeMb > 0
+                  ? Math.max(1, Math.ceil((splitFileSizeMb * (rangeSummary.count / Math.max(1, totalDetectedPages || 1))) / (splitTargetSizeMb * 0.92)))
+                  : 0;
+              const chunkPresets =
+                totalDetectedPages >= 10000
+                  ? [500, 1000, 5000, 10000, 50000]
+                  : totalDetectedPages >= 500
+                    ? [10, 50, 100, 250, 500]
+                    : [1, 2, 3, 5, 10];
+
+              return (
               <div className="space-y-4">
                 <div>
-                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
-                    {tx('Split Method')}
-                  </label>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300">
+                      {tx('Split Method')}
+                    </label>
+                    <span className="text-[11px] font-medium text-[#0b5ed7] dark:text-cyan-400">
+                      {tx('Zero-Copy Engine • Supports 10 GB+ & 1M+ Pages')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {[
                       { id: 'range', label: tx('Extract Range (1 PDF)'), hint: tx('Selected pages combined') },
-                      { id: 'every-page', label: tx('Every Page (ZIP)'), hint: tx('1 PDF per page') },
-                      { id: 'fixed-chunks', label: tx('Every N Pages (ZIP)'), hint: tx('Fixed page chunks') },
-                      { id: 'multi-ranges', label: tx('Multi-Ranges (ZIP)'), hint: tx('Separate PDF per range') },
-                      { id: 'odd-even', label: tx('Odd / Even (ZIP)'), hint: tx('2 PDFs: Odd & Even') },
+                      { id: 'fixed-chunks', label: tx('Every N Pages'), hint: tx('Fixed page chunks') },
+                      { id: 'equal-parts', label: tx('Equal Parts'), hint: tx('Split into N equal PDFs') },
+                      { id: 'target-size', label: tx('Max Size (MB)'), hint: tx('Auto-split by file size') },
+                      { id: 'multi-ranges', label: tx('Multi-Ranges'), hint: tx('Separate PDF per range') },
+                      { id: 'odd-even', label: tx('Odd / Even'), hint: tx('2 PDFs: Odd & Even') },
+                      { id: 'every-page', label: tx('Every Page'), hint: tx('1 PDF per page (≤2,000)') },
                     ].map((m) => (
                       <button
                         key={m.id}
                         type="button"
-                        onClick={() => setSplitMode(m.id as 'range' | 'every-page' | 'fixed-chunks' | 'multi-ranges' | 'odd-even')}
+                        onClick={() =>
+                          setSplitMode(
+                            m.id as
+                              | 'range'
+                              | 'every-page'
+                              | 'fixed-chunks'
+                              | 'multi-ranges'
+                              | 'odd-even'
+                              | 'equal-parts'
+                              | 'target-size'
+                          )
+                        }
                         className={`p-2 rounded-xl text-left border transition cursor-pointer ${
                           splitMode === m.id
                             ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white shadow-sm'
@@ -9531,13 +10390,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 </div>
 
+                {/* Fixed Chunks Controls */}
                 {splitMode === 'fixed-chunks' && (
                   <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
                     <span className="text-xs font-semibold text-[#172b4d] dark:text-slate-200">
                       {tx('Pages per Split File:')}
                     </span>
-                    <div className="flex gap-1.5">
-                      {[1, 2, 3, 5, 10].map((n) => (
+                    <div className="flex flex-wrap gap-1.5">
+                      {chunkPresets.map((n) => (
                         <button
                           key={n}
                           type="button"
@@ -9548,33 +10408,128 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                               : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
                           }`}
                         >
-                          {n}
+                          {n.toLocaleString()}
                         </button>
                       ))}
                     </div>
                     <input
                       type="number"
                       min={1}
-                      max={200}
+                      max={500000}
                       value={splitChunkSize}
-                      onChange={(e) => setSplitChunkSize(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                      className="w-20 p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-[#172b4d] dark:text-white"
+                      onChange={(e) => setSplitChunkSize(Math.max(1, Math.min(500000, parseInt(e.target.value, 10) || 1)))}
+                      className="w-24 p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-[#172b4d] dark:text-white"
                     />
+                    {rangeSummary.count > 0 && (
+                      <span className="text-[11px] font-semibold text-[#0b5ed7] dark:text-cyan-400">
+                        → {Math.ceil(rangeSummary.count / Math.max(1, splitChunkSize)).toLocaleString()} {tx('PDF files')}
+                      </span>
+                    )}
                   </div>
                 )}
 
+                {/* Equal Parts Controls */}
+                {splitMode === 'equal-parts' && (
+                  <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                    <span className="text-xs font-semibold text-[#172b4d] dark:text-slate-200">
+                      {tx('Number of Equal Parts:')}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[2, 4, 5, 10, 20, 50].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setSplitEqualParts(n)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold border cursor-pointer ${
+                            splitEqualParts === n
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                              : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {n}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="number"
+                      min={2}
+                      max={500}
+                      value={splitEqualParts}
+                      onChange={(e) => setSplitEqualParts(Math.max(2, Math.min(500, parseInt(e.target.value, 10) || 2)))}
+                      className="w-20 p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-[#172b4d] dark:text-white"
+                    />
+                    {rangeSummary.count > 0 && (
+                      <span className="text-[11px] font-semibold text-[#0b5ed7] dark:text-cyan-400">
+                        ~{Math.ceil(rangeSummary.count / Math.max(2, splitEqualParts)).toLocaleString()} {tx('pages / part')}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Target Size (MB) Controls */}
+                {splitMode === 'target-size' && (
+                  <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                    <span className="text-xs font-semibold text-[#172b4d] dark:text-slate-200">
+                      {tx('Max Size per Split Part (MB):')}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[25, 50, 100, 250, 500, 1024].map((mb) => (
+                        <button
+                          key={mb}
+                          type="button"
+                          onClick={() => setSplitTargetSizeMb(mb)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold border cursor-pointer ${
+                            splitTargetSizeMb === mb
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                              : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {mb >= 1024 ? '1 GB' : `${mb} MB`}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={8192}
+                      value={splitTargetSizeMb}
+                      onChange={(e) => setSplitTargetSizeMb(Math.max(1, Math.min(8192, parseInt(e.target.value, 10) || 50)))}
+                      className="w-24 p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-[#172b4d] dark:text-white"
+                    />
+                    {estTargetParts > 0 && (
+                      <span className="text-[11px] font-semibold text-[#0b5ed7] dark:text-cyan-400">
+                        ~{estTargetParts.toLocaleString()} {tx('parts est.')}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Every-Page Giant File Safety Warning */}
+                {everyPageOverLimit && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-xs text-amber-900 dark:text-amber-200">
+                    <strong>{tx('Safety Guard:')}</strong>{' '}
+                    {tx(
+                      `"Every Page" mode would generate ${rangeSummary.count.toLocaleString()} individual PDF files (limit 2,000 per run). Enter a smaller page range (e.g. 1-500) or switch to "Every N Pages", "Equal Parts", or "Max Size (MB)".`
+                    )}
+                  </div>
+                )}
+
+                {/* Page Selection Range Input */}
                 <div>
-                  <div className="flex justify-between items-center mb-1.5">
+                  <div className="flex flex-wrap justify-between items-center gap-1 mb-1.5">
                     <label className="text-xs font-semibold text-[#172b4d] dark:text-slate-300">
                       {splitMode === 'multi-ranges'
-                        ? 'Separate Ranges (comma or semicolon separated)'
-                        : splitMode === 'every-page'
-                          ? 'Pages to Split (leave "all" or pick specific pages)'
-                          : t.ws.pageSelectionRange}
+                        ? tx('Separate Ranges (comma or semicolon separated)')
+                        : splitMode === 'range'
+                          ? t.ws.pageSelectionRange
+                          : tx('Page Scope (leave "all" or enter specific range)')}
                     </label>
-                    {files[0] && detectedPageCounts[files[0].name] && (
+                    {totalDetectedPages > 0 && (
                       <span className="text-[11px] text-[#0b5ed7] dark:text-cyan-400 font-semibold">
-                        {detectedPageCounts[files[0].name]} {t.ws.pagePlural}
+                        {totalDetectedPages.toLocaleString()} {t.ws.pagePlural}
+                        {splitMode !== 'multi-ranges' && rangeSummary.count > 0
+                          ? ` • ${rangeSummary.count.toLocaleString()} ${tx('selected')}`
+                          : ''}
                       </span>
                     )}
                   </div>
@@ -9582,21 +10537,21 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     type="text"
                     value={splitRange}
                     onChange={(e) => setSplitRange(e.target.value)}
-                    placeholder={splitMode === 'multi-ranges' ? 'e.g. 1-2, 3-5, 6' : tx('e.g. 1-3, 5 or all')}
+                    placeholder={
+                      splitMode === 'multi-ranges'
+                        ? 'e.g. 1-5000, 5001-10000, 10001-end'
+                        : tx('e.g. 1-500, 10001-25000, odd, even, or all')
+                    }
                     className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs sm:text-sm font-mono focus:outline-hidden focus:border-[#072a66] dark:focus:border-cyan-400"
                   />
                 </div>
 
-                {/* Quick Presets */}
+                {/* Quick Presets (Compact & 1M-Page Safe) */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[10px] uppercase font-bold text-[#64748b] dark:text-slate-400 mr-1">{t.ws.presets}</span>
                   {(() => {
-                    const total = files[0] ? detectedPageCounts[files[0].name] || 3 : 3;
+                    const total = totalDetectedPages || 3;
                     const mid = Math.ceil(total / 2);
-                    const buildParityRange = (parity: 0 | 1) =>
-                      Array.from({ length: Math.min(total, 5000) }, (_, i) => i + 1)
-                        .filter((p) => p % 2 === parity)
-                        .join(', ');
                     return (
                       <>
                         <button
@@ -9604,7 +10559,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           onClick={() => setSplitRange(`1-${total}`)}
                           className="px-2.5 py-1 rounded-md bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-medium text-[#072a66] dark:text-cyan-300 cursor-pointer"
                         >
-                          {t.ws.allPages} (1-{total})
+                          {t.ws.allPages} (1-{total.toLocaleString()})
                         </button>
                         <button
                           type="button"
@@ -9617,14 +10572,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           <>
                             <button
                               type="button"
-                              onClick={() => setSplitRange(buildParityRange(1))}
+                              onClick={() => setSplitRange('odd')}
                               className="px-2.5 py-1 rounded-md bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-slate-300 cursor-pointer"
                             >
                               {tx('Odd Pages')}
                             </button>
                             <button
                               type="button"
-                              onClick={() => setSplitRange(buildParityRange(0))}
+                              onClick={() => setSplitRange('even')}
                               className="px-2.5 py-1 rounded-md bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-slate-300 cursor-pointer"
                             >
                               {tx('Even Pages')}
@@ -9650,23 +10605,91 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   })()}
                 </div>
 
-                {/* Clickable Visual Page Selector Grid */}
-                {files[0] && detectedPageCounts[files[0].name] > 0 && splitMode !== 'multi-ranges' && (
+                {/* Device Thermal & RAM Safety Guard Section (Protects 4 GB Mobile & Boosts Desktop SSD) */}
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#172b4d] dark:text-slate-200">
+                      {tx('Device Safety & Speed Mode')}
+                    </span>
+                    <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                      {splitSafetyMode === 'cool' || (splitSafetyMode === 'auto' && isMobileOrLowRamEnv)
+                        ? tx('Cool & Safe Active • Low RAM & Heat-Free Pacing')
+                        : splitSafetyMode === 'turbo'
+                          ? tx('Turbo SSD • 32 MB Double-Buffered Stream')
+                          : tx('Adaptive Stream • Zero-Copy Disk Pipeline')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    {[
+                      { id: 'auto', label: tx('Auto (Recommended)'), hint: isMobileOrLowRamEnv ? tx('Mobile Cool Guard') : tx('Hardware Matched') },
+                      { id: 'cool', label: tx('Cool & Safe'), hint: tx('Low heat · 4 GB phone') },
+                      { id: 'balanced', label: tx('Balanced'), hint: tx('16 MB read-ahead') },
+                      { id: 'turbo', label: tx('Turbo SSD'), hint: tx('Max desktop speed') },
+                    ].map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => setSplitSafetyMode(s.id as 'auto' | 'cool' | 'balanced' | 'turbo')}
+                        className={`px-2.5 py-1.5 rounded-lg text-left border transition cursor-pointer ${
+                          splitSafetyMode === s.id
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                            : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="text-[11px] font-bold">{s.label}</div>
+                        <div className="text-[10px] opacity-80">{s.hint}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {directSupportedForMode && (
+                    <label className="flex items-start gap-2 pt-1 cursor-pointer text-xs text-[#172b4d] dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={effectiveDirectSave}
+                        onChange={(e) => setSplitDirectSavePref(e.target.checked)}
+                        className="mt-0.5 rounded accent-[#072a66] dark:accent-cyan-500 w-4 h-4 cursor-pointer"
+                      />
+                      <span>
+                        <strong className="font-semibold">
+                          {splitMode === 'range'
+                            ? tx('Direct-to-Disk Save (0 MB Browser Quota)')
+                            : tx('Direct-to-Folder Save (No Giant ZIP)')}
+                        </strong>{' '}
+                        <span className="text-[11px] text-[#64748b] dark:text-slate-400">
+                          {splitMode === 'range'
+                            ? tx('Streams the split PDF directly into your chosen file for 1 GB–10 GB+ jobs.')
+                            : tx('Saves each split PDF straight into a folder on your SSD without building a giant ZIP.')}
+                        </span>
+                      </span>
+                    </label>
+                  )}
+
+                  {isMobileOrLowRamEnv && splitFileSizeMb >= 500 && (
+                    <div className="text-[11px] text-[#475569] dark:text-slate-300 bg-white/80 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5">
+                      {tx(
+                        `Large ${Math.round(splitFileSizeMb).toLocaleString()} MB file on mobile: Cool & Safe pacing keeps heat & RAM low (~25 MB). Ensure enough free device storage for the output size.`
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Clickable Visual Page Selector Grid (Zero-Preview Guard skips >60 MB or >5,000 pages!) */}
+                {splitFile && totalDetectedPages > 0 && splitMode !== 'multi-ranges' && !isGiantSplitPdf && (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] font-semibold text-[#64748b] dark:text-slate-400">
                       <span>{tx('Click pages to include/exclude from split')} ({organizeLoadingThumbs ? tx('loading previews...') : tx('interactive preview')})</span>
                     </div>
                     <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-56 overflow-y-auto p-1">
-                      {Array.from({ length: Math.min(24, detectedPageCounts[files[0].name]) }, (_, i) => i + 1).map((pNum) => {
-                        const selectedSet = new Set(parsePageRangeList(splitRange || 'all', detectedPageCounts[files[0].name]));
-                        const isSelected = selectedSet.has(pNum);
+                      {Array.from({ length: Math.min(24, totalDetectedPages) }, (_, i) => i + 1).map((pNum) => {
+                        const isSelected = isPageSelectedFast(pNum);
                         return (
                           <button
                             key={pNum}
                             type="button"
                             onClick={() =>
                               setSplitRange((prev) =>
-                                togglePageInSelectionString(prev, pNum, detectedPageCounts[files[0].name]) || String(pNum)
+                                togglePageInSelectionString(prev, pNum, totalDetectedPages) || String(pNum)
                               )
                             }
                             className={`relative rounded-xl border p-1.5 transition cursor-pointer flex flex-col items-center ${
@@ -9695,7 +10718,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                {splitFile && isGiantSplitPdf && (
+                  <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-[#475569] dark:text-slate-300">
+                    {tx('Zero-Preview Guard active: thumbnail previews are paused for large PDFs to keep RAM, heat, and battery usage minimal.')}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                   <div>
                     <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
                       {t.ws.outputFilePrefix}
@@ -9720,6 +10749,30 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
                     />
                   </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                      {tx('PDF Password (If Locked)')}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showSplitPassword ? 'text' : 'password'}
+                        value={splitPassword}
+                        onChange={(e) => setSplitPassword(e.target.value)}
+                        placeholder={tx('Optional')}
+                        autoComplete="off"
+                        className="w-full p-2 pr-12 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
+                      />
+                      {splitPassword && (
+                        <button
+                          type="button"
+                          onClick={() => setShowSplitPassword((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-[#0b5ed7] dark:text-cyan-400 cursor-pointer"
+                        >
+                          {showSplitPassword ? tx('Hide') : tx('Show')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 py-1">
@@ -9742,7 +10795,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </label>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* 9. Remove Pages */}
             {tool.id === 'remove-pages' && (
@@ -10721,6 +11775,131 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 </div>
 
+                {tool.id === 'jpg-to-pdf' && (
+                  <div className="space-y-3 pt-1">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                          {currentLang === 'hi' ? 'इमेज क्वालिटी मोड (Screenshot HD)' : 'Image Quality Mode'}
+                        </label>
+                        <select
+                          value={imgToPdfQualityMode}
+                          onChange={(e) =>
+                            setImgToPdfQualityMode(e.target.value as 'lossless' | 'high' | 'compact')
+                          }
+                          className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs sm:text-sm"
+                        >
+                          <option value="lossless">
+                            {currentLang === 'hi'
+                              ? '100% Original / Lossless HD (स्क्रीनशॉट बेस्ट)'
+                              : '100% Original / Lossless HD (Best for Screenshots)'}
+                          </option>
+                          <option value="high">
+                            {currentLang === 'hi'
+                              ? 'High Quality 96% (संतुलित साइज़)'
+                              : 'High Quality 96% (Balanced Size)'}
+                          </option>
+                          <option value="compact">
+                            {currentLang === 'hi'
+                              ? 'Compact 82% (छोटी PDF फ़ाइल)'
+                              : 'Compact 82% (Smaller PDF Size)'}
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                          {currentLang === 'hi' ? 'इमेज का क्रम (Sorting Order)' : 'Image Sorting Order'}
+                        </label>
+                        <select
+                          value={imgToPdfSortMode}
+                          onChange={(e) =>
+                            setImgToPdfSortMode(e.target.value as 'as-selected' | 'natural-asc' | 'natural-desc')
+                          }
+                          className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs sm:text-sm"
+                        >
+                          <option value="as-selected">
+                            {currentLang === 'hi' ? 'चुनने के क्रम में (As Selected)' : 'Keep Selection Order'}
+                          </option>
+                          <option value="natural-asc">
+                            {currentLang === 'hi' ? 'Natural Order (1, 2, 10 — A→Z)' : 'Natural Order (1, 2, 10 — A→Z)'}
+                          </option>
+                          <option value="natural-desc">
+                            {currentLang === 'hi' ? 'Reverse Order (10, 2, 1 — Z→A)' : 'Reverse Order (10, 2, 1 — Z→A)'}
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                          {tx('Output PDF Filename')}
+                        </label>
+                        <input
+                          type="text"
+                          value={imgToPdfOutputFilename}
+                          onChange={(e) => setImgToPdfOutputFilename(e.target.value)}
+                          placeholder="images_document.pdf"
+                          className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs sm:text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#172b4d] dark:text-slate-200">
+                          {currentLang === 'hi'
+                            ? 'डिवाइस सेफ्टी और स्पीड मोड (40,000+ इमेज रेडी)'
+                            : 'Device Safety & Speed Mode (40,000+ Images Ready)'}
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {([
+                            { id: 'auto', label: tx('Auto') },
+                            { id: 'cool', label: tx('Cool & Safe') },
+                            { id: 'balanced', label: tx('Balanced') },
+                            { id: 'turbo', label: tx('Turbo SSD') },
+                          ] as const).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setImgToPdfSafetyMode(m.id)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                                imgToPdfSafetyMode === m.id
+                                  ? 'bg-[#072a66] text-white border-[#072a66]'
+                                  : 'bg-white dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {typeof window !== 'undefined' &&
+                        window.self === window.top &&
+                        typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function' && (
+                          <label className="flex items-start gap-2 text-xs text-[#334155] dark:text-slate-300 cursor-pointer pt-0.5">
+                            <input
+                              type="checkbox"
+                              checked={
+                                imgToPdfDirectSavePref !== null
+                                  ? imgToPdfDirectSavePref
+                                  : files.length >= 500 || files.reduce((s, f) => s + f.size, 0) >= 200 * 1024 * 1024
+                              }
+                              onChange={(e) => setImgToPdfDirectSavePref(e.target.checked)}
+                              className="mt-0.5 rounded border-slate-300 text-[#072a66] focus:ring-[#072a66]"
+                            />
+                            <span>
+                              <strong className="text-[#072a66] dark:text-cyan-300">
+                                {currentLang === 'hi' ? 'Direct-to-Disk Save (सीधे डिस्क पर सेव):' : 'Direct-to-Disk Save:'}
+                              </strong>{' '}
+                              {currentLang === 'hi'
+                                ? '40,000+ इमेज (10 GB+) की PDF को सीधे हार्ड डिस्क में स्ट्रीम करें (0 MB ब्राउज़र स्टोरेज)।'
+                                : 'Stream 40,000+ image PDFs (10 GB+) straight onto your hard drive using 0 MB browser storage.'}
+                            </span>
+                          </label>
+                        )}
+                    </div>
+                  </div>
+                )}
+
                 {tool.id === 'scan-to-pdf' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                     <div>
@@ -10883,11 +12062,40 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             {/* 16. PDF Compressor / कंप्रेस पीडीएफ (Complete Input & Output Studio) */}
             {(tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') && (
               <div className="space-y-4">
-                {/* 1. Compression Level Quick Presets */}
+                {/* 1. Compression Level Quick Presets + Reset */}
                 <div>
-                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
-                    {t.ws.compressionPreset}
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300">
+                      {t.ws.compressionPreset}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuality(0.78);
+                        setCompressDpi(150);
+                        setCompressMode('smart-hybrid');
+                        setCompressGrayscale(false);
+                        setCompressStripMetadata(true);
+                        setCompressStripAnnotations(false);
+                        setCompressEnhanceContrast(false);
+                        setCompressSharpenBoost(true);
+                        setCompressMaxWidthPx(0);
+                        setCompressFastLargeFileSafe(true);
+                        setCompressTargetValue(500);
+                        setCompressTargetInput('500');
+                        setCompressTargetUnit('KB');
+                        setCompressReductionPct('');
+                        setCompressPageRange('all');
+                        setCompressOutputFilename('');
+                        setCompressInputPassword('');
+                        setCompressShowPassword(false);
+                        setCompressUltraScaleDirect(false);
+                      }}
+                      className="text-[11px] font-semibold text-[#0b5ed7] dark:text-sky-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {tx('Reset options')}
+                    </button>
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     {[
                       {
@@ -10928,6 +12136,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                             setQuality(preset.q);
                             setCompressDpi(preset.d);
                             setCompressMode(preset.m);
+                            setCompressReductionPct('');
                           }}
                           className={`p-3 rounded-xl text-left border transition cursor-pointer ${
                             active
@@ -10940,6 +12149,105 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+
+                {/* 1B. Quick Portal & Use-Case Presets */}
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
+                    {tx('Quick Portal & Use-Case Presets')}
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    {[
+                      {
+                        id: 'govt-200kb',
+                        label: tx('Govt / Exam Portal'),
+                        sub: '≤ 200 KB',
+                        active: compressMode === 'target-size' && compressTargetValue === 200 && compressTargetUnit === 'KB',
+                        apply: () => {
+                          setCompressMode('target-size');
+                          setCompressTargetValue(200);
+                          setCompressTargetInput('200');
+                          setCompressTargetUnit('KB');
+                          setCompressReductionPct('');
+                          setCompressStripMetadata(true);
+                          setCompressSharpenBoost(true);
+                        },
+                      },
+                      {
+                        id: 'email-2mb',
+                        label: tx('Email Ready'),
+                        sub: '≤ 2 MB',
+                        active: compressMode === 'target-size' && compressTargetValue === 2 && compressTargetUnit === 'MB',
+                        apply: () => {
+                          setCompressMode('target-size');
+                          setCompressTargetValue(2);
+                          setCompressTargetInput('2');
+                          setCompressTargetUnit('MB');
+                          setCompressReductionPct('');
+                          setCompressStripMetadata(true);
+                        },
+                      },
+                      {
+                        id: 'share-10mb',
+                        label: tx('WhatsApp / Share'),
+                        sub: '≤ 10 MB',
+                        active: compressMode === 'target-size' && compressTargetValue === 10 && compressTargetUnit === 'MB',
+                        apply: () => {
+                          setCompressMode('target-size');
+                          setCompressTargetValue(10);
+                          setCompressTargetInput('10');
+                          setCompressTargetUnit('MB');
+                          setCompressReductionPct('');
+                          setCompressStripMetadata(true);
+                        },
+                      },
+                      {
+                        id: 'bw-scan',
+                        label: tx('B&W Scan Cleanup'),
+                        sub: tx('150 DPI · Crisp B&W'),
+                        active: compressGrayscale && compressEnhanceContrast && compressMode === 'raster-compress',
+                        apply: () => {
+                          setCompressMode('raster-compress');
+                          setCompressDpi(150);
+                          setQuality(0.72);
+                          setCompressGrayscale(true);
+                          setCompressEnhanceContrast(true);
+                          setCompressSharpenBoost(true);
+                          setCompressReductionPct('');
+                        },
+                      },
+                      {
+                        id: 'print-archive',
+                        label: tx('Print & Archive'),
+                        sub: tx('Lossless Vector'),
+                        active: compressMode === 'lossless' && !compressGrayscale,
+                        apply: () => {
+                          setCompressMode('lossless');
+                          setCompressDpi(200);
+                          setQuality(0.92);
+                          setCompressGrayscale(false);
+                          setCompressEnhanceContrast(false);
+                          setCompressReductionPct('');
+                        },
+                      },
+                    ].map((useCase) => (
+                      <button
+                        key={useCase.id}
+                        type="button"
+                        onClick={useCase.apply}
+                        className={`p-2 rounded-xl text-left border transition cursor-pointer ${
+                          useCase.active
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                            : 'bg-slate-50 dark:bg-slate-800/70 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="text-[11px] font-bold truncate">{useCase.label}</div>
+                        <div className={`text-[10px] mt-0.5 tabular-nums truncate ${useCase.active ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                          {useCase.sub}
+                        </div>
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -11011,19 +12319,51 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     typeof window !== 'undefined' &&
                     window.self === window.top &&
                     typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
-                  const isAutoLargeDirect = (files[0]?.size ?? 0) >= 500 * 1024 * 1024;
+                  const isAutoLargeDirect =
+                    (files[0]?.size ?? 0) >= (compressUltraScaleDirect ? 250 * 1024 * 1024 : 500 * 1024 * 1024);
                   const directDiskSaveOn =
                     compressDirectDiskSavePref !== null ? compressDirectDiskSavePref : isAutoLargeDirect;
+                  const navHw =
+                    typeof navigator !== 'undefined'
+                      ? (navigator as unknown as { deviceMemory?: number; hardwareConcurrency?: number })
+                      : {};
+                  const hwCores = Math.max(2, Math.min(32, navHw.hardwareConcurrency || 4));
+                  const hwRamGb =
+                    typeof navHw.deviceMemory === 'number' && navHw.deviceMemory > 0
+                      ? navHw.deviceMemory
+                      : isMobileOrTabAuto
+                        ? 4
+                        : 8;
+                  const ultraWorkersAuto =
+                    isMobileOrTabAuto || hwRamGb <= 4
+                      ? 2
+                      : hwRamGb < 8 || hwCores <= 6
+                        ? Math.max(3, Math.min(4, hwCores - 1))
+                        : Math.max(6, Math.min(12, hwCores - 2));
+                  const ultraTierText =
+                    isMobileOrTabAuto || hwRamGb <= 4
+                      ? tx(`Auto-Safe: 2× Mobile/Low-RAM (${hwRamGb} GB)`)
+                      : hwRamGb < 8 || hwCores <= 6
+                        ? tx(`Auto-Safe: ${ultraWorkersAuto}× Laptop/Tablet (${hwRamGb} GB)`)
+                        : tx(`Turbo Boost: ${ultraWorkersAuto}× Desktop (${hwRamGb} GB+ · ${hwCores} Cores)`);
+                  const isUltraLowRamGiantWarning =
+                    compressUltraScaleDirect && (isMobileOrTabAuto || hwRamGb <= 4) && primarySize >= 2 * 1024 * 1024 * 1024;
                   return (
                     <div className="space-y-2">
                       <button
                         type="button"
-                        onClick={() => setCompressByPart((prev) => !prev)}
+                        onClick={() => {
+                          setCompressByPart((prev) => {
+                            const next = !prev;
+                            if (next) setCompressUltraScaleDirect(false);
+                            return next;
+                          });
+                        }}
                         aria-pressed={compressByPart}
                         className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
                           compressByPart
                             ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
-                            : isGiantPdf
+                            : isGiantPdf && !compressUltraScaleDirect
                               ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
                               : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                         }`}
@@ -11040,7 +12380,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                             >
                               · {autoParallelText}
                             </span>
-                            {isGiantPdf && !compressByPart && (
+                            {isGiantPdf && !compressByPart && !compressUltraScaleDirect && (
                               <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300">
                                 {tx('Recommended for 1 GB+ / 4 GB+')}
                               </span>
@@ -11076,7 +12416,66 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         </span>
                       </button>
 
-                      {compressByPart && canDirectSave && files.length <= 1 && (
+                      {/* 2C. Ultra-Scale Direct (Isolated 10 GB / 1M Pages · Flat TypedArray + 64-bit XRef + Auto-Safe Boost) */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompressUltraScaleDirect((prev) => {
+                            const next = !prev;
+                            if (next) setCompressByPart(false);
+                            return next;
+                          });
+                        }}
+                        aria-pressed={compressUltraScaleDirect}
+                        className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
+                          compressUltraScaleDirect
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                            : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-xs font-bold">
+                              {tx('Ultra-Scale Direct (Up to 10 GB · 1M Pages)')}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold tabular-nums ${
+                                compressUltraScaleDirect ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
+                              }`}
+                            >
+                              · {ultraTierText}
+                            </span>
+                          </div>
+                          <p
+                            className={`text-[11px] mt-1 leading-snug ${
+                              compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {tx(
+                              'Single-pass zero-copy binary engine with 64-bit XRef & auto RAM/thermal safety guard. Delivers Balanced (<50%), Smallest (10–20%), and Crisp Grayscale B&W at top speed.'
+                            )}
+                          </p>
+                        </div>
+                        <span
+                          className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            compressUltraScaleDirect
+                              ? 'bg-white text-[#072a66] border-white'
+                              : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {compressUltraScaleDirect ? tx('ON') : tx('OFF')}
+                        </span>
+                      </button>
+
+                      {isUltraLowRamGiantWarning && (
+                        <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] text-amber-900 dark:text-amber-200 leading-snug">
+                          {tx(
+                            'Auto-Safe 2× Mobile Guard active to protect RAM & battery. For 2 GB–10 GB PDFs, Desktop Chrome/Edge with Direct-to-Disk Save gives maximum speed and zero browser quota limits.'
+                          )}
+                        </div>
+                      )}
+
+                      {(compressByPart || compressUltraScaleDirect) && canDirectSave && files.length <= 1 && (
                         <button
                           type="button"
                           onClick={() => setCompressDirectDiskSavePref(!directDiskSaveOn)}
@@ -11090,17 +12489,19 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-[11px] font-bold">
-                                {tx('Direct-to-Disk Save (Zero Quota Limit · Best for 1 GB–5 GB)')}
+                                {compressUltraScaleDirect
+                                  ? tx('Direct-to-Disk Save (Zero Quota Limit · Best for 1 GB–10 GB)')
+                                  : tx('Direct-to-Disk Save (Zero Quota Limit · Best for 1 GB–5 GB)')}
                               </span>
                               {compressDirectDiskSavePref === null && isAutoLargeDirect && (
                                 <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                  · {tx('Auto ON for 500 MB+')}
+                                  · {compressUltraScaleDirect ? tx('Auto ON for 250 MB+') : tx('Auto ON for 500 MB+')}
                                 </span>
                               )}
                             </div>
                             <p className="text-[11px] mt-0.5 leading-snug text-slate-600 dark:text-slate-400">
                               {tx(
-                                'Streams compressed output directly to your chosen .pdf file on disk with 0 browser quota limits and instant finish.'
+                                'Streams compressed output directly to your chosen .pdf file on disk with 0 browser quota limits, minimal SSD writes, and instant finish.'
                               )}
                             </p>
                           </div>
@@ -11119,117 +12520,253 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   );
                 })()}
 
-                {/* 3A. Target Size Controls (when Target File Size mode is active) */}
-                {compressMode === 'target-size' && (
-                  <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-slate-800/70 border border-blue-200 dark:border-cyan-900/50 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-[#072a66] dark:text-cyan-300">
-                        {tx('Target Maximum Output Size')}
-                      </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {[
-                          { v: 100, u: 'KB' as const },
-                          { v: 200, u: 'KB' as const },
-                          { v: 500, u: 'KB' as const },
-                          { v: 1, u: 'MB' as const },
-                          { v: 2, u: 'MB' as const },
-                          { v: 5, u: 'MB' as const },
-                          { v: 10, u: 'MB' as const },
-                          { v: 30, u: 'MB' as const },
-                        ].map((chip) => (
-                          <button
-                            key={`${chip.v}${chip.u}`}
-                            type="button"
-                            onClick={() => {
-                              setCompressTargetValue(chip.v);
-                              setCompressTargetUnit(chip.u);
-                            }}
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-bold border tabular-nums cursor-pointer ${
-                              compressTargetValue === chip.v && compressTargetUnit === chip.u
-                                ? 'bg-[#072a66] text-white border-[#072a66]'
-                                : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                            }`}
-                          >
-                            {chip.v} {chip.u}
-                          </button>
-                        ))}
+                {/* 3A. Target Size Controls (Exact KB/MB + % Reduction Calculator) */}
+                {compressMode === 'target-size' && (() => {
+                  const primaryFileBytes = files[0]?.size || 0;
+                  const applyReductionPercent = (pct: number) => {
+                    const clampedPct = Math.max(5, Math.min(95, Math.round(pct)));
+                    setCompressReductionPct(String(clampedPct));
+                    if (primaryFileBytes > 0) {
+                      const targetBytes = Math.max(15 * 1024, Math.round(primaryFileBytes * (1 - clampedPct / 100)));
+                      if (targetBytes >= 1024 * 1024) {
+                        const mbVal = Math.max(0.1, Math.round((targetBytes / (1024 * 1024)) * 10) / 10);
+                        setCompressTargetUnit('MB');
+                        setCompressTargetValue(mbVal);
+                        setCompressTargetInput(String(mbVal));
+                      } else {
+                        const kbVal = Math.max(15, Math.round(targetBytes / 1024));
+                        setCompressTargetUnit('KB');
+                        setCompressTargetValue(kbVal);
+                        setCompressTargetInput(String(kbVal));
+                      }
+                    }
+                  };
+                  return (
+                    <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-slate-800/70 border border-blue-200 dark:border-cyan-900/50 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#072a66] dark:text-cyan-300">
+                          {tx('Target Maximum Output Size')}
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            { v: 50, u: 'KB' as const },
+                            { v: 100, u: 'KB' as const },
+                            { v: 200, u: 'KB' as const },
+                            { v: 500, u: 'KB' as const },
+                            { v: 1, u: 'MB' as const },
+                            { v: 2, u: 'MB' as const },
+                            { v: 5, u: 'MB' as const },
+                            { v: 10, u: 'MB' as const },
+                            { v: 30, u: 'MB' as const },
+                            { v: 50, u: 'MB' as const },
+                          ].map((chip) => (
+                            <button
+                              key={`${chip.v}${chip.u}`}
+                              type="button"
+                              onClick={() => {
+                                setCompressTargetValue(chip.v);
+                                setCompressTargetInput(String(chip.v));
+                                setCompressTargetUnit(chip.u);
+                                setCompressReductionPct('');
+                              }}
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-bold border tabular-nums cursor-pointer ${
+                                compressTargetValue === chip.v && compressTargetUnit === chip.u
+                                  ? 'bg-[#072a66] text-white border-[#072a66]'
+                                  : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {chip.v} {chip.u}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-2 max-w-xs">
-                      <input
-                        type="number"
-                        min={compressTargetUnit === 'MB' ? 0.1 : 15}
-                        max={2000}
-                        step={compressTargetUnit === 'MB' ? 0.5 : 10}
-                        value={compressTargetValue}
-                        onChange={(e) => {
-                          const parsed = parseFloat(e.target.value);
-                          if (!Number.isFinite(parsed)) return;
-                          const minVal = compressTargetUnit === 'MB' ? 0.1 : 15;
-                          setCompressTargetValue(Math.max(minVal, parsed));
-                        }}
-                        className="flex-1 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#172b4d] dark:text-white tabular-nums"
-                      />
-                      <select
-                        value={compressTargetUnit}
-                        onChange={(e) => {
-                          const nextUnit = e.target.value as 'KB' | 'MB';
-                          setCompressTargetUnit(nextUnit);
-                          if (nextUnit === 'MB' && compressTargetValue >= 50) {
-                            setCompressTargetValue(Math.max(1, Math.round(compressTargetValue / 1024)));
-                          } else if (nextUnit === 'KB' && compressTargetValue < 15) {
-                            setCompressTargetValue(Math.max(50, Math.round(compressTargetValue * 1024)));
-                          }
-                        }}
-                        className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#172b4d] dark:text-white"
-                      >
-                        <option value="KB">KB</option>
-                        <option value="MB">MB</option>
-                      </select>
-                    </div>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                      {tx('Keeps vector text razor-sharp first, then optimizes embedded images & per-page budget to stay strictly within your target size.')}
-                    </p>
-                  </div>
-                )}
 
-                {/* 3B. Fine Quality Slider & DPI Resolution Controls */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {/* Exact Custom KB/MB Numeric Input */}
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                            {tx('Custom Exact Size')}
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              min={compressTargetUnit === 'MB' ? 0.1 : 15}
+                              max={2000}
+                              step={compressTargetUnit === 'MB' ? 0.1 : 5}
+                              value={compressTargetInput}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setCompressTargetInput(raw);
+                                setCompressReductionPct('');
+                                const parsed = parseFloat(raw);
+                                if (Number.isFinite(parsed) && parsed > 0) {
+                                  const minVal = compressTargetUnit === 'MB' ? 0.1 : 15;
+                                  setCompressTargetValue(Math.max(minVal, Math.min(2000, parsed)));
+                                }
+                              }}
+                              onBlur={() => {
+                                const minVal = compressTargetUnit === 'MB' ? 0.1 : 15;
+                                const parsed = parseFloat(compressTargetInput);
+                                const safe = Number.isFinite(parsed) ? Math.max(minVal, Math.min(2000, parsed)) : compressTargetValue;
+                                setCompressTargetValue(safe);
+                                setCompressTargetInput(String(safe));
+                              }}
+                              placeholder={compressTargetUnit === 'MB' ? '2.5' : '250'}
+                              className="flex-1 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#172b4d] dark:text-white tabular-nums"
+                            />
+                            <select
+                              value={compressTargetUnit}
+                              onChange={(e) => {
+                                const nextUnit = e.target.value as 'KB' | 'MB';
+                                setCompressTargetUnit(nextUnit);
+                                setCompressReductionPct('');
+                                if (nextUnit === 'MB' && compressTargetValue >= 50) {
+                                  const nextVal = Math.max(0.5, Math.round((compressTargetValue / 1024) * 10) / 10);
+                                  setCompressTargetValue(nextVal);
+                                  setCompressTargetInput(String(nextVal));
+                                } else if (nextUnit === 'KB' && compressTargetValue < 15) {
+                                  const nextVal = Math.max(50, Math.round(compressTargetValue * 1024));
+                                  setCompressTargetValue(nextVal);
+                                  setCompressTargetInput(String(nextVal));
+                                }
+                              }}
+                              className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#172b4d] dark:text-white"
+                            >
+                              <option value="KB">KB</option>
+                              <option value="MB">MB</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {/* Reduction % Quick Calculator */}
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                            <span>{tx('Reduce Size By (%)')}</span>
+                            {primaryFileBytes > 0 && (
+                              <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                {formatBytes(primaryFileBytes)} → {compressTargetValue} {compressTargetUnit}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {[30, 50, 70, 85].map((pct) => (
+                              <button
+                                key={pct}
+                                type="button"
+                                disabled={primaryFileBytes === 0}
+                                onClick={() => applyReductionPercent(pct)}
+                                className={`px-2 py-1.5 rounded-lg text-[11px] font-bold border tabular-nums transition ${
+                                  primaryFileBytes === 0
+                                    ? 'opacity-50 cursor-not-allowed bg-white/60 dark:bg-slate-900/50 text-slate-400 border-slate-200 dark:border-slate-700'
+                                    : compressReductionPct === String(pct)
+                                      ? 'bg-[#072a66] text-white border-[#072a66] cursor-pointer'
+                                      : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer'
+                                }`}
+                              >
+                                -{pct}%
+                              </button>
+                            ))}
+                            <input
+                              type="number"
+                              min={5}
+                              max={95}
+                              step={5}
+                              disabled={primaryFileBytes === 0}
+                              value={compressReductionPct}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setCompressReductionPct(raw);
+                                const parsed = parseFloat(raw);
+                                if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 95 && primaryFileBytes > 0) {
+                                  applyReductionPercent(parsed);
+                                }
+                              }}
+                              placeholder="%"
+                              aria-label={tx('Custom reduction percentage')}
+                              className="w-16 p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#172b4d] dark:text-white tabular-nums disabled:opacity-50"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        {tx('Keeps vector text razor-sharp first, then optimizes embedded images & per-page budget to stay strictly within your target size.')}
+                      </p>
+                    </div>
+                  );
+                })()}
+
+                {/* 3B. Fine Quality Slider + Custom % Input & DPI Resolution + Custom DPI Input */}
                 {compressMode !== 'lossless' && compressMode !== 'target-size' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
                     <div>
-                      <div className="flex justify-between text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
                         <span>{tx('Image Compression Quality')}</span>
-                        <span className="font-mono font-bold text-[#072a66] dark:text-cyan-400">
-                          {Math.round(quality * 100)}%
-                        </span>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={15}
+                            max={95}
+                            step={1}
+                            value={Math.round(quality * 100)}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              if (!Number.isFinite(parsed)) return;
+                              setQuality(Math.max(15, Math.min(95, parsed)) / 100);
+                            }}
+                            aria-label={tx('Custom quality percentage')}
+                            className="w-14 px-1.5 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-right font-mono text-xs font-bold text-[#072a66] dark:text-cyan-400 tabular-nums"
+                          />
+                          <span className="font-mono text-xs font-bold text-[#072a66] dark:text-cyan-400">%</span>
+                        </div>
                       </div>
                       <input
                         type="range"
-                        min={0.25}
+                        min={0.15}
                         max={0.95}
-                        step={0.05}
+                        step={0.01}
                         value={quality}
                         onChange={(e) => setQuality(parseFloat(e.target.value))}
                         className="w-full accent-[#072a66] dark:accent-cyan-500 cursor-pointer"
                       />
-                      <div className="flex justify-between text-[10px] text-slate-400 mt-0.5">
-                        <span>{tx('Smallest (25%)')}</span>
+                      <div className="flex justify-between text-[10px] text-slate-400 mt-0.5 tabular-nums">
+                        <span>{tx('Smallest (15%)')}</span>
                         <span>{tx('Balanced (75%)')}</span>
                         <span>{tx('Sharpest (95%)')}</span>
                       </div>
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
-                        {tx('Page Render Resolution (DPI)')}
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300">
+                          {tx('Page Render Resolution (DPI)')}
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={60}
+                            max={400}
+                            step={10}
+                            value={compressDpi}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              if (!Number.isFinite(parsed)) return;
+                              setCompressDpi(Math.max(60, Math.min(400, parsed)));
+                            }}
+                            aria-label={tx('Custom DPI')}
+                            className="w-16 px-1.5 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-right font-mono text-xs font-bold text-[#072a66] dark:text-cyan-400 tabular-nums"
+                          />
+                          <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">DPI</span>
+                        </div>
+                      </div>
                       <div className="grid grid-cols-3 sm:grid-cols-6 gap-1">
                         {[72, 96, 120, 150, 200, 300].map((d) => (
                           <button
                             key={d}
                             type="button"
                             onClick={() => setCompressDpi(d)}
-                            className={`py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                            className={`py-1.5 rounded-lg text-[11px] font-bold border tabular-nums cursor-pointer ${
                               compressDpi === d
                                 ? 'bg-[#072a66] text-white border-[#072a66]'
                                 : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
@@ -11243,17 +12780,63 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 )}
 
-                {/* 4. Extra Optimization Checkboxes + Page Range + Output Filename */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={compressGrayscale}
-                      onChange={(e) => setCompressGrayscale(e.target.checked)}
-                      className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
-                    />
-                    <span>{t.ws.convertGrayscale}</span>
+                {/* 3C. Color & Ink Mode Selector */}
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
+                    {tx('Color & Document Ink Mode')}
                   </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {[
+                      {
+                        id: 'color',
+                        label: tx('Original Color'),
+                        hint: tx('Keep full RGB photos & graphics'),
+                        active: !compressGrayscale,
+                        apply: () => setCompressGrayscale(false),
+                      },
+                      {
+                        id: 'grayscale',
+                        label: tx('Crisp Grayscale (B&W)'),
+                        hint: tx('Clean monochrome ink, smaller size'),
+                        active: compressGrayscale && !compressEnhanceContrast,
+                        apply: () => {
+                          setCompressGrayscale(true);
+                          setCompressEnhanceContrast(false);
+                        },
+                      },
+                      {
+                        id: 'high-contrast-bw',
+                        label: tx('High-Contrast Scan B&W'),
+                        hint: tx('Dark text + pure white paper cleanup'),
+                        active: compressGrayscale && compressEnhanceContrast,
+                        apply: () => {
+                          setCompressGrayscale(true);
+                          setCompressEnhanceContrast(true);
+                          setCompressSharpenBoost(true);
+                        },
+                      },
+                    ].map((cm) => (
+                      <button
+                        key={cm.id}
+                        type="button"
+                        onClick={cm.apply}
+                        className={`p-2 rounded-xl text-left border transition cursor-pointer ${
+                          cm.active
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                            : 'bg-slate-50 dark:bg-slate-800/70 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{cm.label}</div>
+                        <div className={`text-[10px] mt-0.5 ${cm.active ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                          {cm.hint}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 4. Extra Optimization Checkboxes */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
                     <input
                       type="checkbox"
@@ -11281,23 +12864,45 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     />
                     <span>{tx('Crisp Text Contrast Boost (Best for Scans)')}</span>
                   </label>
-                  <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 sm:col-span-2">
+                  <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
                     <input
                       type="checkbox"
                       checked={compressSharpenBoost}
                       onChange={(e) => setCompressSharpenBoost(e.target.checked)}
                       className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
                     />
-                    <span>{tx('Anti-Blur Edge Sharpening (Keeps Photos & Text Sharp Inside Exact KB Limit)')}</span>
+                    <span>{tx('Anti-Blur Edge Sharpening')}</span>
                   </label>
                 </div>
 
-                {/* High-MB Guard & Max Page Width Cap */}
+                {/* High-MB Guard & Max Page Width Cap (with Custom px Input) */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 items-center">
                   <div>
-                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
-                      {tx('Max Page Pixel Width Cap (Downscale Oversized Scans)')}
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300">
+                        {tx('Max Page Pixel Width Cap')}
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={4000}
+                          step={40}
+                          value={compressMaxWidthPx}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            if (!Number.isFinite(parsed)) {
+                              setCompressMaxWidthPx(0);
+                              return;
+                            }
+                            setCompressMaxWidthPx(Math.max(0, Math.min(4000, parsed)));
+                          }}
+                          aria-label={tx('Custom max page width in pixels')}
+                          className="w-16 px-1.5 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-right font-mono text-xs font-bold text-[#072a66] dark:text-cyan-400 tabular-nums"
+                        />
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">px</span>
+                      </div>
+                    </div>
                     <div className="grid grid-cols-4 gap-1">
                       {[
                         { w: 0, label: tx('Original') },
@@ -11309,7 +12914,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           key={opt.w}
                           type="button"
                           onClick={() => setCompressMaxWidthPx(opt.w)}
-                          className={`py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                          className={`py-1.5 rounded-lg text-[11px] font-bold border tabular-nums cursor-pointer ${
                             compressMaxWidthPx === opt.w
                               ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
                               : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
@@ -11331,7 +12936,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </label>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Page Range, Protected PDF Password & Output Filename */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
                       {tx('Target Page Range (Optional)')}
@@ -11343,6 +12949,30 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       placeholder={tx('all or 1-5, 8')}
                       className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-[#172b4d] dark:text-white"
                     />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                      {tx('PDF Password (If Locked)')}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={compressShowPassword ? 'text' : 'password'}
+                        value={compressInputPassword}
+                        onChange={(e) => setCompressInputPassword(e.target.value)}
+                        placeholder={tx('Leave blank if unlocked')}
+                        autoComplete="off"
+                        className="w-full p-2 pr-12 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                      />
+                      {compressInputPassword.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCompressShowPassword((prev) => !prev)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-[#0b5ed7] dark:text-sky-400 cursor-pointer"
+                        >
+                          {compressShowPassword ? tx('Hide') : tx('Show')}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
@@ -21155,6 +22785,48 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         {/* HOW TO USE THIS TOOL — tailored step-by-step instructions for every tool */}
         <ToolHowToGuideCard tool={tool} currentLang={currentLang} t={t} tx={tx} />
       </div>
+
+      {tool.id === 'jpg-to-pdf' && (
+        <FolderImagePickerModal
+          isOpen={folderPickerState.isOpen}
+          files={folderPickerState.files}
+          folderName={folderPickerState.folderName}
+          mode={folderPickerState.mode}
+          lang={currentLang === 'hi' ? 'hi' : 'en'}
+          onClose={() =>
+            setFolderPickerState((prev) => ({
+              ...prev,
+              isOpen: false,
+            }))
+          }
+          onConfirm={(chosen) => {
+            const currentMode = folderPickerState.mode;
+            setFolderPickerState((prev) => ({
+              ...prev,
+              isOpen: false,
+              files: [],
+            }));
+            if (chosen.length === 0) return;
+            if (currentMode === 'add-folder') {
+              appendSelectedFilesFast(chosen, true);
+            } else {
+              setFiles(chosen);
+              setVisibleFileListLimit(40);
+              if (processingState.resultUrl?.startsWith('blob:')) {
+                revokeTrackedBlobUrl(processingState.resultUrl);
+              }
+              if (processingState.previewUrl?.startsWith('blob:')) {
+                try {
+                  URL.revokeObjectURL(processingState.previewUrl);
+                } catch {
+                  // ignore
+                }
+              }
+              setProcessingState({ status: 'idle', progress: 0, stageMessage: '' });
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

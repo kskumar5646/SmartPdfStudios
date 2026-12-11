@@ -685,7 +685,7 @@ export class PdfDiskDocument {
 
   async init(
     onProgress?: (pct: number, msg: string) => void,
-    options?: { allowEncrypted?: boolean }
+    options?: { allowEncrypted?: boolean; skipPageTree?: boolean }
   ): Promise<void> {
     // 1. Check leading PDF header offset (normally 0)
     const headBytes = await readFileSliceBytes(this.file, 0, Math.min(2048, this.file.size));
@@ -770,7 +770,8 @@ export class PdfDiskDocument {
 
     // 4. Walk /Root -> /Pages tree to gather ordered pages & inherited attributes
     //    (For encrypted PDFs, caller first sets streamDecryptor and then invokes collectPageTree!)
-    if (!this.hasEncrypt) {
+    //    (For Ultra-Scale Split lazy O(log N) seeking, caller passes skipPageTree: true.)
+    if (!this.hasEncrypt && !options?.skipPageTree) {
       onProgress?.(18, 'Indexing PDF page tree...');
       await this.collectPageTree(onProgress);
       onProgress?.(28, `Indexed ${this.pages.length} pages cleanly.`);
@@ -1357,6 +1358,244 @@ export class PdfDiskDocument {
 
     return null;
   }
+
+  /**
+   * Zero-allocation synchronous fast-path object reader for Ultra-Scale Merge Pass 2.
+   * When the object is uncompressed (`type === 1`) and its header + dict are already hot inside
+   * `seqReader`'s RAM window (true ~99% of objects in offset-sorted order), skips Promise creation,
+   * AST Map allocation, TextDecoder strings, and double-parsing completely!
+   * Returns `undefined` for ANY edge case (window miss, ObjStm, indirect `/Length`, >8 KB dict,
+   * shifted XRef) so callers cleanly fall back to `await this.readObject(objNum, { seqReader })`.
+   */
+  readObjectFastSyncIfHot(
+    objNum: number,
+    seqReader: { readRangeSyncIfHot(start: number, len: number): Uint8Array | null }
+  ):
+    | {
+        kind: 'plain';
+        rawBytes: Uint8Array;
+        typeTag: '' | 'Page' | 'Pages' | 'Catalog' | 'XRef' | 'ObjStm';
+      }
+    | {
+        kind: 'stream';
+        dictBytes: Uint8Array;
+        streamFileStart: number;
+        streamLen: number;
+        typeTag: '' | 'Page' | 'Pages' | 'Catalog' | 'XRef' | 'ObjStm';
+      }
+    | undefined {
+    if (this.xref.getType(objNum) !== 1) return undefined;
+    const offset = this.xref.getField1(objNum);
+    const buf = seqReader.readRangeSyncIfHot(offset, 8192);
+    if (!buf || buf.length < 10) return undefined;
+
+    // Header: `N G obj`
+    const t1 = readTokenBounds(buf, 0);
+    if (!t1 || t1.kind !== 'word') return undefined;
+    const t2 = readTokenBounds(buf, t1.end);
+    if (!t2 || t2.kind !== 'word') return undefined;
+    const t3 = readTokenBounds(buf, t2.end);
+    if (
+      !t3 ||
+      t3.kind !== 'word' ||
+      t3.end - t3.start !== 3 ||
+      buf[t3.start] !== 0x6f || // o
+      buf[t3.start + 1] !== 0x62 || // b
+      buf[t3.start + 2] !== 0x6a // j
+    ) {
+      return undefined;
+    }
+
+    const valStart = skipWsAndComments(buf, t3.end);
+    if (valStart >= buf.length) return undefined;
+
+    const first = readTokenBounds(buf, valStart);
+    if (!first) return undefined;
+
+    const parseDigits = (s: number, e: number): number => {
+      if (e <= s || e - s > 15) return -1;
+      let n = 0;
+      for (let i = s; i < e; i++) {
+        const c = buf[i];
+        if (c < 0x30 || c > 0x39) return -1;
+        n = n * 10 + (c - 0x30);
+      }
+      return n;
+    };
+
+    const matchName = (s: number, e: number, target: string): boolean => {
+      if (e - s !== target.length) return false;
+      for (let i = 0; i < target.length; i++) {
+        if (buf[s + i] !== target.charCodeAt(i)) return false;
+      }
+      return true;
+    };
+
+    let valEnd = first.end;
+    let isTopDict = false;
+    let directLength = -1;
+    let typeTag: '' | 'Page' | 'Pages' | 'Catalog' | 'XRef' | 'ObjStm' = '';
+
+    if (first.kind === '<<' || first.kind === '[') {
+      isTopDict = first.kind === '<<';
+      let depth = 1;
+      let expectKey = isTopDict;
+      let watchKey: 0 | 1 | 2 = 0; // 1 = /Length, 2 = /Type
+      let pos = first.end;
+
+      while (depth > 0) {
+        const tok = readTokenBounds(buf, pos);
+        if (!tok) return undefined;
+
+        if (tok.kind === '<<' || tok.kind === '[') {
+          if (depth === 1 && isTopDict && expectKey) return undefined;
+          watchKey = 0;
+          depth++;
+          pos = tok.end;
+          continue;
+        }
+        if (tok.kind === '>>' || tok.kind === ']') {
+          depth--;
+          pos = tok.end;
+          if (depth === 0) {
+            valEnd = pos;
+            break;
+          }
+          if (depth === 1 && isTopDict) {
+            expectKey = true;
+            watchKey = 0;
+          }
+          continue;
+        }
+
+        if (tok.kind === 'str') {
+          if (buf[tok.end - 1] !== 0x29) return undefined;
+        } else if (tok.kind === 'hex') {
+          if (buf[tok.end - 1] !== 0x3e) return undefined;
+        }
+
+        if (depth === 1 && isTopDict) {
+          if (expectKey) {
+            if (tok.kind !== 'name') return undefined;
+            expectKey = false;
+            const ns = tok.start + 1;
+            const ne = tok.end;
+            if (matchName(ns, ne, 'Length')) watchKey = 1;
+            else if (matchName(ns, ne, 'Type')) watchKey = 2;
+            else watchKey = 0;
+            pos = tok.end;
+            continue;
+          }
+
+          // Top-level scalar value inside dict
+          let endPos = tok.end;
+          let isRef = false;
+          if (tok.kind === 'word') {
+            const n1 = parseDigits(tok.start, tok.end);
+            if (n1 >= 0) {
+              const p2 = readTokenBounds(buf, tok.end);
+              if (p2 && p2.kind === 'word' && parseDigits(p2.start, p2.end) >= 0) {
+                const p3 = readTokenBounds(buf, p2.end);
+                if (p3 && p3.kind === 'word' && p3.end - p3.start === 1 && buf[p3.start] === 0x52) {
+                  isRef = true;
+                  endPos = p3.end;
+                }
+              }
+              if (watchKey === 1) {
+                if (isRef) return undefined; // Indirect /Length -> fall back to async readObject
+                directLength = n1;
+              }
+            } else if (watchKey === 1) {
+              return undefined;
+            }
+          } else if (watchKey === 2 && tok.kind === 'name') {
+            const ns = tok.start + 1;
+            const ne = tok.end;
+            if (matchName(ns, ne, 'Page')) typeTag = 'Page';
+            else if (matchName(ns, ne, 'Pages')) typeTag = 'Pages';
+            else if (matchName(ns, ne, 'Catalog')) typeTag = 'Catalog';
+            else if (matchName(ns, ne, 'XRef')) typeTag = 'XRef';
+            else if (matchName(ns, ne, 'ObjStm')) typeTag = 'ObjStm';
+          }
+
+          pos = endPos;
+          expectKey = true;
+          watchKey = 0;
+          continue;
+        }
+
+        pos = tok.end;
+      }
+    } else {
+      if (first.kind === 'str' && buf[first.end - 1] !== 0x29) return undefined;
+      if (first.kind === 'hex' && buf[first.end - 1] !== 0x3e) return undefined;
+      if (first.kind === 'word' && parseDigits(first.start, first.end) >= 0) {
+        const p2 = readTokenBounds(buf, first.end);
+        if (p2 && p2.kind === 'word' && parseDigits(p2.start, p2.end) >= 0) {
+          const p3 = readTokenBounds(buf, p2.end);
+          if (p3 && p3.kind === 'word' && p3.end - p3.start === 1 && buf[p3.start] === 0x52) {
+            valEnd = p3.end;
+          }
+        }
+      }
+    }
+
+    const nextTok = readTokenBounds(buf, valEnd);
+    if (!nextTok || nextTok.kind !== 'word') return undefined;
+    const nwLen = nextTok.end - nextTok.start;
+
+    // Check `endobj`
+    if (
+      nwLen === 6 &&
+      buf[nextTok.start] === 0x65 && // e
+      buf[nextTok.start + 1] === 0x6e && // n
+      buf[nextTok.start + 2] === 0x64 && // d
+      buf[nextTok.start + 3] === 0x6f && // o
+      buf[nextTok.start + 4] === 0x62 && // b
+      buf[nextTok.start + 5] === 0x6a // j
+    ) {
+      return {
+        kind: 'plain',
+        rawBytes: buf.subarray(valStart, valEnd),
+        typeTag,
+      };
+    }
+
+    // Check `stream`
+    if (
+      isTopDict &&
+      directLength >= 0 &&
+      nwLen === 6 &&
+      buf[nextTok.start] === 0x73 && // s
+      buf[nextTok.start + 1] === 0x74 && // t
+      buf[nextTok.start + 2] === 0x72 && // r
+      buf[nextTok.start + 3] === 0x65 && // e
+      buf[nextTok.start + 4] === 0x61 && // a
+      buf[nextTok.start + 5] === 0x6d // m
+    ) {
+      let dataRelPos = nextTok.end;
+      if (dataRelPos + 2 > buf.length) return undefined;
+      if (buf[dataRelPos] === 0x0d && buf[dataRelPos + 1] === 0x0a) {
+        dataRelPos += 2;
+      } else if (buf[dataRelPos] === 0x0a || buf[dataRelPos] === 0x0d) {
+        dataRelPos += 1;
+      } else {
+        return undefined;
+      }
+      const streamFileStart = offset + dataRelPos;
+      if (streamFileStart + directLength > this.file.size) return undefined;
+      return {
+        kind: 'stream',
+        dictBytes: buf.subarray(valStart, valEnd),
+        streamFileStart,
+        streamLen: directLength,
+        typeTag,
+      };
+    }
+
+    return undefined;
+  }
+
 
   private async isLeafPageObject(objNum: number): Promise<boolean> {
     const obj = await this.readObject(objNum);

@@ -103,6 +103,13 @@ export async function imagesToPdf(
   return m.imagesToPdf(...args);
 }
 
+export async function imagesToPdfUltraScale(
+  ...args: Parameters<typeof import('./processors/pdfEngine').imagesToPdfUltraScale>
+): ReturnType<typeof import('./processors/pdfEngine').imagesToPdfUltraScale> {
+  const m = await import('./processors/pdfEngine');
+  return m.imagesToPdfUltraScale(...args);
+}
+
 export async function cropPdfFile(
   ...args: Parameters<typeof import('./processors/pdfEngine').cropPdfFile>
 ): ReturnType<typeof import('./processors/pdfEngine').cropPdfFile> {

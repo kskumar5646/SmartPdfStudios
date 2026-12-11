@@ -61,6 +61,7 @@ export async function hasPdfEncryptDictionaryFast(file: File): Promise<boolean> 
 export async function ensureUnlockedPdfFileForProcessing(
   file: File,
   options?: {
+    password?: string;
     throwOnPasswordRequired?: boolean;
     onProgress?: (pct: number, msg: string) => void;
   }
@@ -77,14 +78,15 @@ export async function ensureUnlockedPdfFileForProcessing(
     return { file, wasAutoUnlocked: false };
   }
 
+  const suppliedPassword = options?.password ?? '';
   options?.onProgress?.(6, 'Decrypting protected PDF structure losslessly...');
 
-  // 1. Try disk-sliced lossless empty-password decryption (works for 1 KB to 2 GB+ files, AES-256/AES-128/RC4-128)
+  // 1. Try disk-sliced lossless decryption (works for 1 KB to 2 GB+ files, AES-256/AES-128/RC4-128)
   let diskErr: unknown = null;
   try {
     const { unlockPdfDiskSlicedEngine } = await import('./diskSlicePdfUnlock');
     const unlocked = await unlockPdfDiskSlicedEngine(file, {
-      password: '',
+      password: suppliedPassword,
       onProgress: options?.onProgress
         ? (p, m) => options.onProgress?.(Math.min(18, Math.round(6 + p * 0.12)), m)
         : undefined,
@@ -97,11 +99,11 @@ export async function ensureUnlockedPdfFileForProcessing(
     diskErr = err;
   }
 
-  // 2. Fallback to QPDF WASM empty-password decryption for <= 80 MB legacy/complex encrypted PDFs
+  // 2. Fallback to QPDF WASM decryption for <= 80 MB legacy/complex encrypted PDFs
   if (file.size <= 80 * 1024 * 1024) {
     try {
       const { runQpdfDecryptWasm } = await import('../../qpdfWasmEngine');
-      const decryptedBytes = await runQpdfDecryptWasm(file, '');
+      const decryptedBytes = await runQpdfDecryptWasm(file, suppliedPassword);
       if (decryptedBytes && decryptedBytes.byteLength > 0) {
         const cleanFile = new File(
           [decryptedBytes as unknown as BlobPart],
@@ -111,19 +113,24 @@ export async function ensureUnlockedPdfFileForProcessing(
         return { file: cleanFile, wasAutoUnlocked: true };
       }
     } catch {
-      // Truly requires a non-empty user opening password
+      // Truly requires a valid user opening password
     }
   }
 
   if (options?.throwOnPasswordRequired !== false) {
     const errText = diskErr instanceof Error ? diskErr.message : '';
+    if (suppliedPassword.length > 0) {
+      throw new Error(
+        `Incorrect password for "${file.name}". Please check the PDF password and try again.`
+      );
+    }
     if (/password|incorrect|unlock|encrypted/i.test(errText)) {
       throw new Error(
-        `"${file.name}" is password-protected. Please unlock it first with the Unlock PDF tool before processing.`
+        `"${file.name}" is password-protected. Enter its opening password or unlock it first with the Unlock PDF tool.`
       );
     }
     throw new Error(
-      `"${file.name}" uses PDF encryption that requires a password. Please unlock it first with Unlock PDF.`
+      `"${file.name}" uses PDF encryption that requires a password. Enter its password or unlock it first with Unlock PDF.`
     );
   }
 

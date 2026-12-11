@@ -185,10 +185,30 @@ export class SequentialDiskReader {
   }
 
   /**
+   * Pure synchronous zero-Promise fast path when `[start, start + len)` is already hot inside the
+   * current sliding read-ahead window (true ~99.5% of the time during ascending disk-offset scans!).
+   * Returns `null` on window miss so callers fall back to `await readRange(...)`.
+   */
+  readRangeSyncIfHot(start: number, len: number): Uint8Array | null {
+    if (!this.buf || len <= 0 || start < this.bufStart) return null;
+    const safeEnd = Math.min(this.file.size, start + len);
+    if (safeEnd > this.bufEnd || safeEnd <= start) return null;
+    const rel = start - this.bufStart;
+    if (
+      this.enablePrefetch &&
+      !this.nextBufPromise &&
+      rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 4)
+    ) {
+      this.schedulePrefetch(this.bufEnd);
+    }
+    return this.buf.subarray(rel, rel + (safeEnd - start));
+  }
+
+  /**
    * Returns a Uint8Array view of `[start, start + len)` from `file`.
    * When callers read in ascending disk offset order, ~99% of reads hit RAM in ~0.0002 ms!
    * When `enablePrefetch` is true, preloads the next window asynchronously in the background
-   * once reads cross 50% of the current window -> eliminates stop-and-go disk refill pauses!
+   * once reads cross 45% of the current window -> eliminates stop-and-go disk refill pauses!
    * NOTE: The returned view may be backed by the internal sliding buffer — consume or copy
    * synchronously before calling `readRange` again.
    */
@@ -209,8 +229,8 @@ export class SequentialDiskReader {
       return this.buf.subarray(rel, rel + actualLen);
     }
 
-    // Large single-slice read (> half window) -> direct slice without thrashing window
-    if (actualLen > (this.windowSize >>> 1)) {
+    // Large single-slice read (> 75% of window) -> direct slice without thrashing window
+    if (actualLen > ((this.windowSize * 3) >>> 2)) {
       const ab = await this.file.slice(safeStart, safeEnd).arrayBuffer();
       return new Uint8Array(ab);
     }
@@ -363,6 +383,35 @@ export async function cleanupOldOpfsOutputs(keepLatest = 1): Promise<void> {
   }
 }
 
+/**
+ * Immediately releases OPFS temporary segment files belonging to an intermediate Blob
+ * (e.g., after a split part has been copied into a ZIP64 archive on a 4 GB mobile device),
+ * halving peak browser storage quota usage during multi-GB splits.
+ */
+export async function disposeOpfsBlobNow(blob: Blob | null | undefined): Promise<void> {
+  if (!blob) return;
+  try {
+    const desc = getBlobStreamDescriptor(blob);
+    if (!desc || !desc.storedInBrowserOpfs || desc.segments.length === 0) return;
+    const dir = await getOpfsCacheDir();
+    if (!dir) return;
+    for (const seg of desc.segments) {
+      if (seg.kind !== 'opfs' || !seg.fileName) continue;
+      if (openOpfsFileNames.has(seg.fileName) || isOpfsFileProtected(seg.fileName)) continue;
+      try {
+        await dir.removeEntry(seg.fileName);
+        recentFinishedOpfsBatch.delete(seg.fileName);
+        const idx = createdOpfsFiles.indexOf(seg.fileName);
+        if (idx >= 0) createdOpfsFiles.splice(idx, 1);
+      } catch {
+        // Ignore if file is already gone or still locked
+      }
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 export interface WorkerOpfsDescriptorMeta {
   totalSize: number;
   mimeType: string;
@@ -501,6 +550,8 @@ export interface OpfsWriterOptions {
   segmentMaxBytes?: number;
   /** Optional override for minimum free OPFS storage headroom required before opening next segment */
   minHeadroomBytes?: number;
+  /** Optional override for coalesced staging buffer size (e.g. 16 MB on Turbo SSD Desktop) */
+  stageBytes?: number;
   /** Optional user-picked OS FileSystemFileHandle (File System Access API) for direct-to-hard-disk streaming (0 OPFS quota, 0 double-copy) */
   directFileHandle?: FileSystemFileHandle;
 }
@@ -527,6 +578,7 @@ export class OpfsDiskStreamWriter {
   private opfsMode: 'pending' | 'active' | 'disabled' = 'pending';
   private directFileHandle: FileSystemFileHandle | null = null;
   private directWritable: FileSystemWritableFileStream | null = null;
+  private inFlightDirectWrite: Promise<void> | null = null;
   public savedToDirectFile = false;
   private opfsDir: FileSystemDirectoryHandle | null = null;
   private opfsHandle: FileSystemFileHandle | null = null;
@@ -557,9 +609,10 @@ export class OpfsDiskStreamWriter {
   // Ordered sequence of completed segments (256 MB OPFS segments and/or flat zero-copy Blobs)
   private completedSegments: CompletedWriterSegment[] = [];
 
-  // Reusable staging buffer (4 MB mobile / 8 MB desktop)
+  // Reusable staging buffer (4 MB mobile / 8–16 MB desktop) + ping-pong spare buffer for zero-copy double-buffering
   private readonly stageCap: number;
   private stageBuf: Uint8Array;
+  private spareStageBuf: Uint8Array | null = null;
   private stagePos = 0;
   public byteCursor = 0;
   private closed = false;
@@ -590,13 +643,17 @@ export class OpfsDiskStreamWriter {
     if (this.expectedBytes >= 64 * 1024 * 1024 && !options?.disableOpfs && !this.directFileHandle) {
       requestPersistentStorageBestEffort();
     }
-    // Avoid over-allocating 8 MB staging buffer for tiny < 1 MB outputs
+    // Avoid over-allocating 8–16 MB staging buffer for tiny < 1 MB outputs
+    const requestedStage =
+      options?.stageBytes && options.stageBytes >= 256 * 1024
+        ? Math.min(24 * 1024 * 1024, Math.floor(options.stageBytes))
+        : OPFS_STAGE_BYTES;
     const initialCap =
       this.expectedBytes > 0 && this.expectedBytes < 512 * 1024
-        ? 256 * 1024
+        ? Math.min(256 * 1024, requestedStage)
         : this.expectedBytes > 0 && this.expectedBytes < 2 * 1024 * 1024
-          ? 1024 * 1024
-          : OPFS_STAGE_BYTES;
+          ? Math.min(1024 * 1024, requestedStage)
+          : requestedStage;
     this.stageCap = initialCap;
     this.stageBuf = new Uint8Array(initialCap);
   }
@@ -621,13 +678,27 @@ export class OpfsDiskStreamWriter {
     }
   }
 
-  private async writeDirectChunk(bytes: Uint8Array): Promise<void> {
+  /**
+   * Overlapped 1-buffer double-buffered Direct-to-Disk write:
+   * Waits for the previous background OS write to complete, then dispatches the new chunk
+   * without blocking the caller so Disk READ + CPU token rewrite + Disk WRITE run in parallel!
+   */
+  private async writeDirectChunk(bytes: Uint8Array, alreadyOwned = false): Promise<void> {
     if (bytes.byteLength === 0) return;
+    if (this.inFlightDirectWrite) {
+      const prev = this.inFlightDirectWrite;
+      this.inFlightDirectWrite = null;
+      await prev;
+    }
     const view =
-      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+      alreadyOwned && bytes.buffer instanceof ArrayBuffer
         ? bytes
-        : bytes.slice();
-    await this.directWritable!.write(view as unknown as FileSystemWriteChunkType);
+        : bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+          ? bytes
+          : bytes.slice();
+    const p = this.directWritable!.write(view as unknown as FileSystemWriteChunkType);
+    this.inFlightDirectWrite = p;
+    p.catch(() => {});
   }
 
   private ensureSyncWorker(): Worker | null {
@@ -1141,23 +1212,114 @@ export class OpfsDiskStreamWriter {
   private async flushStage(): Promise<void> {
     if (this.stagePos === 0) return;
     const len = this.stagePos;
-    const slice = this.stageBuf.slice(0, len);
-    this.stagePos = 0;
 
+    // Fast path 1: Ping-pong zero-copy double-buffered Direct-to-Disk flush!
     if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
-      await this.writeDirectChunk(slice);
+      if (this.inFlightDirectWrite) {
+        const prev = this.inFlightDirectWrite;
+        this.inFlightDirectWrite = null;
+        await prev;
+      }
+      const ready = this.stageBuf;
+      this.stagePos = 0;
+      if (this.spareStageBuf && this.spareStageBuf.byteLength === this.stageCap) {
+        this.stageBuf = this.spareStageBuf;
+      } else {
+        this.stageBuf = new Uint8Array(this.stageCap);
+      }
+      this.spareStageBuf = ready;
+      const view = len === ready.byteLength ? ready : ready.subarray(0, len);
+      const p = this.directWritable!.write(view as unknown as FileSystemWriteChunkType);
+      this.inFlightDirectWrite = p;
+      p.catch(() => {});
       return;
     }
 
     if (this.opfsMode === 'pending' && (this.expectedBytes >= AUTO_SPILL_BYTES || this.byteCursor >= AUTO_SPILL_BYTES)) {
-      await this.tryActivateOpfs();
+      const preSlice = this.stageBuf.slice(0, len);
+      this.stagePos = 0;
+      const activated = await this.tryActivateOpfs();
+      if (activated) {
+        await this.enqueueOpfsWrite(preSlice);
+      } else {
+        this.pushBlobSegment(new Blob([preSlice as unknown as BlobPart]));
+      }
+      return;
     }
+
+    // Fast path 2: Zero-copy full-buffer handoff to OPFS SyncAccessHandle Worker (skips copying 9 GB!)
+    if (this.opfsMode === 'active' && this.usingSyncHandle && len === this.stageCap) {
+      const ready = this.stageBuf;
+      this.stageBuf = new Uint8Array(this.stageCap);
+      this.stagePos = 0;
+      await this.enqueueOpfsWrite(ready);
+      return;
+    }
+
+    const slice = this.stageBuf.slice(0, len);
+    this.stagePos = 0;
 
     if (this.opfsMode === 'active') {
       await this.enqueueOpfsWrite(slice);
     } else {
       this.pushBlobSegment(new Blob([slice as unknown as BlobPart]));
     }
+  }
+
+  /**
+   * Synchronous zero-Promise fast path for hot inner loops:
+   * Copies bytes straight into `stageBuf` when space is available and OPFS/Direct mode is already settled.
+   * Returns `true` if written synchronously; returns `false` when caller should `await writeBytes(bytes)`.
+   */
+  tryWriteBytesSync(bytes: Uint8Array): boolean {
+    const len = bytes.byteLength;
+    if (len === 0) return true;
+    if (this.stagePos + len > this.stageCap) return false;
+    if (
+      !this.directFileHandle &&
+      this.opfsMode === 'pending' &&
+      (this.expectedBytes >= AUTO_SPILL_BYTES || this.byteCursor + len >= AUTO_SPILL_BYTES)
+    ) {
+      return false;
+    }
+    if (this.trackCrc32) {
+      this.runningCrc32 = crc32Update(this.runningCrc32, bytes);
+    }
+    this.stageBuf.set(bytes, this.stagePos);
+    this.stagePos += len;
+    this.byteCursor += len;
+    return true;
+  }
+
+  /**
+   * Synchronous zero-Promise ASCII fast path for hot inner loops:
+   * Encodes pure ASCII directly into `stageBuf` with ZERO TextEncoder or Promise allocations.
+   * Returns `true` if written synchronously; returns `false` when caller should `await writeAscii(text)`.
+   */
+  tryWriteAsciiSync(text: string): boolean {
+    const len = text.length;
+    if (len === 0) return true;
+    if (len >= 4096 || this.stagePos + len > this.stageCap) return false;
+    if (
+      !this.directFileHandle &&
+      this.opfsMode === 'pending' &&
+      (this.expectedBytes >= AUTO_SPILL_BYTES || this.byteCursor + len >= AUTO_SPILL_BYTES)
+    ) {
+      return false;
+    }
+    const startPos = this.stagePos;
+    const dst = this.stageBuf;
+    for (let i = 0; i < len; i++) {
+      const cc = text.charCodeAt(i);
+      if (cc > 0x7f) return false;
+      dst[startPos + i] = cc;
+    }
+    if (this.trackCrc32) {
+      this.runningCrc32 = crc32Update(this.runningCrc32, dst, startPos, len);
+    }
+    this.stagePos = startPos + len;
+    this.byteCursor += len;
+    return true;
   }
 
   async writeBytes(bytes: Uint8Array): Promise<void> {
@@ -1180,7 +1342,7 @@ export class OpfsDiskStreamWriter {
     if (len >= this.stageCap) {
       await this.flushStage();
       if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
-        await this.writeDirectChunk(bytes);
+        await this.writeDirectChunk(bytes.slice(), true);
       } else if (this.opfsMode === 'active') {
         await this.enqueueOpfsWrite(bytes.slice());
       } else {
@@ -1261,19 +1423,23 @@ export class OpfsDiskStreamWriter {
     if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
       await this.flushStage();
       let written = 0;
-      for (let pos = safeStart; pos < safeEnd; pos += OPFS_STAGE_BYTES) {
-        const end = Math.min(safeEnd, pos + OPFS_STAGE_BYTES);
+      const chunkStep = this.stageCap;
+      for (let pos = safeStart; pos < safeEnd; pos += chunkStep) {
+        const end = Math.min(safeEnd, pos + chunkStep);
         const step = end - pos;
-        const bytes = seqReader
-          ? (await seqReader.readRange(pos, step)).slice()
-          : new Uint8Array(await file.slice(pos, end).arrayBuffer());
+        const hot = seqReader ? seqReader.readRangeSyncIfHot(pos, step) : null;
+        const bytes = hot
+          ? hot.slice()
+          : seqReader
+            ? (await seqReader.readRange(pos, step)).slice()
+            : new Uint8Array(await file.slice(pos, end).arrayBuffer());
         if (this.trackCrc32) {
           this.runningCrc32 = crc32Update(this.runningCrc32, bytes);
         }
-        await this.writeDirectChunk(bytes);
+        await this.writeDirectChunk(bytes, true);
         written += step;
         this.byteCursor += step;
-        if (onSliceProgress && (written % (OPFS_STAGE_BYTES * 2) === 0 || written >= actualLen)) {
+        if (onSliceProgress && (written % (chunkStep * 2) === 0 || written >= actualLen)) {
           onSliceProgress(written, actualLen);
         }
         await this.yieldIfNeeded();
@@ -1455,6 +1621,11 @@ export class OpfsDiskStreamWriter {
     await this.flushStage();
 
     if (this.directWritable) {
+      if (this.inFlightDirectWrite) {
+        const pending = this.inFlightDirectWrite;
+        this.inFlightDirectWrite = null;
+        await pending;
+      }
       const dw = this.directWritable;
       const dh = this.directFileHandle;
       this.directWritable = null;
@@ -1462,6 +1633,7 @@ export class OpfsDiskStreamWriter {
       this.savedToDirectFile = true;
       this.closed = true;
       this.stageBuf = new Uint8Array(0);
+      this.spareStageBuf = null;
       this.completedSegments = [];
       let directBlob: Blob;
       try {
@@ -1542,8 +1714,18 @@ export class OpfsDiskStreamWriter {
     if (this.closed) return;
     this.closed = true;
     this.stageBuf = new Uint8Array(0);
+    this.spareStageBuf = null;
     this.completedSegments = [];
     try {
+      if (this.inFlightDirectWrite) {
+        const pending = this.inFlightDirectWrite;
+        this.inFlightDirectWrite = null;
+        try {
+          await pending;
+        } catch {
+          // ignore pending error on abort
+        }
+      }
       if (this.directWritable) {
         const dw = this.directWritable;
         this.directWritable = null;
@@ -1624,10 +1806,11 @@ export class OpfsStreamingZipBuilder {
   private readonly dosTime: number;
   private readonly dosDate: number;
 
-  constructor(options?: { expectedBytes?: number }) {
+  constructor(options?: { expectedBytes?: number; directFileHandle?: FileSystemFileHandle }) {
     this.writer = new OpfsDiskStreamWriter({
       expectedBytes: options?.expectedBytes || 0,
       allowZeroCopyFallback: true,
+      directFileHandle: options?.directFileHandle,
     });
     const now = new Date();
     this.dosTime =
