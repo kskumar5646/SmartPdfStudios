@@ -1938,6 +1938,15 @@ async function enrichScannedPagesWithOcr(
   }
 }
 
+// 11a. Ultra-Scale Turbo PDF to Word Converter (10 GB+ Ready, Dual-Tier Streaming, Direct-to-Disk, Auto-Split)
+export async function pdfToWordUltraScale(
+  file: File,
+  options?: import('./heavyEngines/ultraScalePdfToWordEngine').UltraPdfToWordOptions
+): Promise<import('./heavyEngines/ultraScalePdfToWordEngine').UltraPdfToWordResult> {
+  const m = await import('./heavyEngines/ultraScalePdfToWordEngine');
+  return m.runUltraScalePdfToWordEngine(file, options);
+}
+
 // 11. PDF to Word Converter (Genuine OOXML .docx + .rtf + .doc with Streaming Heavy-File Engine)
 export async function pdfToWordDocx(
   file: File,
@@ -1953,11 +1962,11 @@ export async function pdfToWordDocx(
     onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
-  // For heavy PDFs (>= 40 MB up to 10 GB), use True Disk-Sliced Adaptive Sub-PDF Batch Engine
-  // so PDF.js NEVER tries to allocate `new Uint8Array(file.size)` on 2-4 GB files!
+  // For heavy PDFs (>= 40 MB up to 10 GB+), route to the isolated Ultra-Scale Turbo PDF to Word Engine
   if (file.size >= 40 * 1024 * 1024) {
-    const { pdfToWordDiskSlicedEngine } = await import('./heavyEngines/diskSliceOfficeEngines');
-    return pdfToWordDiskSlicedEngine(file, options);
+    const { runUltraScalePdfToWordEngine } = await import('./heavyEngines/ultraScalePdfToWordEngine');
+    const res = await runUltraScalePdfToWordEngine(file, options);
+    return res.blob;
   }
 
   const rawPages = await getPdfPagesContent(file, options?.pageRange);

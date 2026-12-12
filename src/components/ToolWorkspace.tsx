@@ -36,6 +36,7 @@ import {
   imagesToPdfUltraScale,
   cropPdfFile,
   pdfToWordDocx,
+  pdfToWordUltraScale,
   generateQrCodeCanvas,
   generateQrCodeOutput,
   generateBarcodeCanvas,
@@ -509,6 +510,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [wordConversionMode, setWordConversionMode] = useState<'editable-layout' | 'hybrid' | 'exact-visual'>('editable-layout');
   const [wordPageBreaks, setWordPageBreaks] = useState<boolean>(true);
   const [wordPageRange, setWordPageRange] = useState<string>('all');
+  const [wordSafetyMode, setWordSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
+  const [wordSplitMode, setWordSplitMode] = useState<'single' | 'auto-250mb' | 'pages-250' | 'pages-500' | 'pages-1000'>('single');
+  const [wordDirectSavePref, setWordDirectSavePref] = useState<boolean | null>(null);
+  const [wordAutoOcr, setWordAutoOcr] = useState<boolean>(false);
   const [excelPdfOrientation, setExcelPdfOrientation] = useState<'landscape' | 'portrait' | 'auto'>('landscape');
   const [excelPdfPaperSize, setExcelPdfPaperSize] = useState<'a4' | 'letter' | 'legal' | 'a3'>('a4');
   const [excelPdfFontScale, setExcelPdfFontScale] = useState<'compact' | 'normal' | 'large'>('normal');
@@ -2376,6 +2381,48 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       }
     }
 
+    // Direct-to-Disk Save Picker for Ultra-Scale Turbo PDF to Word (10 GB+ Ready, 0 MB OPFS quota!):
+    let pickedWordFileHandle: FileSystemFileHandle | undefined;
+    const pdfToWordSizeBytes = tool.id === 'pdf-to-word' && files[0] ? files[0].size : 0;
+    const shouldPromptWordDirect =
+      tool.id === 'pdf-to-word' &&
+      files.length > 0 &&
+      canShowDirectSavePicker &&
+      (wordDirectSavePref !== null
+        ? wordDirectSavePref
+        : pdfToWordSizeBytes >= 150 * 1024 * 1024 ||
+          (wordConversionMode !== 'editable-layout' && pdfToWordSizeBytes >= 40 * 1024 * 1024));
+
+    if (shouldPromptWordDirect) {
+      const wordBase = files[0].name.replace(/\.[^/.]+$/, '');
+      const expectsZip = wordOutputFormat === 'docx' && wordSplitMode !== 'single';
+      const ext = expectsZip ? 'zip' : wordOutputFormat;
+      const acceptMap: Record<string, string[]> = expectsZip
+        ? { 'application/zip': ['.zip'] }
+        : wordOutputFormat === 'docx'
+          ? { 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'] }
+          : wordOutputFormat === 'rtf'
+            ? { 'application/rtf': ['.rtf'] }
+            : { 'application/msword': ['.doc'] };
+      try {
+        const picker = (window as unknown as {
+          showSaveFilePicker: (opts?: {
+            suggestedName?: string;
+            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+          }) => Promise<FileSystemFileHandle>;
+        }).showSaveFilePicker;
+        pickedWordFileHandle = await picker({
+          suggestedName: expectsZip ? `${wordBase}_word_parts.zip` : `${wordBase}.${ext}`,
+          types: [{ description: expectsZip ? 'Word Parts Archive (ZIP)' : `Word Document (.${ext.toUpperCase()})`, accept: acceptMap }],
+        });
+      } catch (pickerErr) {
+        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+          return;
+        }
+        pickedWordFileHandle = undefined;
+      }
+    }
+
     // Immediately free any previous large output Blob from browser memory before starting a new job
     if (processingState.resultUrl?.startsWith('blob:')) {
       revokeTrackedBlobUrl(processingState.resultUrl);
@@ -3930,10 +3977,78 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 19. PDF to Word (Genuine OOXML .DOCX, .RTF, or .DOC)
+      // 19. PDF to Word (Genuine OOXML .DOCX, .RTF, or .DOC — Turbo 10 GB+ Streaming Engine)
       if (tool.id === 'pdf-to-word') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
         const base = files[0].name.replace(/\.[^/.]+$/, '');
+        const useUltraTurboWord =
+          !wordAutoOcr ||
+          wordConversionMode === 'exact-visual' ||
+          files[0].size >= 40 * 1024 * 1024 ||
+          wordSplitMode !== 'single' ||
+          Boolean(pickedWordFileHandle);
+
+        if (useUltraTurboWord) {
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: 5,
+            stageMessage: `Starting Multi-Core Turbo PDF to Word (.${wordOutputFormat.toUpperCase()})...`,
+          }));
+          const ultraWordRes = await pdfToWordUltraScale(files[0], {
+            format: wordOutputFormat,
+            mode: wordConversionMode,
+            fontFamily: wordFontFamily,
+            fontSize: wordFontSize,
+            lineSpacing: wordLineSpacing,
+            pageBreaks: wordPageBreaks,
+            pageRange: wordPageRange,
+            safetyMode: wordSafetyMode,
+            splitMode: wordSplitMode,
+            directFileHandle: pickedWordFileHandle,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(98, pct)),
+                stageMessage: msg,
+              }));
+            },
+          });
+
+          const url = createTrackedBlobUrl(ultraWordRes.blob);
+          let previewUrl: string | undefined;
+          if (!ultraWordRes.savedDirectlyToDisk && files[0].size <= 8 * 1024 * 1024) {
+            try {
+              const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 0.75, quality: 0.75 });
+              previewUrl = thumb.dataUrl;
+            } catch {
+              previewUrl = undefined;
+            }
+          }
+
+          const outFileName =
+            pickedWordFileHandle?.name ||
+            (ultraWordRes.isZipArchive ? `${base}_word_parts.zip` : `${base}.${wordOutputFormat}`);
+          const directNote = ultraWordRes.savedDirectlyToDisk
+            ? `Saved directly to disk (${outFileName}) — `
+            : '';
+          const partsNote =
+            ultraWordRes.partsCount > 1
+              ? ` into ${ultraWordRes.partsCount} Word-safe .docx parts`
+              : '';
+
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `${directNote}Converted ${ultraWordRes.totalPagesConverted.toLocaleString()} pages to Word${partsNote}!`,
+            resultUrl: url,
+            resultFileName: outFileName,
+            previewUrl,
+            originalSize: files[0].size,
+            resultSize: ultraWordRes.totalOutputBytes ?? ultraWordRes.blob.size,
+          });
+          return;
+        }
+
         setProcessingState((prev) => ({
           ...prev,
           progress: 15,
@@ -13862,6 +13977,119 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     />
                     <span>{tx('Insert Page Breaks between PDF pages')}</span>
                   </label>
+                </div>
+
+                {/* Turbo 10 GB+ Performance, Word-Safe Auto-Split & Direct-to-Disk Controls */}
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                    {wordOutputFormat === 'docx' && (
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                          {currentLang === 'hi'
+                            ? 'बड़ी फ़ाइल विभाजन (Word-Safe Auto-Split)'
+                            : 'Large File Split (Word-Safe Parts)'}
+                        </label>
+                        <select
+                          value={wordSplitMode}
+                          onChange={(e) =>
+                            setWordSplitMode(
+                              e.target.value as 'single' | 'auto-250mb' | 'pages-250' | 'pages-500' | 'pages-1000'
+                            )
+                          }
+                          className="w-full p-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
+                        >
+                          <option value="single">
+                            {currentLang === 'hi' ? 'सिंगल Word फ़ाइल (Default)' : 'Single Word File (Default)'}
+                          </option>
+                          <option value="auto-250mb">
+                            {currentLang === 'hi'
+                              ? 'Auto Word-Safe (हर 250 MB पर नया .docx पार्ट)'
+                              : 'Auto Word-Safe (Split every 250 MB for MS Word)'}
+                          </option>
+                          <option value="pages-250">
+                            {currentLang === 'hi' ? 'हर 250 पेज का अलग .docx' : 'Split every 250 pages (.docx parts)'}
+                          </option>
+                          <option value="pages-500">
+                            {currentLang === 'hi' ? 'हर 500 पेज का अलग .docx' : 'Split every 500 pages (.docx parts)'}
+                          </option>
+                          <option value="pages-1000">
+                            {currentLang === 'hi' ? 'हर 1,000 पेज का अलग .docx' : 'Split every 1,000 pages (.docx parts)'}
+                          </option>
+                        </select>
+                      </div>
+                    )}
+
+                    <div>
+                      <span className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                        {currentLang === 'hi'
+                          ? 'डिवाइस सेफ्टी और स्पीड मोड (10 GB+ रेडी)'
+                          : 'Device Safety & Speed Mode (10 GB+ Ready)'}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {([
+                          { id: 'auto', label: tx('Auto') },
+                          { id: 'cool', label: tx('Cool & Safe') },
+                          { id: 'balanced', label: tx('Balanced') },
+                          { id: 'turbo', label: tx('Turbo SSD') },
+                        ] as const).map((sm) => (
+                          <button
+                            key={sm.id}
+                            type="button"
+                            onClick={() => setWordSafetyMode(sm.id)}
+                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer whitespace-nowrap ${
+                              wordSafetyMode === sm.id
+                                ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/40'
+                                : 'bg-white dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {sm.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {wordConversionMode !== 'exact-visual' && (
+                    <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={wordAutoOcr}
+                        onChange={(e) => setWordAutoOcr(e.target.checked)}
+                        className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
+                      />
+                      <span>
+                        {currentLang === 'hi'
+                          ? 'स्कैन PDF के लिए Auto-OCR चलाएँ (धीमा — इमेज से टेक्स्ट निकालने के लिए, अधिकतम 40 MB)'
+                          : 'Auto-OCR Scanned Pages (Slower — extracts editable text from scans, up to 40 MB)'}
+                      </span>
+                    </label>
+                  )}
+
+                  {typeof window !== 'undefined' &&
+                    window.self === window.top &&
+                    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function' && (
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={
+                            wordDirectSavePref !== null
+                              ? wordDirectSavePref
+                              : Boolean(
+                                  files[0] &&
+                                    (files[0].size >= 150 * 1024 * 1024 ||
+                                      (wordConversionMode !== 'editable-layout' && files[0].size >= 40 * 1024 * 1024))
+                                )
+                          }
+                          onChange={(e) => setWordDirectSavePref(e.target.checked)}
+                          className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
+                        />
+                        <span>
+                          {currentLang === 'hi'
+                            ? 'सीधे डिस्क पर सेव करें (Direct-to-Disk — 10 GB+ PDF के लिए ज़ीरो ब्राउज़र कोटा)'
+                            : 'Save Directly to Disk (Direct-to-Disk — 0 MB browser quota for 10 GB+ PDFs)'}
+                        </span>
+                      </label>
+                    )}
                 </div>
               </div>
             )}

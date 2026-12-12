@@ -145,6 +145,13 @@ export async function pdfToWordDocx(
   return m.pdfToWordDocx(...args);
 }
 
+export async function pdfToWordUltraScale(
+  ...args: Parameters<typeof import('./processors/pdfEngine').pdfToWordUltraScale>
+): ReturnType<typeof import('./processors/pdfEngine').pdfToWordUltraScale> {
+  const m = await import('./processors/pdfEngine');
+  return m.pdfToWordUltraScale(...args);
+}
+
 export async function generateQrCodeCanvas(
   ...args: Parameters<typeof import('./processors/codeCreatorEngine').generateQrCodeCanvas>
 ): ReturnType<typeof import('./processors/codeCreatorEngine').generateQrCodeCanvas> {
