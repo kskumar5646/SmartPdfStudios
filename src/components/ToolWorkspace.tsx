@@ -1437,10 +1437,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     pageNumber = 1
   ): Promise<string | undefined> => {
     try {
-      const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-      const deviceMem = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined;
-      const isMobileOrLowRam = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (typeof deviceMem === 'number' && deviceMem <= 4);
-      const maxPreviewBytes = (isMobileOrLowRam ? 35 : 85) * 1024 * 1024;
+      // Cap preview thumbnail decode at 35 MB across ALL devices (Mobile, Tablet, Laptop & Desktop)
+      // so heavy PDFs never stall the main thread at 99% just to paint a small thumbnail.
+      const maxPreviewBytes = 35 * 1024 * 1024;
       if (!pdfBlob || pdfBlob.size === 0 || pdfBlob.size > maxPreviewBytes) {
         return undefined;
       }
@@ -2760,7 +2759,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         });
 
         const blob = mergedResult.blob || uint8ArrayToBlob(mergedResult.bytes);
-        if (!blob || blob.size < 64) {
+        const effectiveOutputBytes = mergedResult.totalOutputBytes || blob?.size || 0;
+        if ((!mergedResult.savedDirectlyToDisk && (!blob || blob.size < 64)) || effectiveOutputBytes < 64) {
           throw new Error('Merged PDF output was empty. Please retry.');
         }
         const url = createTrackedBlobUrl(blob);
@@ -2783,7 +2783,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               : cleanOutName,
           previewUrl,
           originalSize: totalOriginalSize,
-          resultSize: mergedResult.totalOutputBytes ?? blob.size,
+          resultSize: effectiveOutputBytes,
+          savedDirectlyToDisk: Boolean(mergedResult.savedDirectlyToDisk),
         });
         return;
       }
@@ -2858,7 +2859,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 ? pickedDirectFileHandle.name
                 : `${cleanOutName || `compressed_${baseName}`}.pdf`,
             originalSize: res.originalSize,
-            resultSize: blob.size,
+            resultSize: blob.size || res.compressedSize,
+            savedDirectlyToDisk: Boolean(res.savedDirectlyToDisk),
           });
           return;
         }
@@ -2984,6 +2986,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           previewUrl,
           originalSize: files[0].size,
           resultSize: res.totalOutputBytes ?? res.blob.size,
+          savedDirectlyToDisk: Boolean(res.savedDirectlyToDisk),
+          savedDirectlyToFolder: Boolean(res.savedDirectlyToFolder),
         });
         return;
       }
@@ -3755,6 +3759,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             previewUrl,
             originalSize: totalImgInputBytes,
             resultSize: ultraRes.totalOutputBytes ?? blob.size,
+            savedDirectlyToDisk: Boolean(ultraRes.savedDirectlyToDisk),
           });
           return;
         }
@@ -4045,6 +4050,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             previewUrl,
             originalSize: files[0].size,
             resultSize: ultraWordRes.totalOutputBytes ?? ultraWordRes.blob.size,
+            savedDirectlyToDisk: Boolean(ultraWordRes.savedDirectlyToDisk),
           });
           return;
         }
@@ -6610,6 +6616,17 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     if (!processingState.resultUrl || !processingState.resultFileName) return;
     const safeName = sanitizeDownloadFilename(processingState.resultFileName);
     const resultUrl = processingState.resultUrl;
+
+    if (processingState.savedDirectlyToDisk && !processingState.savedDirectlyToFolder) {
+      const tracked = getTrackedBlobByUrl(resultUrl);
+      if (!tracked || tracked.size === 0) {
+        setDownloadFeedback({
+          kind: 'ok',
+          text: tx('Already saved directly to your chosen disk location ✓'),
+        });
+        return;
+      }
+    }
 
     setDownloadFeedback(null);
     setDownloadProgressPct(1);
@@ -22796,52 +22813,82 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       </div>
                     )}
 
-                    <div className="mt-2">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-500 text-white text-[11px] font-bold">
                         <Check className="w-3 h-3" />
                         <span>{t.ws.readyBadge}</span>
                       </span>
+                      {(processingState.savedDirectlyToFolder || processingState.savedDirectlyToDisk) && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-teal-600 text-white text-[11px] font-bold">
+                          <Check className="w-3 h-3" />
+                          <span>
+                            {processingState.savedDirectlyToFolder
+                              ? tx('Saved Directly to Folder')
+                              : tx('Saved Directly to Disk')}
+                          </span>
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
 
                 {/* Right Stacked Action Buttons matching mockup */}
                 <div className="flex flex-wrap sm:flex-nowrap sm:flex-col gap-2.5 w-full sm:w-48 shrink-0">
-                  {processingState.resultUrl && (
-                    <button
-                      type="button"
-                      disabled={downloadProgressPct !== null}
-                      onClick={() => {
-                        void handleDownload();
-                      }}
-                      className="flex-1 min-w-[135px] sm:min-w-0 sm:w-full py-2.5 px-4 rounded-lg text-white font-bold text-sm shadow-xs flex items-center justify-center gap-2 transition active:scale-98 cursor-pointer disabled:opacity-75 bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] dark:border dark:border-blue-400/35 text-center"
-                    >
-                      {downloadProgressPct !== null ? (
-                        <>
-                          <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                          <span className="truncate">
-                            {downloadProgressLabel
-                              ? downloadProgressLabel
-                              : downloadProgressPct > 1
-                                ? `${tx('Downloading')} ${downloadProgressPct}%`
-                                : tx('Starting download...')}
-                          </span>
-                        </>
-                      ) : processingState.resultFileName?.toLowerCase().endsWith('.zip') ? (
-                        <>
-                          <Archive className="w-4 h-4 shrink-0" />
-                          <span className="truncate">
-                            {tx('Download ZIP')} {files.length > 1 ? `(${files.length})` : ''}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <Download className="w-4 h-4 shrink-0" />
-                          <span className="truncate">{t.download}</span>
-                        </>
-                      )}
-                    </button>
-                  )}
+                  {(() => {
+                    const directDiskOnlyLocked =
+                      Boolean(processingState.savedDirectlyToDisk) &&
+                      !processingState.savedDirectlyToFolder &&
+                      (!processingState.resultUrl || (getTrackedBlobByUrl(processingState.resultUrl)?.size ?? 0) === 0);
+                    if (directDiskOnlyLocked) {
+                      return (
+                        <div className="flex-1 min-w-[135px] sm:min-w-0 sm:w-full py-2.5 px-3 rounded-lg bg-emerald-600 text-white font-bold text-xs flex items-center justify-center gap-1.5 text-center shadow-xs">
+                          <Check className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{tx('Saved to Disk ✓')}</span>
+                        </div>
+                      );
+                    }
+                    if (!processingState.resultUrl) return null;
+                    return (
+                      <button
+                        type="button"
+                        disabled={downloadProgressPct !== null}
+                        onClick={() => {
+                          void handleDownload();
+                        }}
+                        className="flex-1 min-w-[135px] sm:min-w-0 sm:w-full py-2.5 px-4 rounded-lg text-white font-bold text-sm shadow-xs flex items-center justify-center gap-2 transition active:scale-98 cursor-pointer disabled:opacity-75 bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] dark:border dark:border-blue-400/35 text-center"
+                      >
+                        {downloadProgressPct !== null ? (
+                          <>
+                            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                            <span className="truncate">
+                              {downloadProgressLabel
+                                ? downloadProgressLabel
+                                : downloadProgressPct > 1
+                                  ? `${tx('Downloading')} ${downloadProgressPct}%`
+                                  : tx('Starting download...')}
+                            </span>
+                          </>
+                        ) : processingState.savedDirectlyToDisk && !processingState.savedDirectlyToFolder ? (
+                          <>
+                            <Download className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{tx('Download Copy')}</span>
+                          </>
+                        ) : processingState.resultFileName?.toLowerCase().endsWith('.zip') ? (
+                          <>
+                            <Archive className="w-4 h-4 shrink-0" />
+                            <span className="truncate">
+                              {tx('Download ZIP')} {files.length > 1 ? `(${files.length})` : ''}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{t.download}</span>
+                          </>
+                        )}
+                      </button>
+                    );
+                  })()}
                   {downloadFeedback && (
                     <div
                       className={`w-full text-[11px] font-semibold text-center px-2 py-1 rounded-md ${

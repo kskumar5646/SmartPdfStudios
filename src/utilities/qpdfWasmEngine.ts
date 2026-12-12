@@ -6,9 +6,9 @@ export const PROCESSING_CANCELLED_TOKEN = '__PROCESSING_CANCELLED__';
 // Capping WASM dynamically (38 MB on mobile phones / low-RAM devices, 85 MB on desktop)
 // prevents "Aw, Snap!" renderer crashes on Android/iOS Chrome while larger files seamlessly
 // route to our Zero-Heap Streaming Blob workers & 64 KB PDF.js Range-Transport engines!
-const MAX_QPDF_WASM_DESKTOP_BYTES = 85 * 1024 * 1024;
-const MAX_QPDF_WASM_MOBILE_BYTES = 38 * 1024 * 1024;
-const QPDF_TASK_TIMEOUT_MS = 240_000;
+const MAX_QPDF_WASM_DESKTOP_BYTES = 48 * 1024 * 1024;
+const MAX_QPDF_WASM_MOBILE_BYTES = 32 * 1024 * 1024;
+const QPDF_TASK_TIMEOUT_MS = 45_000;
 
 let activeRunner: QpdfRunner | null = null;
 let runnerInitPromise: Promise<QpdfRunner> | null = null;

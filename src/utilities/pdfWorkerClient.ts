@@ -2,7 +2,10 @@ import {
   cancelActiveQpdfTasks,
   PROCESSING_CANCELLED_TOKEN,
 } from './qpdfWasmEngine';
-import { terminateAllIsolatedHeavyWorkers } from './processors/heavyEngines/workerRegistry';
+import {
+  detachWorkerResultToMainThread,
+  terminateAllIsolatedHeavyWorkers,
+} from './processors/heavyEngines/workerRegistry';
 import type {
   HeavyPdfWorkerJob,
   HeavyPdfWorkerResponse,
@@ -108,27 +111,17 @@ export async function runInHeavyPdfWorker<TResult>(
 
       cleanupListeners();
       if (msg.type === 'success') {
-        // Materialize & verify Worker-created Blob handle on main thread BEFORE terminating worker
+        // Fully detach Worker-created Blob to Main Thread ownership BEFORE releasing worker
         const resultData = msg.data as TResult;
-        const returnedBlob =
-          resultData instanceof Blob
-            ? resultData
-            : resultData && typeof resultData === 'object' && 'blob' in resultData && (resultData as { blob?: unknown }).blob instanceof Blob
-              ? ((resultData as { blob: Blob }).blob)
-              : null;
-        if (returnedBlob && returnedBlob.size > 0) {
-          void returnedBlob
-            .slice(0, Math.min(16, returnedBlob.size))
-            .arrayBuffer()
-            .catch(() => {})
-            .finally(() => {
-              resolve(resultData);
-              setTimeout(maybeReleaseWorker, 1500);
-            });
-        } else {
-          resolve(resultData);
-          setTimeout(maybeReleaseWorker, 1500);
-        }
+        void detachWorkerResultToMainThread(resultData)
+          .then((safeResult) => {
+            resolve(safeResult);
+            maybeReleaseWorker();
+          })
+          .catch(() => {
+            resolve(resultData);
+            setTimeout(maybeReleaseWorker, 2000);
+          });
       } else {
         maybeReleaseWorker();
         reject(new Error(msg.error || 'Background worker failed.'));

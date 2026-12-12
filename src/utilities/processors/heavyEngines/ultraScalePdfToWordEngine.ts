@@ -562,7 +562,9 @@ type RenderSurface = HTMLCanvasElement | OffscreenCanvas;
 
 class TurboCanvasPool {
   private pool: RenderSurface[] = [];
+  private htmlPool: HTMLCanvasElement[] = [];
   private readonly supportsOffscreen: boolean;
+  public preferHtmlCanvas = false;
 
   constructor() {
     this.supportsOffscreen =
@@ -571,6 +573,9 @@ class TurboCanvasPool {
   }
 
   acquire(w: number, h: number): RenderSurface {
+    if (this.preferHtmlCanvas && typeof document !== 'undefined') {
+      return this.acquireHtmlCanvas(w, h);
+    }
     const surface = this.pool.pop();
     if (surface) {
       if (surface.width !== w) surface.width = w;
@@ -580,6 +585,16 @@ class TurboCanvasPool {
     if (this.supportsOffscreen) {
       return new OffscreenCanvas(w, h);
     }
+    return this.acquireHtmlCanvas(w, h);
+  }
+
+  acquireHtmlCanvas(w: number, h: number): HTMLCanvasElement {
+    const existing = this.htmlPool.pop();
+    if (existing) {
+      if (existing.width !== w) existing.width = w;
+      if (existing.height !== h) existing.height = h;
+      return existing;
+    }
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
@@ -587,10 +602,16 @@ class TurboCanvasPool {
   }
 
   release(surface: RenderSurface): void {
+    if (typeof HTMLCanvasElement !== 'undefined' && surface instanceof HTMLCanvasElement) {
+      if (this.htmlPool.length < 6) {
+        this.htmlPool.push(surface);
+      } else {
+        releaseCanvas(surface);
+      }
+      return;
+    }
     if (this.pool.length < 6) {
       this.pool.push(surface);
-    } else if (typeof HTMLCanvasElement !== 'undefined' && surface instanceof HTMLCanvasElement) {
-      releaseCanvas(surface);
     } else {
       surface.width = 0;
       surface.height = 0;
@@ -606,6 +627,9 @@ class TurboCanvasPool {
         s.width = 0;
         s.height = 0;
       }
+    }
+    while (this.htmlPool.length > 0) {
+      releaseCanvas(this.htmlPool.pop()!);
     }
   }
 }
@@ -786,26 +810,47 @@ async function extractSinglePdfJsPageFast(
       const vp = page.getViewport({ scale: safeScale });
       const cw = Math.max(1, Math.round(vp.width));
       const ch = Math.max(1, Math.round(vp.height));
+
+      const renderToSurface = async (surf: RenderSurface): Promise<Uint8Array | null> => {
+        const ctx = surf.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+        if (!ctx) return null;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+        await page.render({ canvasContext: ctx as CanvasRenderingContext2D, viewport: vp }).promise;
+        return encodeSurfaceToJpegBytes(surf, opts.snapQuality);
+      };
+
       const surface = canvasPool.acquire(cw, ch);
+      let encoded: Uint8Array | null = null;
+      const wasOffscreen = typeof OffscreenCanvas !== 'undefined' && surface instanceof OffscreenCanvas;
       try {
-        const ctx = surface.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
-        if (ctx) {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, cw, ch);
-          await page.render({ canvasContext: ctx as CanvasRenderingContext2D, viewport: vp }).promise;
-          jpgWidth = cw;
-          jpgHeight = ch;
-          const encoded = await encodeSurfaceToJpegBytes(surface, opts.snapQuality);
-          if (encoded && encoded.byteLength > 0) {
-            if (opts.captureDataUrl) {
-              dataUrl = bytesToJpegDataUrl(encoded);
-            } else {
-              jpgBytes = encoded;
-            }
+        encoded = await renderToSurface(surface);
+      } catch {
+        // OffscreenCanvas render/encode can fail in pdfjs-dist v3 on certain desktop/mobile GPUs & fonts.
+        // Fall back to standard HTMLCanvasElement immediately so pages never silently turn blank!
+        if (wasOffscreen && typeof document !== 'undefined') {
+          canvasPool.preferHtmlCanvas = true;
+          const fallbackCanvas = canvasPool.acquireHtmlCanvas(cw, ch);
+          try {
+            encoded = await renderToSurface(fallbackCanvas);
+          } catch {
+            encoded = null;
+          } finally {
+            canvasPool.release(fallbackCanvas);
           }
         }
       } finally {
         canvasPool.release(surface);
+      }
+
+      if (encoded && encoded.byteLength > 0) {
+        jpgWidth = cw;
+        jpgHeight = ch;
+        if (opts.captureDataUrl) {
+          dataUrl = bytesToJpegDataUrl(encoded);
+        } else {
+          jpgBytes = encoded;
+        }
       }
     }
 
@@ -1141,8 +1186,8 @@ ${this.mediaRels.map((m) => `  <Relationship Id="${m.id}" Type="http://schemas.o
     );
     return {
       blob,
-      totalOutputBytes: blob.size || this.estimatedBytes,
-      savedDirectlyToDisk: this.hasDirectFileHandle,
+      totalOutputBytes: blob.size || this.zipBuilder.byteCursor || this.estimatedBytes,
+      savedDirectlyToDisk: this.zipBuilder.savedToDirectFile,
     };
   }
 
@@ -1348,6 +1393,7 @@ export async function runUltraScalePdfToWordEngine(
         let directJpegHits = 0;
         let directJpegMisses = 0;
         let poolStarted = false;
+        let poolInitPromise: Promise<void> | null = null;
 
         // Sliding window of in-order promises
         const inFlight: Array<Promise<ExtractedPageData>> = [];
@@ -1371,10 +1417,15 @@ export async function runUltraScalePdfToWordEngine(
               directJpegMisses++;
             }
 
-            if (!poolStarted) {
-              poolStarted = true;
+            if (!poolInitPromise) {
               const idealWorkers = targetPages.length >= 12 ? workerCount : 1;
-              await ensureDirectPool(idealWorkers);
+              poolInitPromise = ensureDirectPool(idealWorkers).then(() => {
+                poolStarted = true;
+              });
+            }
+            await poolInitPromise;
+            if (openedPool.length === 0) {
+              throw new Error('Failed to initialize PDF worker pool.');
             }
             const lane = openedPool[idx % openedPool.length];
             return extractSinglePdfJsPageFast(lane.pdf, pNum, pNum, canvasPool, extractOpts);
@@ -1802,8 +1853,8 @@ export async function runUltraScalePdfToWordEngine(
           totalPagesConverted: totalPagesWritten,
           partsCount: partIndex,
           isZipArchive: true,
-          savedDirectlyToDisk: Boolean(options?.directFileHandle),
-          totalOutputBytes: zipBlob.size,
+          savedDirectlyToDisk: masterZip!.savedToDirectFile,
+          totalOutputBytes: zipBlob.size || masterZip!.byteCursor,
           deviceProfileLabel: profile.shortBadge,
         };
       }

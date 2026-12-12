@@ -71,6 +71,8 @@ export interface ProcessingState {
   originalSize?: number;
   extractedText?: string;
   previewUrl?: string;
+  savedDirectlyToDisk?: boolean;
+  savedDirectlyToFolder?: boolean;
 }
 
 export type SitePageId =

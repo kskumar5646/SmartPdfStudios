@@ -267,8 +267,8 @@ function createMozJpegPageEncoderSession(maxWorkers?: number, prewarmAll = false
         ? 3
         : 2
       : isTightRam
-      ? 4
-      : Math.min(12, Math.max(4, hwCores))
+      ? 3
+      : Math.min(6, Math.max(3, Math.floor(hwCores * 0.5)))
     : isTightRam
     ? 2
     : isMobileUa
@@ -736,8 +736,8 @@ function createFastDiskImageWorkerSession(): DiskSliceCompressEncoderSession & {
       ? 3
       : Math.min(4, Math.max(3, Math.floor(hwCores * 0.5)))
     : typeof deviceMem === 'number' && deviceMem <= 4
-    ? 4
-    : Math.min(8, Math.max(4, hwCores));
+    ? 3
+    : Math.min(6, Math.max(3, Math.floor(hwCores * 0.5)));
 
   interface FastWorkerSlot {
     worker: Worker;

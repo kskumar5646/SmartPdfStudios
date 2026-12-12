@@ -1267,15 +1267,17 @@ export async function runUltraScaleImagesToPdfEngine(
       await writeImagesPdfXRefAuto64(writer, offsets, nextObjId);
 
       options?.onProgress?.(99, 'Finalizing PDF...');
+      const expectedTotalBytes = writer.byteCursor;
       const blob = await writer.finish('application/pdf');
+      const savedDirectly = writer.savedToDirectFile;
       activeWriter = null;
 
       return {
         blob,
         totalPages: totalPagesWritten,
         skippedCount,
-        savedDirectlyToDisk: Boolean(options?.directFileHandle),
-        totalOutputBytes: blob.size,
+        savedDirectlyToDisk: savedDirectly,
+        totalOutputBytes: blob.size || expectedTotalBytes,
         deviceProfileLabel: profile.label,
       };
     } catch (innerErr) {

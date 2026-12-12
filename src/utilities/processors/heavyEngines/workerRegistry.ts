@@ -1,4 +1,9 @@
 import { PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import {
+  OpfsDiskStreamWriter,
+  rehydrateWorkerOpfsResult,
+  type WorkerOpfsDescriptorMeta,
+} from './opfsDiskStreamWriter';
 
 export interface IsolatedWorkerProgressMsg {
   id: string;
@@ -32,6 +37,89 @@ export function isIsolatedWorkerAvailable(): boolean {
   return typeof window !== 'undefined' && typeof Worker !== 'undefined';
 }
 
+function getSafeMainThreadRamCopyLimit(): number {
+  try {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+    const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+    const devMem =
+      typeof navigator !== 'undefined' ? (navigator as unknown as { deviceMemory?: number }).deviceMemory : undefined;
+    if (isMobile || (typeof devMem === 'number' && devMem <= 4)) {
+      return 64 * 1024 * 1024;
+    }
+    return 160 * 1024 * 1024;
+  } catch {
+    return 64 * 1024 * 1024;
+  }
+}
+
+/**
+ * Transfers ownership of a Worker-returned Blob cleanly to the Main Thread BEFORE the Worker
+ * is terminated, preventing ERR_FILE_NOT_FOUND / 0-byte downloads on Chrome/Edge/Android/Safari.
+ * - If OPFS segment metadata (`opfsMeta`) is present, rehydrates main-thread OPFS handles in 0 RAM.
+ * - For normal Blobs <= 64 MB (mobile) / 160 MB (desktop), copies into a fresh main-thread Blob.
+ * - For larger non-OPFS Blobs, streams in 8 MB chunks through OpfsDiskStreamWriter (bounded RAM).
+ */
+export async function detachWorkerBlobToMainThread(
+  blob: Blob,
+  opfsMeta?: WorkerOpfsDescriptorMeta | null
+): Promise<Blob> {
+  if (!blob || blob.size === 0) return blob;
+  const mimeType = blob.type || opfsMeta?.mimeType || 'application/octet-stream';
+
+  if (opfsMeta && opfsMeta.allOpfs && opfsMeta.opfsSegments.length > 0) {
+    try {
+      const rehydrated = await rehydrateWorkerOpfsResult(blob, opfsMeta);
+      if (rehydrated && rehydrated.size > 0) {
+        return rehydrated;
+      }
+    } catch {
+      // Fall through to stream copy below
+    }
+  }
+
+  const ramCap = getSafeMainThreadRamCopyLimit();
+  if (blob.size <= ramCap) {
+    try {
+      const ab = await blob.arrayBuffer();
+      if (ab.byteLength > 0) {
+        return new Blob([ab], { type: mimeType });
+      }
+    } catch {
+      return blob;
+    }
+  }
+
+  // Stream large worker Blobs through main-thread OpfsDiskStreamWriter so terminating the worker
+  // can never invalidate backing storage while keeping peak RAM under ~8 MB.
+  const writer = new OpfsDiskStreamWriter({
+    expectedBytes: blob.size,
+    allowZeroCopyFallback: true,
+    useSyncWorker: false,
+  });
+  try {
+    await writer.writeBlob(blob);
+    return await writer.finish(mimeType);
+  } catch {
+    await writer.abort().catch(() => {});
+    return blob;
+  }
+}
+
+export async function detachWorkerResultToMainThread<TResult>(resultData: TResult): Promise<TResult> {
+  if (!resultData) return resultData;
+  if (resultData instanceof Blob) {
+    return (await detachWorkerBlobToMainThread(resultData)) as unknown as TResult;
+  }
+  if (typeof resultData === 'object' && 'blob' in resultData) {
+    const obj = resultData as { blob?: unknown; opfsMeta?: WorkerOpfsDescriptorMeta | null };
+    if (obj.blob instanceof Blob && obj.blob.size > 0) {
+      const detached = await detachWorkerBlobToMainThread(obj.blob, obj.opfsMeta);
+      return { ...resultData, blob: detached };
+    }
+  }
+  return resultData;
+}
+
 /**
  * Immediately terminates EVERY active isolated heavy PDF worker (Merge, Compress, Split, Security, Watermark)
  * and frees 100% of their V8 heap memory back to the browser.
@@ -62,7 +150,8 @@ export function terminateAllIsolatedHeavyWorkers(): void {
 
 /**
  * Runs a heavy PDF job inside its own dedicated, isolated Web Worker.
- * Always terminates the worker immediately upon completion or failure so 0 bytes of V8 heap leak between tools.
+ * Always detaches output Blobs to Main Thread ownership BEFORE terminating the worker
+ * so 0 bytes of V8 heap leak and output Blobs stay permanently readable on all devices.
  */
 export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResult>(
   createWorker: () => Worker,
@@ -112,28 +201,17 @@ export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResul
       }
 
       if (msg.type === 'success') {
-        // Materialize & verify Worker-created Blob handle on main thread BEFORE terminating worker
         detachWorker();
         const resultData = msg.data as TResult;
-        const returnedBlob =
-          resultData instanceof Blob
-            ? resultData
-            : resultData && typeof resultData === 'object' && 'blob' in resultData && (resultData as { blob?: unknown }).blob instanceof Blob
-              ? ((resultData as { blob: Blob }).blob)
-              : null;
-        if (returnedBlob && returnedBlob.size > 0) {
-          void returnedBlob
-            .slice(0, Math.min(16, returnedBlob.size))
-            .arrayBuffer()
-            .catch(() => {})
-            .finally(() => {
-              resolve(resultData);
-              setTimeout(terminateWorkerNow, 1500);
-            });
-        } else {
-          resolve(resultData);
-          setTimeout(terminateWorkerNow, 1500);
-        }
+        void detachWorkerResultToMainThread(resultData)
+          .then((safeResult) => {
+            resolve(safeResult);
+            terminateWorkerNow();
+          })
+          .catch(() => {
+            resolve(resultData);
+            setTimeout(terminateWorkerNow, 2000);
+          });
       } else {
         cleanupAndTerminate();
         reject(new Error(msg.error || 'Isolated heavy PDF worker failed.'));

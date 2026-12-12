@@ -909,7 +909,8 @@ async function tryDownloadViaServiceWorker(
       fetch('/__sps_sw_ping__', { cache: 'no-store' }).catch(() => {});
     }, 10_000);
 
-    // If SW fetch does not start within 3 seconds (e.g. strict WebView), abort SW path & fall back cleanly
+    // If SW fetch does not start within 1.5 seconds (e.g. strict WebView), abort SW path & fall back cleanly
+    // while the user-gesture activation token is still fresh!
     startGuardTimer = window.setTimeout(() => {
       if (!started && !settled) {
         settled = true;
@@ -922,7 +923,7 @@ async function tryDownloadViaServiceWorker(
         cleanup();
         resolve({ started: false, saved: false, bytesWritten: 0 });
       }
-    }, 3000);
+    }, 1500);
 
     // IMPORTANT: Never use `<a href="/__sps_download__/..." download>`!
     // If a browser/extension ever bypasses the SW, `<a download>` forces saving SPA `index.html` (1-2 KB)
@@ -971,6 +972,34 @@ export async function saveBlobReliably(
 
   const isMobile = isMobileOrTabletUa();
   const isTopLevel = isTopLevelBrowserWindow();
+  // Mobile browsers struggle when a single `blob:` download exceeds ~380 MB; route larger mobile
+  // files through the streaming Service Worker while Desktop/Laptop handles up to 1.5 GB directly.
+  const directBlobMaxBytes = (isMobile ? 380 : 1536) * 1024 * 1024;
+
+  // SYNCHRONOUS USER-GESTURE FAST PATH (0 awaits before `<a download>.click()`!):
+  // Preserves transient user-gesture activation on Safari, Firefox, Mobile Chrome & strict Desktop Chrome
+  // whenever we already hold a verified live non-OPFS `blob:` URL within the safe direct ceiling.
+  if (
+    options?.existingBlobUrl &&
+    options.existingBlobUrl.startsWith('blob:') &&
+    options?.preferDirectPicker !== true
+  ) {
+    const trackedSync = getTrackedBlobByUrl(options.existingBlobUrl);
+    if (trackedSync && trackedSync.size > 0 && trackedSync.size <= directBlobMaxBytes) {
+      const trackedDesc = getBlobStreamDescriptor(trackedSync);
+      const isNonOpfsLiveBlob = !trackedDesc || !trackedDesc.storedInBrowserOpfs;
+      const syncExpectedMime = inferDownloadMime(safeName, trackedDesc?.mimeType || trackedSync.type);
+      const mimeCompatible =
+        !syncExpectedMime ||
+        !trackedSync.type ||
+        trackedSync.type.toLowerCase() === syncExpectedMime.toLowerCase();
+      if (isNonOpfsLiveBlob && mimeCompatible) {
+        triggerAnchorDownload(options.existingBlobUrl, safeName, 0);
+        options?.onProgress?.(100, trackedSync.size, trackedSync.size);
+        return { saved: true, bytesWritten: trackedSync.size, method: 'blob-url' };
+      }
+    }
+  }
 
   const rawBlob = await getBlob();
   if (!rawBlob || rawBlob.size === 0) {
@@ -983,12 +1012,11 @@ export async function saveBlobReliably(
     desc && desc.segments.length > 0 && desc.segments.every((s) => s.kind === 'opfs')
   );
 
-  // Direct zero-copy `blob:` URL is PRIMARY for ALL files up to 1.5 GB (Desktop/Laptop) and 1 GB (Mobile/Tablet),
+  // Direct zero-copy `blob:` URL is PRIMARY for ALL files up to 1.5 GB (Desktop/Laptop) and 380 MB (Mobile/Tablet),
   // including disk-backed OPFS Files (which stream straight from disk with 0 JS heap copy!).
   // Because `blob:` URLs never hit HTTP or a Service Worker, they guarantee ONE instant download and are
   // 100% immune to iframe SW bypass, browser extensions, and SPA `_redirects` 1-2 KB HTML fallback files.
-  // Service Worker HTTP streaming is ONLY used on top-level windows for ultra-giant >1.5 GB / >1 GB files.
-  const directBlobMaxBytes = (isMobile ? 1024 : 1536) * 1024 * 1024;
+  // Service Worker HTTP streaming is used on top-level windows for ultra-giant >1.5 GB Desktop / >380 MB Mobile files.
   const shouldUseSwStreaming =
     isTopLevel &&
     options?.preferDirectPicker !== true &&

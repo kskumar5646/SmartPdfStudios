@@ -470,15 +470,20 @@ export async function checkBrowserStorageForOpfsSplit(
     const usage = typeof est.usage === 'number' ? est.usage : 0;
     if (quota <= 0) return;
     const available = Math.max(0, quota - usage);
-    // Require estimated output + 96 MB safety headroom so mobile storage never fills mid-write
-    const required = estimatedNeededBytes + 96 * 1024 * 1024;
-    if (available < required) {
+    // On Mobile Chrome/WebView, storage.estimate() often reports an artificially small initial quota
+    // before expanding dynamically, and OpfsDiskStreamWriter has lossless quota fallback.
+    // Only hard-block when storage is critically low (< 32 MB) or clearly exceeds the total quota.
+    const criticallyLow = available < 32 * 1024 * 1024;
+    const clearlyImpossible = isMobileOrLowRam
+      ? estimatedNeededBytes > quota * 0.98
+      : available < estimatedNeededBytes + 64 * 1024 * 1024;
+    if (criticallyLow || clearlyImpossible) {
       const availGb = (available / (1024 * 1024 * 1024)).toFixed(2);
-      const reqGb = (required / (1024 * 1024 * 1024)).toFixed(2);
+      const reqGb = ((estimatedNeededBytes + 64 * 1024 * 1024) / (1024 * 1024 * 1024)).toFixed(2);
       throw new Error(
         isMobileOrLowRam
-          ? `Not enough free browser storage (${availGb} GB free, ~${reqGb} GB needed for this split output). Free up storage space or split a smaller page range at a time.`
-          : `Not enough free browser storage (${availGb} GB free, ~${reqGb} GB needed). Enable Direct-to-Disk / Direct-to-Folder saving or split a smaller range.`
+          ? `Not enough free browser storage (${availGb} GB free, ~${reqGb} GB needed for this output). Free up storage space or process a smaller page range at a time.`
+          : `Not enough free browser storage (${availGb} GB free, ~${reqGb} GB needed). Enable Direct-to-Disk / Direct-to-Folder saving or process a smaller range.`
       );
     }
   } catch (err) {
@@ -1450,6 +1455,7 @@ async function buildUltraScalePdfPart(
     directFileHandle?: FileSystemFileHandle;
     trackCrc32?: boolean;
     onProgress?: (phase: 'scan' | 'write', done: number, total: number) => void;
+    onWriterFinished?: (meta: { savedToDirectFile: boolean; totalBytes: number }) => void;
   }
 ): Promise<Blob> {
   const { pageObjNums, inheritIndices, inheritedPool } = resolved;
@@ -1761,7 +1767,13 @@ async function buildUltraScalePdfPart(
 
     // 6. Auto-Select Classic ASCII XRef OR 64-Bit PDF 1.5+ XRef Stream (>9.31 GB or >=1.5M objs)
     await writePdfXRefAuto64(writer, offsets, nextObjId);
-    return await writer.finish('application/pdf');
+    const totalBytes = writer.byteCursor;
+    const finishedBlob = await writer.finish('application/pdf');
+    options?.onWriterFinished?.({
+      savedToDirectFile: writer.savedToDirectFile,
+      totalBytes: finishedBlob.size || totalBytes,
+    });
+    return finishedBlob;
   } catch (err) {
     await writer.abort();
     throw err;
@@ -1925,8 +1937,12 @@ export async function runUltraScaleSplitEngine(
         );
       });
 
+      let partWriterMeta = { savedToDirectFile: false, totalBytes: 0 };
       const blob = await buildUltraScalePdfPart(doc, resolved, totalPages, profile, {
         directFileHandle: options.directFileHandle,
+        onWriterFinished: (meta) => {
+          partWriterMeta = meta;
+        },
         onProgress: (phase, done, total) => {
           if (phase === 'scan') {
             const pct = Math.min(64, 35 + Math.round((done / Math.max(1, total)) * 29));
@@ -1951,8 +1967,8 @@ export async function runUltraScaleSplitEngine(
         outputCount: 1,
         totalPagesExtracted: resolved.pageObjNums.length,
         ext: 'pdf',
-        savedDirectlyToDisk: Boolean(options.directFileHandle),
-        totalOutputBytes: blob.size,
+        savedDirectlyToDisk: partWriterMeta.savedToDirectFile,
+        totalOutputBytes: blob.size || partWriterMeta.totalBytes,
         deviceProfileLabel: profile.label,
       };
     }
@@ -2139,8 +2155,12 @@ export async function runUltraScaleSplitEngine(
         const fileHandle = await options.directDirectoryHandle.getFileHandle(part.name, {
           create: true,
         });
+        let folderPartBytes = 0;
         const partBlob = await buildUltraScalePdfPart(doc, resolved, totalPages, profile, {
           directFileHandle: fileHandle,
+          onWriterFinished: (meta) => {
+            folderPartBytes = meta.totalBytes;
+          },
           onProgress: (phase, done, total) => {
             const frac = phase === 'scan' ? (done / Math.max(1, total)) * 0.4 : 0.4 + (done / Math.max(1, total)) * 0.6;
             const subPct = Math.min(98, partBasePct + Math.round(frac * partSpanPct));
@@ -2152,7 +2172,7 @@ export async function runUltraScaleSplitEngine(
         });
         savedFileNames.push(part.name);
         totalPagesExtracted += resolved.pageObjNums.length;
-        totalBytesWritten += partBlob.size;
+        totalBytesWritten += partBlob.size || folderPartBytes;
         await yieldIfNeeded();
       }
 
@@ -2243,6 +2263,8 @@ export async function runUltraScaleSplitEngine(
 
       options.onProgress?.(98, `${profile.shortBadge} · Finalizing ZIP64 archive...`);
       const zipBlob = await zipBuilder.finish('application/zip');
+      const zipSavedDirectly = zipBuilder.savedToDirectFile;
+      const zipTotalBytes = zipBlob.size || zipBuilder.byteCursor;
       activeZipBuilder = null;
 
       return {
@@ -2251,8 +2273,8 @@ export async function runUltraScaleSplitEngine(
         outputCount: partsPlan.length,
         totalPagesExtracted,
         ext: 'zip',
-        savedDirectlyToDisk: Boolean(options.directFileHandle),
-        totalOutputBytes: zipBlob.size,
+        savedDirectlyToDisk: zipSavedDirectly,
+        totalOutputBytes: zipTotalBytes,
         deviceProfileLabel: profile.label,
       };
     } catch (zipErr) {

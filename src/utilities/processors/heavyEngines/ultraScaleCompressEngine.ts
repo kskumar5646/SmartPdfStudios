@@ -119,16 +119,16 @@ export function resolveUltraScaleHardwareProfile(): UltraScaleHardwareProfile {
     };
   }
 
-  const workers = Math.max(6, Math.min(12, cpuCores - 2));
-  const readAheadBytes = deviceRamGb >= 16 ? 48 * 1024 * 1024 : 32 * 1024 * 1024;
+  const workers = Math.max(4, Math.min(6, cpuCores - 2));
+  const readAheadBytes = deviceRamGb >= 16 ? 32 * 1024 * 1024 : 24 * 1024 * 1024;
   return {
     tier: 'high-spec-desktop',
     label: `Turbo Boost: ${workers}× Desktop (${deviceRamGb} GB+ · ${cpuCores} Cores)`,
     workers,
     readAheadBytes,
-    rawBlockBytes: 12 * 1024 * 1024,
-    maxInFlight: workers * 3,
-    maxPixelBudget: 4_500_000,
+    rawBlockBytes: 8 * 1024 * 1024,
+    maxInFlight: workers * 2,
+    maxPixelBudget: 4_200_000,
     thermalYieldEveryN: 0,
     thermalYieldMs: 0,
     deviceRamGb,
