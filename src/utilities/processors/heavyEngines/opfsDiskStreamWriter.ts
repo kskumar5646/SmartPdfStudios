@@ -1836,12 +1836,13 @@ export class OpfsDiskStreamWriter {
       if (this.inFlightDirectWrite) {
         const pending = this.inFlightDirectWrite;
         this.inFlightDirectWrite = null;
-        await withOpTimeout(pending, 30_000, 'Direct disk write flush');
+        await withOpTimeout(pending, 120_000, 'Direct disk write flush');
       }
       const dw = this.directWritable;
       const dh = this.directFileHandle;
       this.directWritable = null;
-      await withOpTimeout(dw.close(), 60_000, 'Direct disk file close');
+      // Windows Defender / Safe Browsing can scan large .crswap files during rename on close()
+      await withOpTimeout(dw.close(), 300_000, 'Direct disk file close');
       this.savedToDirectFile = true;
       this.closed = true;
       this.stageBuf = new Uint8Array(0);

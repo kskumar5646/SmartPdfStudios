@@ -2225,8 +2225,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     const syncStampPadDataUrl =
       hasStampedPad && stampCanvasRef.current ? stampCanvasRef.current.toDataURL('image/png') : undefined;
 
-    // Direct-to-Disk Save Picker (Compress by Part ONLY, Desktop Chrome/Edge top-level window):
-    // Must execute BEFORE any `await` so Chrome preserves transient user-gesture activation!
+    // Optional Direct-to-Disk Save Picker (OFF by default — Process First, Download After like iLovePDF/Smallpdf).
+    // Only opens before processing if the user explicitly opts in via the Direct-to-Disk toggle.
     let pickedDirectFileHandle: FileSystemFileHandle | undefined;
     const canShowDirectSavePicker =
       typeof window !== 'undefined' &&
@@ -2237,9 +2237,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       files.length === 1 &&
       (compressByPart || compressUltraScaleDirect) &&
       canShowDirectSavePicker &&
-      (compressDirectDiskSavePref !== null
-        ? compressDirectDiskSavePref
-        : files[0].size >= (compressUltraScaleDirect ? 250 * 1024 * 1024 : 500 * 1024 * 1024));
+      compressDirectDiskSavePref === true;
 
     if (shouldPromptDirectSave) {
       const cleanOutName = compressOutputFilename.trim().replace(/\.pdf$/i, '');
@@ -2273,11 +2271,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       window.self === window.top &&
       typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
     const isSplitSingleFile = splitMode === 'range';
-    const splitAutoDirect = files[0] ? files[0].size >= 200 * 1024 * 1024 : false;
     const shouldPromptSplitDirect =
       tool.id === 'split-pdf' &&
       files.length === 1 &&
-      (splitDirectSavePref !== null ? splitDirectSavePref : splitAutoDirect);
+      splitDirectSavePref === true;
 
     if (shouldPromptSplitDirect && isSplitSingleFile && canShowDirectSavePicker) {
       const base = files[0].name.replace(/\.pdf$/i, '');
@@ -2329,9 +2326,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       files.length >= 2 &&
       mergeSupportsUltraDirect &&
       canShowDirectSavePicker &&
-      (mergeDirectSavePref !== null
-        ? mergeDirectSavePref
-        : totalMergeInputBytes >= 200 * 1024 * 1024);
+      mergeDirectSavePref === true;
 
     if (shouldPromptMergeDirect) {
       const suggestedMergeName =
@@ -2365,9 +2360,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       tool.id === 'jpg-to-pdf' &&
       files.length > 0 &&
       canShowDirectSavePicker &&
-      (imgToPdfDirectSavePref !== null
-        ? imgToPdfDirectSavePref
-        : totalImgInputBytes >= 200 * 1024 * 1024 || files.length >= 500);
+      imgToPdfDirectSavePref === true;
 
     if (shouldPromptImgToPdfDirect) {
       const suggestedImgPdfName =
@@ -2398,10 +2391,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       tool.id === 'pdf-to-word' &&
       files.length > 0 &&
       canShowDirectSavePicker &&
-      (wordDirectSavePref !== null
-        ? wordDirectSavePref
-        : pdfToWordSizeBytes >= 150 * 1024 * 1024 ||
-          (wordConversionMode !== 'editable-layout' && pdfToWordSizeBytes >= 40 * 1024 * 1024));
+      wordDirectSavePref === true;
 
     if (shouldPromptWordDirect) {
       const wordBase = files[0].name.replace(/\.[^/.]+$/, '');
@@ -9506,8 +9496,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     !mergeAddDividerPages &&
                     !mergeAddPageNumbers &&
                     !mergeAddTocPage;
-                  const effectiveDirectMergeSave =
-                    mergeDirectSavePref !== null ? mergeDirectSavePref : totalMergeMb >= 200;
+                  const effectiveDirectMergeSave = mergeDirectSavePref === true;
 
                   return (
                     <div className="space-y-3">
@@ -10650,8 +10639,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 window.self === window.top &&
                 typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
               const directSupportedForMode = splitMode === 'range' ? canDirectFile : canDirectDir;
-              const effectiveDirectSave =
-                splitDirectSavePref !== null ? splitDirectSavePref : splitFileSizeMb >= 200;
+              const effectiveDirectSave = splitDirectSavePref === true;
 
               const everyPageOverLimit = splitMode === 'every-page' && rangeSummary.count > 2000;
               const estTargetParts =
@@ -12202,11 +12190,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           <label className="flex items-start gap-2 text-xs text-[#334155] dark:text-slate-300 cursor-pointer pt-0.5">
                             <input
                               type="checkbox"
-                              checked={
-                                imgToPdfDirectSavePref !== null
-                                  ? imgToPdfDirectSavePref
-                                  : files.length >= 500 || files.reduce((s, f) => s + f.size, 0) >= 200 * 1024 * 1024
-                              }
+                              checked={imgToPdfDirectSavePref === true}
                               onChange={(e) => setImgToPdfDirectSavePref(e.target.checked)}
                               className="mt-0.5 rounded border-slate-300 text-[#072a66] focus:ring-[#072a66]"
                             />
@@ -12643,10 +12627,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     typeof window !== 'undefined' &&
                     window.self === window.top &&
                     typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
-                  const isAutoLargeDirect =
-                    (files[0]?.size ?? 0) >= (compressUltraScaleDirect ? 250 * 1024 * 1024 : 500 * 1024 * 1024);
-                  const directDiskSaveOn =
-                    compressDirectDiskSavePref !== null ? compressDirectDiskSavePref : isAutoLargeDirect;
+                  const isAutoLargeDirect = false;
+                  const directDiskSaveOn = compressDirectDiskSavePref === true;
                   const navHw =
                     typeof navigator !== 'undefined'
                       ? (navigator as unknown as { deviceMemory?: number; hardwareConcurrency?: number })
@@ -14280,15 +14262,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 pt-0.5">
                         <input
                           type="checkbox"
-                          checked={
-                            wordDirectSavePref !== null
-                              ? wordDirectSavePref
-                              : Boolean(
-                                  files[0] &&
-                                    (files[0].size >= 150 * 1024 * 1024 ||
-                                      (wordConversionMode !== 'editable-layout' && files[0].size >= 40 * 1024 * 1024))
-                                )
-                          }
+                          checked={wordDirectSavePref === true}
                           onChange={(e) => setWordDirectSavePref(e.target.checked)}
                           className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
                         />
