@@ -953,43 +953,64 @@ class UltraImageWorkerPool {
     }
   }
 
+  private workerTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  private clearWorkerTimer(idx: number): void {
+    const t = this.workerTimers.get(idx);
+    if (t !== undefined) {
+      clearTimeout(t);
+      this.workerTimers.delete(idx);
+    }
+  }
+
+  private recoverStalledWorker(idx: number, w: Worker): void {
+    if (this.workers[idx] !== w) return;
+    this.clearWorkerTimer(idx);
+    const active = this.activeJobByWorker.get(idx);
+    this.activeJobByWorker.delete(idx);
+    if (active) {
+      const entry = this.pending.get(active.id);
+      this.pending.delete(active.id);
+      if (entry) {
+        const fallback: UltraImageWorkerResponse =
+          active.kind === 'calibrate'
+            ? { kind: 'calibrate', id: active.id, ok: false, sizes: [] }
+            : { kind: 'transcode', id: active.id, ok: false, skipped: true };
+        entry.resolve(fallback);
+      }
+    }
+    try {
+      w.terminate();
+    } catch {
+      // ignore
+    }
+    if (!this.disposed) {
+      this.spawnWorker(idx);
+      this.pump();
+    }
+  }
+
   private spawnWorker(idx: number): void {
     const w = new Worker(
       new URL('../../../workers/heavy/ultraScaleImageWorker.ts', import.meta.url),
       { type: 'module' }
     );
     w.onmessage = (ev: MessageEvent<UltraImageWorkerResponse>) => {
+      if (this.workers[idx] !== w) return;
+      this.clearWorkerTimer(idx);
       const reply = ev.data;
       this.activeJobByWorker.delete(idx);
       const entry = this.pending.get(reply.id);
       this.pending.delete(reply.id);
-      this.freeIdx.push(idx);
+      if (!this.freeIdx.includes(idx)) this.freeIdx.push(idx);
       this.pump();
       entry?.resolve(reply);
     };
     w.onerror = () => {
-      const active = this.activeJobByWorker.get(idx);
-      this.activeJobByWorker.delete(idx);
-      if (active) {
-        const entry = this.pending.get(active.id);
-        this.pending.delete(active.id);
-        if (entry) {
-          const fallback: UltraImageWorkerResponse =
-            active.kind === 'calibrate'
-              ? { kind: 'calibrate', id: active.id, ok: false, sizes: [] }
-              : { kind: 'transcode', id: active.id, ok: false, skipped: true };
-          entry.resolve(fallback);
-        }
-      }
-      try {
-        w.terminate();
-      } catch {
-        // ignore
-      }
-      if (!this.disposed) {
-        this.spawnWorker(idx);
-        this.pump();
-      }
+      this.recoverStalledWorker(idx, w);
+    };
+    w.onmessageerror = () => {
+      this.recoverStalledWorker(idx, w);
     };
     this.workers[idx] = w;
     if (!this.freeIdx.includes(idx)) {
@@ -1002,11 +1023,18 @@ class UltraImageWorkerPool {
     while (this.freeIdx.length > 0 && this.queue.length > 0) {
       const idx = this.freeIdx.pop()!;
       const task = this.queue.shift()!;
+      const w = this.workers[idx];
       this.pending.set(task.req.id, { resolve: task.resolve, reject: task.reject });
       this.activeJobByWorker.set(idx, { id: task.req.id, kind: task.req.kind });
+      this.clearWorkerTimer(idx);
+      const timer = setTimeout(() => {
+        this.recoverStalledWorker(idx, w);
+      }, 25_000);
+      this.workerTimers.set(idx, timer);
       try {
-        this.workers[idx].postMessage(task.req, task.transfers);
+        w.postMessage(task.req, task.transfers);
       } catch (err) {
+        this.clearWorkerTimer(idx);
         this.activeJobByWorker.delete(idx);
         this.pending.delete(task.req.id);
         this.freeIdx.push(idx);
@@ -1032,6 +1060,8 @@ class UltraImageWorkerPool {
   terminate(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const t of this.workerTimers.values()) clearTimeout(t);
+    this.workerTimers.clear();
     const cancelErr = new Error(PROCESSING_CANCELLED_TOKEN);
     for (const q of this.queue) q.reject(cancelErr);
     this.queue.length = 0;

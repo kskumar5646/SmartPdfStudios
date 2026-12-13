@@ -497,7 +497,7 @@ export async function watermarkPdfFileEngine(
           mainUnicodePng,
           subUnicodePng,
         }),
-        { transfer: transfers }
+        { transfer: transfers, onProgress, inactivityTimeoutMs: 60_000 }
       );
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;

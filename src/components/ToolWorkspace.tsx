@@ -1431,25 +1431,36 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     return parts.join(', ');
   };
 
-  // Helper: Render target page (default page 1) of a generated PDF Blob for instant workspace preview
+  // Helper: Render target page (default page 1) of a generated PDF Blob for instant workspace preview.
+  // Strictly guarded with a 4.5s timeout so a slow/complex thumbnail NEVER freezes a finished tool at 97%!
   const generatePdfThumbnailPreview = async (
     pdfBlob: Blob,
     pageNumber = 1
   ): Promise<string | undefined> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      // Cap preview thumbnail decode at 35 MB across ALL devices (Mobile, Tablet, Laptop & Desktop)
-      // so heavy PDFs never stall the main thread at 99% just to paint a small thumbnail.
-      const maxPreviewBytes = 35 * 1024 * 1024;
+      const isMobilePreview =
+        typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+      const maxPreviewBytes = (isMobilePreview ? 20 : 35) * 1024 * 1024;
       if (!pdfBlob || pdfBlob.size === 0 || pdfBlob.size > maxPreviewBytes) {
         return undefined;
       }
       const previewFile = new File([pdfBlob], 'preview.pdf', { type: 'application/pdf' });
-      const scale = pdfBlob.size > 20 * 1024 * 1024 ? 0.6 : 1.0;
+      const scale = pdfBlob.size > 15 * 1024 * 1024 ? 0.6 : 0.95;
       const safePage = Math.max(1, Math.floor(pageNumber || 1));
-      const res = await convertPdfToImage(previewFile, 'image/jpeg', safePage, { scale, quality: 0.8 });
-      return res.dataUrl;
+      const previewPromise = convertPdfToImage(previewFile, 'image/jpeg', safePage, {
+        scale,
+        quality: 0.78,
+        skipFallback: true,
+      }).then((r) => r.dataUrl);
+      const timeoutPromise = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 4_500);
+      });
+      return await Promise.race([previewPromise, timeoutPromise]);
     } catch {
       return undefined;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   };
 
@@ -2442,10 +2453,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
     try {
       // Clear stale OPFS temp outputs from earlier completed runs BEFORE starting a new job
-      // (awaited so cleanup never races with and deletes a newly created OPFS output file)
+      // (strictly bounded by a 3s guard so locked OPFS storage can never stall job startup at 12%)
       try {
         const opfsMod = await import('../utilities/processors/heavyEngines/opfsDiskStreamWriter');
-        await opfsMod.cleanupOldOpfsOutputs(0);
+        await Promise.race([
+          opfsMod.cleanupOldOpfsOutputs(0),
+          new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+        ]);
       } catch {
         // ignore OPFS cleanup errors in restricted environments
       }
@@ -2570,9 +2584,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           return;
         }
 
-        // Batch Multi-Image Compression (50+ files sequential queue -> single ZIP download)
-        const { default: JSZip } = await import('jszip');
-        const zip = new JSZip();
+        // Batch Multi-Image Compression (OPFS streaming ZIP for heavy batches, STORE-mode JSZip for small batches)
+        const batchInputBytes = files.reduce((acc, f) => acc + f.size, 0);
+        const useStreamingZip = batchInputBytes >= 15 * 1024 * 1024 || files.length >= 12;
         const usedZipNames = new Set<string>();
         let totalOriginalSize = 0;
 
@@ -2583,19 +2597,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           setTargetSizeInput(String(safeTargetKb));
         }
 
-        for (let i = 0; i < files.length; i++) {
-          const orig = files[i];
-          totalOriginalSize += orig.size;
-          const pct = Math.max(5, Math.round((i / files.length) * 88));
-          setProcessingState((prev) => ({
-            ...prev,
-            progress: pct,
-            stageMessage: `[${i + 1}/${files.length}] Compressing ${orig.name}...`,
-          }));
-
-          // Yield briefly between files so mobile/desktop browser UI stays responsive on 50+ batches
-          await new Promise((r) => setTimeout(r, 0));
-
+        const compressSingleBatchImage = async (orig: File): Promise<{ entryName: string; blob: Blob }> => {
           if (compressionMode === 'target-size') {
             const res = await compressImageToTargetSize(orig, safeTargetKb, imageFormat, maxDim, imgMatteColor, {
               sharpenBoost: imgSharpenBoost,
@@ -2606,24 +2608,68 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             });
             const ext = fmtExt(res.usedFormat);
             const entryName = buildUniqueZipEntryName(buildOutImgName(`compressed_${safeTargetKb}kb`, orig.name, ext), usedZipNames);
-            zip.file(entryName, res.blob);
-          } else {
-            const res = await compressImageFile(orig, quality, imageFormat, maxDim, imgMatteColor, {
-              sharpenBoost: imgSharpenBoost,
-              contentProfile: imgContentProfile,
-            });
-            const ext = fmtExt(imageFormat);
-            const entryName = buildUniqueZipEntryName(buildOutImgName('compressed', orig.name, ext), usedZipNames);
-            zip.file(entryName, res.blob);
+            return { entryName, blob: res.blob };
           }
-        }
+          const res = await compressImageFile(orig, quality, imageFormat, maxDim, imgMatteColor, {
+            sharpenBoost: imgSharpenBoost,
+            contentProfile: imgContentProfile,
+          });
+          const ext = fmtExt(imageFormat);
+          const entryName = buildUniqueZipEntryName(buildOutImgName('compressed', orig.name, ext), usedZipNames);
+          return { entryName, blob: res.blob };
+        };
 
-        setProcessingState((prev) => ({
-          ...prev,
-          progress: 94,
-          stageMessage: `Packaging ${files.length} compressed images into ZIP archive...`,
-        }));
-        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        let zipBlob: Blob;
+        if (useStreamingZip) {
+          const { OpfsStreamingZipBuilder } = await import('../utilities/processors/heavyEngines/opfsDiskStreamWriter');
+          const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: batchInputBytes });
+          try {
+            for (let i = 0; i < files.length; i++) {
+              const orig = files[i];
+              totalOriginalSize += orig.size;
+              const pct = Math.max(5, Math.round((i / files.length) * 88));
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: pct,
+                stageMessage: `[${i + 1}/${files.length}] Compressing ${orig.name}...`,
+              }));
+              await new Promise((r) => setTimeout(r, 0));
+              const { entryName, blob } = await compressSingleBatchImage(orig);
+              await zipBuilder.addFile(entryName, blob);
+            }
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: 94,
+              stageMessage: `Finalizing ${files.length} compressed images ZIP archive...`,
+            }));
+            zipBlob = await zipBuilder.finish('application/zip');
+          } catch (err) {
+            await zipBuilder.abort().catch(() => {});
+            throw err;
+          }
+        } else {
+          const { default: JSZip } = await import('jszip');
+          const zip = new JSZip();
+          for (let i = 0; i < files.length; i++) {
+            const orig = files[i];
+            totalOriginalSize += orig.size;
+            const pct = Math.max(5, Math.round((i / files.length) * 88));
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: pct,
+              stageMessage: `[${i + 1}/${files.length}] Compressing ${orig.name}...`,
+            }));
+            await new Promise((r) => setTimeout(r, 0));
+            const { entryName, blob } = await compressSingleBatchImage(orig);
+            zip.file(entryName, blob);
+          }
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: 94,
+            stageMessage: `Packaging ${files.length} compressed images into ZIP archive...`,
+          }));
+          zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+        }
         const url = createTrackedBlobUrl(zipBlob);
 
         setProcessingState({
@@ -2865,47 +2911,104 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           return;
         }
 
-        // Batch Multi-PDF Compression -> ZIP Archive
-        const { default: JSZip } = await import('jszip');
-        const zip = new JSZip();
+        // Batch Multi-PDF Compression -> Streaming OPFS ZIP64 for heavy batches (>=30 MB) or JSZip for small batches
+        const batchInputBytes = files.reduce((acc, f) => acc + f.size, 0);
+        const useStreamingZip = batchInputBytes >= 30 * 1024 * 1024;
         const usedZipNames = new Set<string>();
         let totalOriginalSize = 0;
         let totalPagesProcessed = 0;
-        for (let i = 0; i < files.length; i++) {
-          const f = files[i];
-          totalOriginalSize += f.size;
-          await new Promise((r) => setTimeout(r, 0));
-          const res = await compressPdfAdvanced(f, {
-            mode: compressMode,
-            quality,
-            dpi: compressDpi,
-            grayscale: compressGrayscale,
-            enhanceTextContrast: compressEnhanceContrast,
-            sharpenBoost: compressSharpenBoost,
-            stripMetadata: compressStripMetadata,
-            stripAnnotations: compressStripAnnotations,
-            pageRange: compressPageRange,
-            targetSizeBytes,
-            maxPageWidthPx: compressMaxWidthPx > 0 ? compressMaxWidthPx : undefined,
-            fastLargeFileSafe: compressFastLargeFileSafe,
-            compressByParts: compressByPart,
-            ultraScaleDirect: compressUltraScaleDirect,
-            partCount: 10,
-            onProgress: (p, msg) => {
-              const overall = Math.round(((i + p / 100) / files.length) * 90);
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(10, overall),
-                stageMessage: `[${i + 1}/${files.length}] ${f.name}: ${msg}`,
-              }));
-            },
-          });
-          totalPagesProcessed += res.processedPages;
-          zip.file(buildUniqueZipEntryName(`compressed_${f.name}`, usedZipNames), res.blob || res.bytes);
+        let zipBlob: Blob;
+
+        if (useStreamingZip) {
+          const { OpfsStreamingZipBuilder, disposeOpfsBlobNow } = await import(
+            '../utilities/processors/heavyEngines/opfsDiskStreamWriter'
+          );
+          const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: batchInputBytes });
+          try {
+            for (let i = 0; i < files.length; i++) {
+              const f = files[i];
+              totalOriginalSize += f.size;
+              await new Promise((r) => setTimeout(r, 0));
+              const res = await compressPdfAdvanced(f, {
+                mode: compressMode,
+                quality,
+                dpi: compressDpi,
+                grayscale: compressGrayscale,
+                enhanceTextContrast: compressEnhanceContrast,
+                sharpenBoost: compressSharpenBoost,
+                stripMetadata: compressStripMetadata,
+                stripAnnotations: compressStripAnnotations,
+                pageRange: compressPageRange,
+                targetSizeBytes,
+                maxPageWidthPx: compressMaxWidthPx > 0 ? compressMaxWidthPx : undefined,
+                fastLargeFileSafe: compressFastLargeFileSafe,
+                compressByParts: compressByPart,
+                ultraScaleDirect: compressUltraScaleDirect,
+                partCount: 10,
+                onProgress: (p, msg) => {
+                  const overall = Math.round(((i + p / 100) / files.length) * 90);
+                  setProcessingState((prev) => ({
+                    ...prev,
+                    progress: Math.max(10, overall),
+                    stageMessage: `[${i + 1}/${files.length}] ${f.name}: ${msg}`,
+                  }));
+                },
+              });
+              totalPagesProcessed += res.processedPages;
+              const entryBlob = res.blob || uint8ArrayToBlob(res.bytes);
+              await zipBuilder.addFile(buildUniqueZipEntryName(`compressed_${f.name}`, usedZipNames), entryBlob);
+              await disposeOpfsBlobNow(entryBlob);
+            }
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: 96,
+              stageMessage: 'Finalizing compressed PDFs ZIP archive...',
+            }));
+            zipBlob = await zipBuilder.finish('application/zip');
+          } catch (batchErr) {
+            await zipBuilder.abort().catch(() => {});
+            throw batchErr;
+          }
+        } else {
+          const { default: JSZip } = await import('jszip');
+          const zip = new JSZip();
+          for (let i = 0; i < files.length; i++) {
+            const f = files[i];
+            totalOriginalSize += f.size;
+            await new Promise((r) => setTimeout(r, 0));
+            const res = await compressPdfAdvanced(f, {
+              mode: compressMode,
+              quality,
+              dpi: compressDpi,
+              grayscale: compressGrayscale,
+              enhanceTextContrast: compressEnhanceContrast,
+              sharpenBoost: compressSharpenBoost,
+              stripMetadata: compressStripMetadata,
+              stripAnnotations: compressStripAnnotations,
+              pageRange: compressPageRange,
+              targetSizeBytes,
+              maxPageWidthPx: compressMaxWidthPx > 0 ? compressMaxWidthPx : undefined,
+              fastLargeFileSafe: compressFastLargeFileSafe,
+              compressByParts: compressByPart,
+              ultraScaleDirect: compressUltraScaleDirect,
+              partCount: 10,
+              onProgress: (p, msg) => {
+                const overall = Math.round(((i + p / 100) / files.length) * 90);
+                setProcessingState((prev) => ({
+                  ...prev,
+                  progress: Math.max(10, overall),
+                  stageMessage: `[${i + 1}/${files.length}] ${f.name}: ${msg}`,
+                }));
+              },
+            });
+            totalPagesProcessed += res.processedPages;
+            zip.file(buildUniqueZipEntryName(`compressed_${f.name}`, usedZipNames), res.blob || res.bytes);
+          }
+
+          setProcessingState((prev) => ({ ...prev, progress: 94, stageMessage: 'Packaging compressed PDFs into ZIP archive...' }));
+          zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
         }
 
-        setProcessingState((prev) => ({ ...prev, progress: 94, stageMessage: 'Packaging compressed PDFs into ZIP archive...' }));
-        const zipBlob = await zip.generateAsync({ type: 'blob' });
         const url = createTrackedBlobUrl(zipBlob);
         const cleanZipName = compressOutputFilename.trim().replace(/\.(zip|pdf)$/i, '');
 
@@ -3952,12 +4055,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         let previewUrl: string | undefined;
         try {
           if (extracted.fileNameExt === 'pdf') {
-            if (extracted.blob.size <= 80 * 1024 * 1024) {
-              previewUrl = await generatePdfThumbnailPreview(extracted.blob);
-            }
-          } else if (files[0].size <= 80 * 1024 * 1024) {
-            const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 1.0, quality: 0.8 });
-            previewUrl = thumb.dataUrl;
+            previewUrl = await generatePdfThumbnailPreview(extracted.blob);
+          } else {
+            previewUrl = await generatePdfThumbnailPreview(files[0], 1);
           }
         } catch {
           previewUrl = undefined;
@@ -4020,15 +4120,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           });
 
           const url = createTrackedBlobUrl(ultraWordRes.blob);
-          let previewUrl: string | undefined;
-          if (!ultraWordRes.savedDirectlyToDisk && files[0].size <= 8 * 1024 * 1024) {
-            try {
-              const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 0.75, quality: 0.75 });
-              previewUrl = thumb.dataUrl;
-            } catch {
-              previewUrl = undefined;
-            }
-          }
+          const previewUrl =
+            !ultraWordRes.savedDirectlyToDisk && files[0].size <= 8 * 1024 * 1024
+              ? await generatePdfThumbnailPreview(files[0], 1)
+              : undefined;
 
           const outFileName =
             pickedWordFileHandle?.name ||
@@ -4078,15 +4173,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           },
         });
         const url = createTrackedBlobUrl(wordBlob);
-        let previewUrl: string | undefined;
-        if (files[0].size <= 35 * 1024 * 1024) {
-          try {
-            const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 0.9, quality: 0.8 });
-            previewUrl = thumb.dataUrl;
-          } catch {
-            previewUrl = undefined;
-          }
-        }
+        const previewUrl =
+          files[0].size <= 20 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(files[0], 1)
+            : undefined;
 
         setProcessingState({
           status: 'success',
@@ -4173,15 +4263,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           },
         });
         const url = createTrackedBlobUrl(pptBlob);
-        let previewUrl: string | undefined;
-        if (files[0].size <= 150 * 1024 * 1024) {
-          try {
-            const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 1.0, quality: 0.82 });
-            previewUrl = thumb.dataUrl;
-          } catch {
-            previewUrl = undefined;
-          }
-        }
+        const previewUrl = await generatePdfThumbnailPreview(files[0], 1);
 
         setProcessingState({
           status: 'success',
@@ -4388,7 +4470,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           flattenForms: pdfaFlattenForms,
         };
         let blob: Blob;
-        if (files[0].size >= 60 * 1024 * 1024) {
+        const pdfaDiskThreshold =
+          typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '')
+            ? 30 * 1024 * 1024
+            : 60 * 1024 * 1024;
+        if (files[0].size >= pdfaDiskThreshold) {
           const [{ pdfToPdfADiskSlicedEngine }, { DiskSliceEncryptedPdfError }] = await Promise.all([
             import('../utilities/processors/heavyEngines/diskSliceMediumPdfTools'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
@@ -4398,7 +4484,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, Math.min(98, pct)), stageMessage: msg }));
             });
           } catch (err) {
-            if (err instanceof DiskSliceEncryptedPdfError && files[0].size <= 220 * 1024 * 1024) {
+            if (err instanceof DiskSliceEncryptedPdfError && files[0].size <= 160 * 1024 * 1024) {
               const pdfaBytes = await convertPdfToPdfA(files[0], pdfaOpts);
               blob = uint8ArrayToBlob(pdfaBytes);
             } else if (err instanceof DiskSliceEncryptedPdfError) {
@@ -4667,7 +4753,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           includeAllPages: infoIncludeAllPages,
         });
         setInspectedInfo(info);
-        const imageResult = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 0.9, quality: 0.8 });
+        const infoPreviewUrl = await generatePdfThumbnailPreview(files[0], 1);
 
         let infoBlob: Blob;
         const base = files[0].name.replace(/\.[^/.]+$/, '');
@@ -4709,7 +4795,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           stageMessage: `Inspected ${info.pageCount} page(s) (${info.totalWords} words, ${info.detectedFonts.length} font families)!`,
           resultUrl: url,
           resultFileName: `${base}_specs.${infoExportFormat}`,
-          previewUrl: imageResult.dataUrl,
+          previewUrl: infoPreviewUrl,
           originalSize: files[0].size,
           resultSize: infoBlob.size,
         });
@@ -5434,35 +5520,65 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         }));
 
         if (pdfConverterTarget === 'docx') {
-          const wordBlob = await pdfToWordDocx(files[0], {
-            format: wordOutputFormat,
-            mode: wordConversionMode,
-            fontFamily: wordFontFamily,
-            fontSize: wordFontSize,
-            lineSpacing: wordLineSpacing,
-            pageBreaks: wordPageBreaks,
-            pageRange: pdfConverterPageRange,
-            language: ocrPdfLang,
-          });
-          const url = createTrackedBlobUrl(wordBlob);
-          let previewUrl: string | undefined;
-          if (files[0].size <= 35 * 1024 * 1024) {
-            try {
-              const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 0.9, quality: 0.8 });
-              previewUrl = thumb.dataUrl;
-            } catch {
-              previewUrl = undefined;
-            }
+          const useUltraTurbo =
+            !wordAutoOcr ||
+            wordConversionMode === 'exact-visual' ||
+            files[0].size >= 40 * 1024 * 1024;
+          let wordBlob: Blob;
+          let outFileName = `${base}.${wordOutputFormat}`;
+          let totalOutBytes: number | undefined;
+          let stageSummary = `Converted PDF to Word (.${wordOutputFormat.toUpperCase()}) successfully!`;
+
+          if (useUltraTurbo) {
+            const ultraRes = await pdfToWordUltraScale(files[0], {
+              format: wordOutputFormat,
+              mode: wordConversionMode,
+              fontFamily: wordFontFamily,
+              fontSize: wordFontSize,
+              lineSpacing: wordLineSpacing,
+              pageBreaks: wordPageBreaks,
+              pageRange: pdfConverterPageRange,
+              safetyMode: wordSafetyMode,
+              splitMode: 'single',
+              onProgress: (pct, msg) => {
+                setProcessingState((prev) => ({
+                  ...prev,
+                  progress: Math.max(prev.progress, Math.min(98, pct)),
+                  stageMessage: msg,
+                }));
+              },
+            });
+            wordBlob = ultraRes.blob;
+            totalOutBytes = ultraRes.totalOutputBytes ?? ultraRes.blob.size;
+            if (ultraRes.isZipArchive) outFileName = `${base}_word_parts.zip`;
+            stageSummary = `Converted ${ultraRes.totalPagesConverted.toLocaleString()} pages to Word (.${wordOutputFormat.toUpperCase()})!`;
+          } else {
+            wordBlob = await pdfToWordDocx(files[0], {
+              format: wordOutputFormat,
+              mode: wordConversionMode,
+              fontFamily: wordFontFamily,
+              fontSize: wordFontSize,
+              lineSpacing: wordLineSpacing,
+              pageBreaks: wordPageBreaks,
+              pageRange: pdfConverterPageRange,
+              language: ocrPdfLang,
+            });
           }
+
+          const url = createTrackedBlobUrl(wordBlob);
+          const previewUrl =
+            files[0].size <= 8 * 1024 * 1024
+              ? await generatePdfThumbnailPreview(files[0], 1)
+              : undefined;
           setProcessingState({
             status: 'success',
             progress: 100,
-            stageMessage: `Converted PDF to Word (.${wordOutputFormat.toUpperCase()}) successfully!`,
+            stageMessage: stageSummary,
             resultUrl: url,
-            resultFileName: `${base}.${wordOutputFormat}`,
+            resultFileName: outFileName,
             previewUrl,
             originalSize: files[0].size,
-            resultSize: wordBlob.size,
+            resultSize: totalOutBytes ?? wordBlob.size,
           });
           return;
         }
@@ -5500,15 +5616,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             conversionMode: pptConversionMode,
             pageRange: pdfConverterPageRange,
             includeCoverSlide: pptIncludeCover,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(98, pct)),
+                stageMessage: msg,
+              }));
+            },
           });
           const url = createTrackedBlobUrl(pptBlob);
-          let previewUrl: string | undefined;
-          try {
-            const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 1.0, quality: 0.82 });
-            previewUrl = thumb.dataUrl;
-          } catch {
-            previewUrl = undefined;
-          }
+          const previewUrl = await generatePdfThumbnailPreview(files[0], 1);
           setProcessingState({
             status: 'success',
             progress: 100,
@@ -5571,13 +5688,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           });
           const htmlText = await htmlBlob.text();
           const url = createTrackedBlobUrl(htmlBlob);
-          let previewUrl: string | undefined;
-          try {
-            const thumb = await convertPdfToImage(files[0], 'image/jpeg', 1, { scale: 1.0, quality: 0.82 });
-            previewUrl = thumb.dataUrl;
-          } catch {
-            previewUrl = undefined;
-          }
+          const previewUrl = await generatePdfThumbnailPreview(files[0], 1);
           setProcessingState({
             status: 'success',
             progress: 100,
@@ -5791,15 +5902,28 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 46. PDF Reader
+      // 46. PDF Reader (Sequential single-document load + skip unused ZIP + detached copy)
       if (tool.id === 'pdf-reader') {
         if (files.length === 0) throw new Error('Please select a PDF file to read.');
-        setProcessingState((prev) => ({ ...prev, progress: 45, stageMessage: 'Rendering PDF pages and extracting text...' }));
-        const [pagesText, rendered, info] = await Promise.all([
-          getPdfPagesContent(files[0]),
-          convertPdfToAllImages(files[0], 'image/jpeg', { scale: 1.5, quality: 0.9 }),
-          getPdfInfo(files[0]),
-        ]);
+        const isMobileReader =
+          typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Reading PDF metadata...' }));
+        const info = await getPdfInfo(files[0]);
+        setProcessingState((prev) => ({ ...prev, progress: 35, stageMessage: 'Extracting searchable text...' }));
+        const pagesText = await getPdfPagesContent(files[0]);
+        setProcessingState((prev) => ({ ...prev, progress: 55, stageMessage: 'Rendering reader pages...' }));
+        const rendered = await convertPdfToAllImages(files[0], 'image/jpeg', {
+          scale: isMobileReader ? 1.1 : 1.35,
+          quality: 0.85,
+          skipZip: true,
+          onProgress: (pct, msg) => {
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: Math.max(prev.progress, Math.min(95, 55 + Math.round(pct * 0.4))),
+              stageMessage: msg,
+            }));
+          },
+        });
         const combinedPages = rendered.pages.map((imgPage, idx) => ({
           pageNumber: imgPage.pageNumber,
           text: pagesText[idx]?.text || '',
@@ -5809,7 +5933,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         setReaderActivePage(1);
         setInspectedInfo(info);
         const fullTxt = pagesText.map((p) => `--- Page ${p.pageNumber} ---\n${p.text}`).join('\n\n');
-        const origUrl = createTrackedBlobUrl(files[0]);
+
+        let detachedReaderBlob: Blob = files[0];
+        if (files[0].size <= 24 * 1024 * 1024) {
+          try {
+            detachedReaderBlob = new Blob([await files[0].arrayBuffer()], { type: 'application/pdf' });
+          } catch {
+            detachedReaderBlob = files[0];
+          }
+        }
+        const origUrl = createTrackedBlobUrl(detachedReaderBlob);
 
         setProcessingState({
           status: 'success',
@@ -5819,7 +5952,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           resultFileName: files[0].name,
           previewUrl: combinedPages[0]?.imageUrl,
           extractedText: fullTxt,
-          resultSize: files[0].size,
+          resultSize: detachedReaderBlob.size,
         });
         return;
       }
@@ -5895,6 +6028,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 48. Share PDF (Compression Level + Optional Cover Sheet + Scannable QR Badge)
       if (tool.id === 'share-pdf') {
         if (files.length === 0) throw new Error('Please select a PDF file to prepare for sharing.');
+        const isMobShare =
+          typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+        const maxShareMb = isMobShare ? 75 : 180;
+        if (files[0].size > maxShareMb * 1024 * 1024) {
+          throw new Error(
+            `This PDF (${Math.round(files[0].size / (1024 * 1024))} MB) exceeds the safe in-memory limit (${maxShareMb} MB) for Share Packet packaging on this device. Please compress or split it first.`
+          );
+        }
         setProcessingState((prev) => ({
           ...prev,
           progress: 55,
@@ -5935,6 +6076,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 49. Request Signatures
       if (tool.id === 'request-signatures') {
         if (files.length === 0) throw new Error('Please select a PDF contract or document.');
+        const isMobSigReq =
+          typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+        const maxSigReqMb = isMobSigReq ? 75 : 180;
+        if (files[0].size > maxSigReqMb * 1024 * 1024) {
+          throw new Error(
+            `This PDF (${Math.round(files[0].size / (1024 * 1024))} MB) exceeds the safe in-memory limit (${maxSigReqMb} MB) for Request Signatures on this device. Please compress or split it first.`
+          );
+        }
         setProcessingState((prev) => ({ ...prev, progress: 60, stageMessage: 'Adding signature request block...' }));
         const outBytes = await prepareSignatureRequestPdf(files[0], {
           signerName: sigReqName,
@@ -5979,6 +6128,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 50. Repair PDF
       if (tool.id === 'repair-pdf') {
         if (files.length === 0) throw new Error('Please select a PDF file to repair.');
+        const isMobRepair =
+          typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+        const maxRepairMb = isMobRepair ? 75 : 180;
+        if (files[0].size > maxRepairMb * 1024 * 1024) {
+          throw new Error(
+            `This PDF (${Math.round(files[0].size / (1024 * 1024))} MB) exceeds the safe in-memory limit (${maxRepairMb} MB) for Repair PDF on this device. Try Split PDF first to recover sections cleanly.`
+          );
+        }
         setProcessingState((prev) => ({
           ...prev,
           progress: 55,
@@ -6200,7 +6357,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           return;
         }
 
-        // Batch Multi-Photo Processing (ZIP of enhanced images OR single Multi-Page Printable PDF)
+        // Batch Multi-Photo Processing (OPFS streaming ZIP OR Multi-Page Printable PDF with UI yields)
         const totalOrigSize = files.reduce((acc, f) => acc + f.size, 0);
         if (photoOutputFormat === 'application/pdf') {
           const { PDFDocument } = await import('pdf-lib');
@@ -6212,6 +6369,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               progress: Math.round(15 + ((i + 1) / files.length) * 75),
               stageMessage: `Enhancing photo ${i + 1} of ${files.length} for PDF...`,
             }));
+            await new Promise((r) => setTimeout(r, 0));
             const res = await editPhotoWithFilters(files[i], {
               ...sharedEditOpts,
               format: 'image/jpeg',
@@ -6242,24 +6400,58 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           return;
         }
 
-        const { default: JSZip } = await import('jszip');
-        const zip = new JSZip();
+        const usePhotoStreamingZip = totalOrigSize >= 15 * 1024 * 1024 || files.length >= 10;
         let lastLabel = 'Standard';
-        for (let i = 0; i < files.length; i++) {
-          setProcessingState((prev) => ({
-            ...prev,
-            progress: Math.round(15 + ((i + 1) / files.length) * 75),
-            stageMessage: `Enhancing photo ${i + 1} of ${files.length}...`,
-          }));
-          const res = await editPhotoWithFilters(files[i], {
-            ...sharedEditOpts,
-            format: photoOutputFormat,
-          });
-          lastLabel = res.appliedEnhanceLabel;
-          const cleanItemName = files[i].name.replace(/\.[^/.]+$/, '');
-          zip.file(`${String(i + 1).padStart(2, '0')}_${cleanItemName}_enhanced.${outExt}`, res.blob);
+        let zipBlob: Blob;
+        if (usePhotoStreamingZip) {
+          const { OpfsStreamingZipBuilder } = await import('../utilities/processors/heavyEngines/opfsDiskStreamWriter');
+          const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: totalOrigSize });
+          try {
+            for (let i = 0; i < files.length; i++) {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.round(15 + ((i + 1) / files.length) * 75),
+                stageMessage: `Enhancing photo ${i + 1} of ${files.length}...`,
+              }));
+              await new Promise((r) => setTimeout(r, 0));
+              const res = await editPhotoWithFilters(files[i], {
+                ...sharedEditOpts,
+                format: photoOutputFormat,
+              });
+              lastLabel = res.appliedEnhanceLabel;
+              const cleanItemName = files[i].name.replace(/\.[^/.]+$/, '');
+              await zipBuilder.addFile(`${String(i + 1).padStart(2, '0')}_${cleanItemName}_enhanced.${outExt}`, res.blob);
+            }
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: 95,
+              stageMessage: `Finalizing ${files.length} enhanced photos ZIP archive...`,
+            }));
+            zipBlob = await zipBuilder.finish('application/zip');
+          } catch (err) {
+            await zipBuilder.abort().catch(() => {});
+            throw err;
+          }
+        } else {
+          const { default: JSZip } = await import('jszip');
+          const zip = new JSZip();
+          for (let i = 0; i < files.length; i++) {
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: Math.round(15 + ((i + 1) / files.length) * 75),
+              stageMessage: `Enhancing photo ${i + 1} of ${files.length}...`,
+            }));
+            await new Promise((r) => setTimeout(r, 0));
+            const res = await editPhotoWithFilters(files[i], {
+              ...sharedEditOpts,
+              format: photoOutputFormat,
+            });
+            lastLabel = res.appliedEnhanceLabel;
+            const cleanItemName = files[i].name.replace(/\.[^/.]+$/, '');
+            zip.file(`${String(i + 1).padStart(2, '0')}_${cleanItemName}_enhanced.${outExt}`, res.blob);
+          }
+          zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
         }
-        const zipBlob = await zip.generateAsync({ type: 'blob' });
         const url = createTrackedBlobUrl(zipBlob);
         const cleanZip = imageOutputFilename.trim().replace(/\.[^/.]+$/, '') || 'enhanced_photos_hd';
         setProcessingState({
@@ -22889,6 +23081,23 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       </button>
                     );
                   })()}
+                  {processingState.resultUrl &&
+                    processingState.resultUrl.startsWith('blob:') &&
+                    processingState.resultFileName &&
+                    !(
+                      processingState.savedDirectlyToDisk &&
+                      !processingState.savedDirectlyToFolder &&
+                      (getTrackedBlobByUrl(processingState.resultUrl)?.size ?? 0) === 0
+                    ) && (
+                      <a
+                        href={processingState.resultUrl}
+                        download={sanitizeDownloadFilename(processingState.resultFileName)}
+                        rel="noopener"
+                        className="w-full text-center text-[11px] font-semibold text-[#072a66] dark:text-blue-300 hover:underline py-0.5"
+                      >
+                        {tx('Direct Save Link (if download did not start)')}
+                      </a>
+                    )}
                   {downloadFeedback && (
                     <div
                       className={`w-full text-[11px] font-semibold text-center px-2 py-1 rounded-md ${

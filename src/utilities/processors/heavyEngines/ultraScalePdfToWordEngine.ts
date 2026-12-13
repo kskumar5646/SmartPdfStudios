@@ -37,6 +37,7 @@ import {
 import { registerCancelableTask } from './workerRegistry';
 import {
   createYieldController,
+  disposeOpfsBlobNow,
   OpfsDiskStreamWriter,
   OpfsStreamingZipBuilder,
 } from './opfsDiskStreamWriter';
@@ -1806,6 +1807,8 @@ export async function runUltraScalePdfToWordEngine(
         const padIdx = String(pIdx).padStart(3, '0');
         const entryName = `${title}_part${padIdx}_p${pStart}-${pEnd}.docx`;
         await masterZip.addFile(entryName, finished.blob);
+        // Immediately free this intermediate .docx part's OPFS temp file so Mobile/Laptop storage never doubles!
+        await disposeOpfsBlobNow(finished.blob);
       };
 
       await streamPages(async (item, doneCount) => {

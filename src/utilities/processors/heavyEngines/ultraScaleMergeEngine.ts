@@ -552,9 +552,9 @@ export async function runUltraScaleMergeEngine(
 
         const { doc, activeFile, rootPagesObjNum, totalPages: totalInFile } = opened;
 
-        // Overlap next file's XRef indexing while we stream the current file (Balanced / Turbo only!)
+        // Overlap next file's XRef indexing ONLY on high-RAM desktop Turbo tier so Laptop/Mobile RAM & Disk stay contention-free
         if (
-          profile.tier !== 'cool' &&
+          profile.tier === 'turbo' &&
           !options?.password &&
           fIdx + 1 < orderedEntries.length &&
           !prefetchedNextDoc

@@ -8206,6 +8206,7 @@ export async function convertPdfToImage(
     scale?: number;
     quality?: number;
     transparentBg?: boolean;
+    skipFallback?: boolean;
   }
 ): Promise<{ blob: Blob; dataUrl: string }> {
   const pdfjsLib = await getPdfJs();
@@ -8219,6 +8220,9 @@ export async function convertPdfToImage(
     cleanupPdf = opened.cleanup;
     return await renderLoadedPdfPageToImage(opened.pdf, pageNumber, format, scale, quality, transparentBg);
   } catch (err) {
+    if (options?.skipFallback) {
+      throw err;
+    }
     console.warn('PDF.js rendering fallback triggered:', err);
     return renderFallbackPdfPage(file, format, pageNumber);
   } finally {
@@ -8314,14 +8318,46 @@ export async function convertPdfToAllImages(
   zipBlob: Blob;
 }> {
   const { PDFDocument } = await getPdfLib();
-  const JSZip = options?.skipZip ? null : await getJSZip();
   const pdfjsLib = await getPdfJs();
   const scale = options?.scale || 2.0;
   const quality = options?.quality !== undefined ? options?.quality : 0.92;
   const transparentBg = Boolean(options?.transparentBg);
   const ext = format === 'image/png' ? 'png' : format === 'image/webp' ? 'webp' : 'jpg';
-  const zip = JSZip ? new JSZip() : null;
   const pages: { pageNumber: number; dataUrl: string; blob: Blob }[] = [];
+
+  const zipSink: {
+    zip: InstanceType<Awaited<ReturnType<typeof getJSZip>>> | null;
+    streamingZip: {
+      addFile: (name: string, blob: Blob) => Promise<void>;
+      finish: (mime?: string) => Promise<Blob>;
+      abort: () => Promise<void>;
+    } | null;
+  } = { zip: null, streamingZip: null };
+
+  const ensureZipSink = async (pageCount: number) => {
+    if (options?.skipZip || zipSink.zip || zipSink.streamingZip) return;
+    if (pageCount >= 10 || file.size >= 15 * 1024 * 1024) {
+      try {
+        const { OpfsStreamingZipBuilder } = await import('./heavyEngines/opfsDiskStreamWriter');
+        zipSink.streamingZip = new OpfsStreamingZipBuilder({
+          expectedBytes: Math.max(file.size, pageCount * 350 * 1024),
+        });
+        return;
+      } catch {
+        zipSink.streamingZip = null;
+      }
+    }
+    const JSZip = await getJSZip();
+    zipSink.zip = new JSZip();
+  };
+
+  const appendZipEntry = async (entryName: string, blob: Blob) => {
+    if (zipSink.streamingZip) {
+      await zipSink.streamingZip.addFile(entryName, blob);
+    } else if (zipSink.zip) {
+      zipSink.zip.file(entryName, blob);
+    }
+  };
 
   let cleanupPdf: (() => Promise<void>) | null = null;
   try {
@@ -8339,11 +8375,13 @@ export async function convertPdfToAllImages(
       pagesToProcess = Array.from({ length: maxPagesToRender }, (_, i) => i + 1);
     }
 
+    await ensureZipSink(pagesToProcess.length);
+
     for (let idx = 0; idx < pagesToProcess.length; idx++) {
       const p = pagesToProcess[idx];
       const single = await renderLoadedPdfPageToImage(pdf, p, format, scale, quality, transparentBg);
       pages.push({ pageNumber: p, dataUrl: single.dataUrl, blob: single.blob });
-      if (zip) zip.file(`page_${p}.${ext}`, single.blob);
+      await appendZipEntry(`page_${p}.${ext}`, single.blob);
       options?.onProgress?.(
         Math.min(90, Math.round(((idx + 1) / pagesToProcess.length) * 88)),
         `Rendering page ${idx + 1} of ${pagesToProcess.length}...`
@@ -8352,6 +8390,7 @@ export async function convertPdfToAllImages(
     }
   } catch (err) {
     if (file.size > 120 * 1024 * 1024) {
+      if (zipSink.streamingZip) await zipSink.streamingZip.abort().catch(() => {});
       throw new Error(
         err instanceof Error
           ? `Unable to render heavy PDF pages: ${err.message}`
@@ -8359,6 +8398,13 @@ export async function convertPdfToAllImages(
       );
     }
     console.warn('PDF.js batch rendering fallback triggered:', err);
+    if (zipSink.streamingZip) {
+      await zipSink.streamingZip.abort().catch(() => {});
+      zipSink.streamingZip = null;
+    }
+    zipSink.zip = null;
+    pages.length = 0;
+
     const bytes = await file.arrayBuffer();
     const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
     const totalPages = Math.min(pdfDoc.getPageCount(), 50);
@@ -8367,10 +8413,12 @@ export async function convertPdfToAllImages(
         ? options.pageIndices.filter((p) => p >= 1 && p <= totalPages)
         : Array.from({ length: totalPages }, (_, i) => i + 1);
 
+    await ensureZipSink(pagesToProcess.length);
+
     for (const p of pagesToProcess) {
       const single = await renderFallbackPdfPage(file, format, p);
       pages.push({ pageNumber: p, dataUrl: single.dataUrl, blob: single.blob });
-      if (zip) zip.file(`page_${p}.${ext}`, single.blob);
+      await appendZipEntry(`page_${p}.${ext}`, single.blob);
       await yieldToMain();
     }
   } finally {
@@ -8378,12 +8426,25 @@ export async function convertPdfToAllImages(
   }
 
   let zipBlob: Blob;
-  if (zip) {
+  if (zipSink.streamingZip) {
+    options?.onProgress?.(94, 'Finalizing streamed images ZIP archive...');
+    try {
+      zipBlob = await zipSink.streamingZip.finish('application/zip');
+    } catch {
+      await zipSink.streamingZip.abort().catch(() => {});
+      const JSZip = await getJSZip();
+      const fallbackZip = new JSZip();
+      for (const p of pages) {
+        fallbackZip.file(`page_${p.pageNumber}.${ext}`, p.blob);
+      }
+      zipBlob = await fallbackZip.generateAsync({ type: 'blob', compression: 'STORE' });
+    }
+  } else if (zipSink.zip) {
     options?.onProgress?.(94, 'Packaging rendered images into ZIP...');
     // Images (JPEG/PNG/WEBP) are already compressed; STORE avoids DEFLATE RAM spikes on heavy PDFs!
-    zipBlob = await zip.generateAsync({
+    zipBlob = await zipSink.zip.generateAsync({
       type: 'blob',
-      compression: file.size > 60 * 1024 * 1024 || pages.length > 15 ? 'STORE' : 'DEFLATE',
+      compression: 'STORE',
     });
   } else {
     zipBlob = pages[0]?.blob || new Blob([], { type: format });

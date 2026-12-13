@@ -79,12 +79,23 @@ export async function runInHeavyPdfWorker<TResult>(
   const shouldRelease = options?.releaseAfterJob || estimatedBytes >= 25 * 1024 * 1024;
 
   return new Promise<TResult>((resolve, reject) => {
-    activeRejectFns.set(id, reject);
+    let settled = false;
+    const INACTIVITY_TIMEOUT_MS = 90_000;
+    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearWatchdog = () => {
+      if (inactivityTimer !== null) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
+      }
+    };
 
     const cleanupListeners = () => {
+      clearWatchdog();
       activeRejectFns.delete(id);
       worker.removeEventListener('message', handleMessage);
       worker.removeEventListener('error', handleError);
+      worker.removeEventListener('messageerror', handleMessageError);
     };
 
     const maybeReleaseWorker = () => {
@@ -98,17 +109,50 @@ export async function runInHeavyPdfWorker<TResult>(
       }
     };
 
+    const failAndResetWorker = (message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      if (activeHeavyWorker === worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        activeHeavyWorker = null;
+      }
+      reject(new Error(message));
+    };
+
+    const armWatchdog = () => {
+      clearWatchdog();
+      inactivityTimer = setTimeout(() => {
+        failAndResetWorker('Heavy PDF background worker timed out waiting for progress.');
+      }, INACTIVITY_TIMEOUT_MS);
+    };
+
+    activeRejectFns.set(id, (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      reject(err);
+    });
+    armWatchdog();
+
     const handleMessage = (ev: MessageEvent<HeavyPdfWorkerResponse>) => {
       const msg = ev.data;
       if (!msg || msg.id !== id) return;
 
       if (msg.type === 'progress') {
+        armWatchdog();
         if (msg.progress !== undefined && msg.stageMessage !== undefined) {
           onProgress?.(msg.progress, msg.stageMessage);
         }
         return;
       }
 
+      if (settled) return;
+      settled = true;
       cleanupListeners();
       if (msg.type === 'success') {
         // Fully detach Worker-created Blob to Main Thread ownership BEFORE releasing worker
@@ -129,27 +173,26 @@ export async function runInHeavyPdfWorker<TResult>(
     };
 
     const handleError = (errEv: ErrorEvent) => {
-      cleanupListeners();
-      if (activeHeavyWorker === worker) {
-        try {
-          worker.terminate();
-        } catch {
-          // ignore
-        }
-        activeHeavyWorker = null;
-      }
-      reject(new Error(errEv?.message || 'Heavy PDF Web Worker encountered an error.'));
+      failAndResetWorker(errEv?.message || 'Heavy PDF Web Worker encountered an error.');
+    };
+
+    const handleMessageError = () => {
+      failAndResetWorker('Heavy PDF Web Worker failed to transfer result data.');
     };
 
     worker.addEventListener('message', handleMessage);
     worker.addEventListener('error', handleError);
+    worker.addEventListener('messageerror', handleMessageError);
 
     try {
       worker.postMessage(job);
     } catch (postErr) {
-      cleanupListeners();
-      maybeReleaseWorker();
-      reject(postErr instanceof Error ? postErr : new Error('Failed to post job to Web Worker.'));
+      if (!settled) {
+        settled = true;
+        cleanupListeners();
+        maybeReleaseWorker();
+        reject(postErr instanceof Error ? postErr : new Error('Failed to post job to Web Worker.'));
+      }
     }
   });
 }

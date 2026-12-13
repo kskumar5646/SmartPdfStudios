@@ -159,6 +159,7 @@ export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResul
   options?: {
     onProgress?: (progress: number, message: string) => void;
     transfer?: Transferable[];
+    inactivityTimeoutMs?: number;
   }
 ): Promise<TResult> {
   if (!isIsolatedWorkerAvailable()) {
@@ -168,12 +169,25 @@ export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResul
   const id = `ihw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const worker = createWorker();
   const job = jobBuilder(id);
+  const watchdogMs = Math.max(15_000, options?.inactivityTimeoutMs ?? 90_000);
 
   return new Promise<TResult>((resolve, reject) => {
+    let settled = false;
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
+
     const detachWorker = () => {
+      clearWatchdog();
       activeIsolatedWorkers.delete(id);
       worker.removeEventListener('message', handleMessage);
       worker.removeEventListener('error', handleError);
+      worker.removeEventListener('messageerror', handleMessageError);
     };
 
     const terminateWorkerNow = () => {
@@ -189,11 +203,22 @@ export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResul
       terminateWorkerNow();
     };
 
+    const resetWatchdog = () => {
+      clearWatchdog();
+      watchdogTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupAndTerminate();
+        reject(new Error('Background PDF worker became unresponsive and was safely reset.'));
+      }, watchdogMs);
+    };
+
     const handleMessage = (ev: MessageEvent<IsolatedWorkerProgressMsg>) => {
       const msg = ev.data;
-      if (!msg || msg.id !== id) return;
+      if (!msg || msg.id !== id || settled) return;
 
       if (msg.type === 'progress') {
+        resetWatchdog();
         if (msg.progress !== undefined && msg.stageMessage !== undefined) {
           options?.onProgress?.(msg.progress, msg.stageMessage);
         }
@@ -201,6 +226,7 @@ export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResul
       }
 
       if (msg.type === 'success') {
+        settled = true;
         detachWorker();
         const resultData = msg.data as TResult;
         void detachWorkerResultToMainThread(resultData)
@@ -213,19 +239,39 @@ export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResul
             setTimeout(terminateWorkerNow, 2000);
           });
       } else {
+        settled = true;
         cleanupAndTerminate();
         reject(new Error(msg.error || 'Isolated heavy PDF worker failed.'));
       }
     };
 
     const handleError = (errEv: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
       cleanupAndTerminate();
       reject(new Error(errEv?.message || 'Isolated heavy PDF worker encountered an unexpected error.'));
     };
 
-    activeIsolatedWorkers.set(id, { worker, reject });
+    const handleMessageError = () => {
+      if (settled) return;
+      settled = true;
+      cleanupAndTerminate();
+      reject(new Error('Isolated heavy PDF worker failed to serialize result payload.'));
+    };
+
+    activeIsolatedWorkers.set(id, {
+      worker,
+      reject: (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearWatchdog();
+        reject(err);
+      },
+    });
     worker.addEventListener('message', handleMessage);
     worker.addEventListener('error', handleError);
+    worker.addEventListener('messageerror', handleMessageError);
+    resetWatchdog();
 
     try {
       if (options?.transfer && options.transfer.length > 0) {
@@ -234,8 +280,11 @@ export async function runIsolatedHeavyWorker<TJob extends { id: string }, TResul
         worker.postMessage(job);
       }
     } catch (postErr) {
-      cleanupAndTerminate();
-      reject(postErr instanceof Error ? postErr : new Error('Failed to send job to isolated worker.'));
+      if (!settled) {
+        settled = true;
+        cleanupAndTerminate();
+        reject(postErr instanceof Error ? postErr : new Error('Failed to send job to isolated worker.'));
+      }
     }
   });
 }

@@ -719,19 +719,58 @@ function runWorkerSegmentation(
 
     const jobId = ++bgJobCounter;
     let settled = false;
+    const INACTIVITY_TIMEOUT_MS = 45_000;
+    const HARD_TIMEOUT_MS = 120_000;
+    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimers = () => {
+      if (inactivityTimer !== null) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
+      }
+      if (hardTimer !== null) {
+        clearTimeout(hardTimer);
+        hardTimer = null;
+      }
+    };
 
     const cleanup = () => {
+      clearTimers();
       worker.removeEventListener('message', handleMessage);
       worker.removeEventListener('error', handleError);
+      worker.removeEventListener('messageerror', handleMessageError);
     };
+
+    const failAndReset = (message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resetBgWorker();
+      reject(new Error(message));
+    };
+
+    const armInactivityTimer = () => {
+      if (inactivityTimer !== null) clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        failAndReset('AI background model stalled or timed out. Switching to Studio Edge Cutout...');
+      }, INACTIVITY_TIMEOUT_MS);
+    };
+
+    hardTimer = setTimeout(() => {
+      failAndReset('AI background removal exceeded time limit. Switching to Studio Edge Cutout...');
+    }, HARD_TIMEOUT_MS);
+    armInactivityTimer();
 
     const handleMessage = (event: MessageEvent<BgWorkerResponse>) => {
       const msg = event.data;
       if (!msg || msg.id !== jobId) return;
 
       if (msg.type === 'progress') {
+        armInactivityTimer();
         onProgress?.(msg.percent, msg.stageMessage);
       } else if (msg.type === 'result') {
+        if (settled) return;
         settled = true;
         cleanup();
         resolve({
@@ -740,6 +779,7 @@ function runWorkerSegmentation(
           height: msg.height,
         });
       } else if (msg.type === 'error') {
+        if (settled) return;
         settled = true;
         cleanup();
         reject(new Error(msg.message));
@@ -747,22 +787,27 @@ function runWorkerSegmentation(
     };
 
     const handleError = (err: ErrorEvent) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resetBgWorker();
-      reject(new Error(err.message || 'Background removal worker error.'));
+      failAndReset(err.message || 'Background removal worker error.');
+    };
+
+    const handleMessageError = () => {
+      failAndReset('Background removal worker failed to transfer mask data.');
     };
 
     worker.addEventListener('message', handleMessage);
     worker.addEventListener('error', handleError);
+    worker.addEventListener('messageerror', handleMessageError);
 
     const request: BgWorkerRequest = {
       id: jobId,
       imageBlob,
       model,
     };
-    worker.postMessage(request);
+    try {
+      worker.postMessage(request);
+    } catch (postErr) {
+      failAndReset(postErr instanceof Error ? postErr.message : 'Failed to start background worker.');
+    }
   });
 }
 

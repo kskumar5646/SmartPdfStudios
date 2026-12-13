@@ -4272,10 +4272,34 @@ async function enforceNeverBiggerThanOriginal(
     }
   }
 
-  // If the file is already at theoretical minimum size, return the original untouched PDF cleanly (0% — NEVER 22 MB -> 52 MB!)
+  // If the file is already at theoretical minimum size, return a self-contained copy of the original PDF
+  // (never a fragile `<input>` file.slice() handle that can fail download on Android/iOS/Desktop!)
+  let detachedOriginalBlob: Blob;
+  if (file.size <= 40 * 1024 * 1024) {
+    try {
+      const copyBuf = await file.arrayBuffer();
+      detachedOriginalBlob = new Blob([copyBuf], { type: 'application/pdf' });
+    } catch {
+      detachedOriginalBlob = file.slice(0, file.size, 'application/pdf');
+    }
+  } else {
+    const copyWriter = new OpfsDiskStreamWriter({
+      expectedBytes: file.size,
+      allowZeroCopyFallback: true,
+      useSyncWorker: false,
+    });
+    try {
+      await copyWriter.writeFileSlice(file, 0, file.size);
+      detachedOriginalBlob = await copyWriter.finish('application/pdf');
+    } catch {
+      await copyWriter.abort().catch(() => {});
+      detachedOriginalBlob = file.slice(0, file.size, 'application/pdf');
+    }
+  }
+
   return {
     bytes: new Uint8Array(0),
-    blob: file.slice(0, file.size, 'application/pdf'),
+    blob: detachedOriginalBlob,
     originalSize: file.size,
     compressedSize: file.size,
     savedBytes: 0,

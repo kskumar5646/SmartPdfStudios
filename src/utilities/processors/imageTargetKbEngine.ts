@@ -654,8 +654,17 @@ export async function runTargetKbImageCompression(
       (format === 'image/png' && normalizedOrigType === 'image/png') ||
       (format === 'image/webp' && normalizedOrigType === 'image/webp'))
   ) {
+    let detachedBlob: Blob;
+    try {
+      detachedBlob =
+        file.size <= 48 * 1024 * 1024
+          ? new Blob([await file.arrayBuffer()], { type: format })
+          : file.slice(0, file.size, format);
+    } catch {
+      detachedBlob = file.slice(0, file.size, format);
+    }
     return {
-      blob: file.slice(0, file.size, format),
+      blob: detachedBlob,
       width: img.width,
       height: img.height,
       appliedQuality: 1,

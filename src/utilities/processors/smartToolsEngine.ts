@@ -592,7 +592,7 @@ export async function runExamFormSmartPrepper(
   }
 
   onProgress?.(94, 'Packaging exam documents ZIP...');
-  const zipBlob = await zip.generateAsync({ type: 'blob' });
+  const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
   return {
     blob: zipBlob,
     fileName: `${customBase || `exam-documents-${wantJpgs ? 'jpgs' : 'pdfs'}-${options.targetKb}KB`}.zip`,

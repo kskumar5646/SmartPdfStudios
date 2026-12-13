@@ -20,7 +20,20 @@ import {
   PdfInfoResult,
   PdfSearchMatchItem,
 } from '../../utilities/pdfProcessors';
-import { dataUrlToBlob, saveBlobReliably } from '../../utilities/processors/shared';
+import {
+  createTrackedBlobUrl,
+  dataUrlToBlob,
+  revokeTrackedBlobUrl,
+  saveBlobReliably,
+} from '../../utilities/processors/shared';
+
+function downloadDataUrlImmediately(dataUrl: string, fileName: string): void {
+  const blob = dataUrlToBlob(dataUrl);
+  const url = createTrackedBlobUrl(blob);
+  void saveBlobReliably(async () => blob, fileName, { existingBlobUrl: url }).finally(() => {
+    setTimeout(() => revokeTrackedBlobUrl(url), 60_000);
+  });
+}
 
 interface ToolResultInspectorsProps {
   tool: ToolDefinition;
@@ -130,7 +143,7 @@ export const ToolResultInspectors: React.FC<ToolResultInspectorsProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    void saveBlobReliably(async () => dataUrlToBlob(pg.dataUrl), pg.fileName);
+                    downloadDataUrlImmediately(pg.dataUrl, pg.fileName);
                   }}
                   className="w-full py-1.5 px-2 rounded-lg bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] text-white text-[11px] font-bold flex items-center justify-center gap-1.5 transition cursor-pointer"
                 >
@@ -316,7 +329,7 @@ export const ToolResultInspectors: React.FC<ToolResultInspectorsProps> = ({
           <button
             type="button"
             onClick={() => {
-              void saveBlobReliably(async () => dataUrlToBlob(shareQrUrl), 'share_qr_badge.png');
+              downloadDataUrlImmediately(shareQrUrl, 'share_qr_badge.png');
             }}
             className="px-3 py-1.5 rounded-lg bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
           >

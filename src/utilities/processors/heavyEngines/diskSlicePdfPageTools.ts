@@ -408,12 +408,42 @@ async function assembleIncrementalPdfBlob(
   tailBytes: Uint8Array,
   onProgress?: (pct: number, msg: string) => void
 ): Promise<Blob> {
+  const totalBytes = file.size + tailBytes.byteLength;
   if (file.size <= 24 * 1024 * 1024) {
     const ab = await file.arrayBuffer();
-    return new Blob([ab, tailBytes as unknown as BlobPart], { type: 'application/pdf' });
+    return tailBytes.byteLength > 0
+      ? new Blob([ab, tailBytes as unknown as BlobPart], { type: 'application/pdf' })
+      : new Blob([ab], { type: 'application/pdf' });
   }
-  onProgress?.(96, 'Finalizing zero-copy incremental PDF...');
-  const baseSlice = file.slice(0, file.size);
+
+  onProgress?.(94, 'Writing self-contained PDF to browser storage...');
+  const writer = new OpfsDiskStreamWriter({
+    expectedBytes: totalBytes,
+    allowZeroCopyFallback: true,
+    useSyncWorker: false,
+  });
+  try {
+    await writer.writeFileSlice(file, 0, file.size, (written, total) => {
+      const pct = Math.min(98, 94 + Math.round((written / Math.max(1, total)) * 4));
+      onProgress?.(pct, 'Finalizing self-contained PDF output...');
+    });
+    if (tailBytes.byteLength > 0) {
+      await writer.writeBytes(tailBytes);
+    }
+    const finalized = await writer.finish('application/pdf');
+    if (finalized && finalized.size === totalBytes) {
+      return finalized;
+    }
+  } catch {
+    await writer.abort().catch(() => {});
+  }
+
+  // Last-resort fallback if browser OPFS storage is unavailable/full
+  onProgress?.(96, 'Finalizing incremental PDF...');
+  const baseSlice = file.slice(0, file.size, 'application/pdf');
+  if (tailBytes.byteLength === 0) {
+    return baseSlice;
+  }
   const tailBlob = new Blob([tailBytes as unknown as BlobPart], { type: 'application/pdf' });
   const composite = new Blob([baseSlice, tailBlob], { type: 'application/pdf' });
   registerBlobStreamDescriptor(composite, {
@@ -775,7 +805,7 @@ export async function rotatePdfPerPageDiskSlicedEngine(
   }
 
   if (rotatedCount === 0) {
-    return file.slice(0, file.size, 'application/pdf');
+    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
   }
 
   const tailBytes = appender.buildTailBytes(doc);
@@ -938,7 +968,7 @@ export async function addPageNumbersDiskSlicedEngine(
   }
 
   if (stampedCount === 0) {
-    return file.slice(0, file.size, 'application/pdf');
+    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
   }
 
   const tailBytes = appender.buildTailBytes(doc);
@@ -1052,7 +1082,7 @@ export async function cropPdfDiskSlicedEngine(
   }
 
   if (croppedCount === 0) {
-    return file.slice(0, file.size, 'application/pdf');
+    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
   }
 
   const tailBytes = appender.buildTailBytes(doc);
@@ -1227,7 +1257,7 @@ export async function resizePdfDiskSlicedEngine(
   }
 
   if (resizedCount === 0) {
-    return file.slice(0, file.size, 'application/pdf');
+    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
   }
 
   const tailBytes = appender.buildTailBytes(doc);

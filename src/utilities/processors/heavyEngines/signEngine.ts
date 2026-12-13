@@ -359,7 +359,7 @@ export async function signPdfFileEngine(
             isStampMode: options.mode === 'stamp',
           },
         }),
-        { transfer: [workerPngCopy] }
+        { transfer: [workerPngCopy], onProgress: options.onProgress, inactivityTimeoutMs: 60_000 }
       );
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;

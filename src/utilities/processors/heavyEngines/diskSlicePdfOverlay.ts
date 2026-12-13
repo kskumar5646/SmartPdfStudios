@@ -23,7 +23,7 @@ import {
 import type { SignPdfOptions } from './signEngine';
 import type { WatermarkPdfOptions } from './watermarkEngine';
 import { computeRealisticSignatureSize } from './signatureArtwork';
-import { createYieldController } from './opfsDiskStreamWriter';
+import { createYieldController, OpfsDiskStreamWriter } from './opfsDiskStreamWriter';
 
 const ASCII_ENCODER = new TextEncoder();
 
@@ -631,6 +631,27 @@ async function assembleIncrementalPdfBlob(
     return new Blob([ab, tailBytes as unknown as BlobPart], { type: 'application/pdf' });
   }
 
+  onProgress?.(94, 'Writing self-contained incremental PDF to browser storage...');
+  const writer = new OpfsDiskStreamWriter({
+    expectedBytes: file.size + tailBytes.byteLength,
+    allowZeroCopyFallback: true,
+    useSyncWorker: false,
+  });
+  try {
+    await writer.writeFileSlice(file, 0, file.size, (written, total) => {
+      const pct = Math.min(98, 94 + Math.round((written / Math.max(1, total)) * 4));
+      onProgress?.(pct, 'Finalizing self-contained PDF output...');
+    });
+    await writer.writeBytes(tailBytes);
+    const finalized = await writer.finish('application/pdf');
+    if (finalized && finalized.size === file.size + tailBytes.byteLength) {
+      return finalized;
+    }
+  } catch {
+    await writer.abort().catch(() => {});
+  }
+
+  // Last-resort fallback if browser OPFS storage is unavailable/full
   onProgress?.(96, 'Finalizing zero-copy incremental PDF...');
   const baseSlice = file.slice(0, file.size);
   const tailBlob = new Blob([tailBytes as unknown as BlobPart], { type: 'application/pdf' });

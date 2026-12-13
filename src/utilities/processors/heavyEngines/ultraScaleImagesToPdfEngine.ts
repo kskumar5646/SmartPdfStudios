@@ -1067,10 +1067,23 @@ export async function runUltraScaleImagesToPdfEngine(
           }
         }
 
+        const prepareSingleImageSafe = (f: File): Promise<PreparedImageForPdf | null> => {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const timeoutP = new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), 20_000);
+          });
+          return Promise.race([
+            prepareSingleImage(f).catch(() => null),
+            timeoutP,
+          ]).finally(() => {
+            if (timer !== null) clearTimeout(timer);
+          });
+        };
+
         const preparedBatch =
           batchFiles.length === 1
-            ? [await prepareSingleImage(batchFiles[0])]
-            : await Promise.all(batchFiles.map((f) => prepareSingleImage(f)));
+            ? [await prepareSingleImageSafe(batchFiles[0])]
+            : await Promise.all(batchFiles.map((f) => prepareSingleImageSafe(f)));
 
         for (let b = 0; b < preparedBatch.length; b++) {
           const item = preparedBatch[b];

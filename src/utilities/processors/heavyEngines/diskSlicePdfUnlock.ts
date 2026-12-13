@@ -870,14 +870,33 @@ export async function unlockPdfDiskSlicedEngine(
       return { blob, pagesUnlocked: totalPages, usedRebuild: false };
     }
 
-    // Already completely unrestricted & unencrypted -> clean downloadable copy (zero-copy above 24 MB!)
+    // Already completely unrestricted & unencrypted -> clean self-contained downloadable copy
     onProgress?.(90, 'Finalizing unrestricted PDF...');
-    let blob: Blob;
+    let blob: Blob | null = null;
     if (file.size <= 24 * 1024 * 1024) {
       const ab = await file.arrayBuffer();
       blob = new Blob([ab], { type: 'application/pdf' });
     } else {
-      blob = file.slice(0, file.size, 'application/pdf');
+      const writer = new OpfsDiskStreamWriter({
+        expectedBytes: file.size,
+        allowZeroCopyFallback: true,
+        useSyncWorker: false,
+      });
+      try {
+        await writer.writeFileSlice(file, 0, file.size, (written, total) => {
+          const pct = Math.min(98, 90 + Math.round((written / Math.max(1, total)) * 8));
+          onProgress?.(pct, 'Writing self-contained unlocked PDF...');
+        });
+        const finalized = await writer.finish('application/pdf');
+        if (finalized && finalized.size === file.size) {
+          blob = finalized;
+        }
+      } catch {
+        await writer.abort().catch(() => {});
+      }
+      if (!blob) {
+        blob = file.slice(0, file.size, 'application/pdf');
+      }
     }
     return { blob, pagesUnlocked: totalPages, usedRebuild: false };
   }

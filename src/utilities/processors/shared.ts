@@ -375,6 +375,16 @@ function ensureTypedZeroCopyBlob(blob: Blob, expectedMime?: string): Blob {
   return new Blob([blob], { type: expectedMime });
 }
 
+function withDownloadTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 async function resolveReadableSourceBlob(rawBlob: Blob, expectedMime?: string): Promise<Blob> {
   const desc = getBlobStreamDescriptor(rawBlob);
   const targetMime =
@@ -386,7 +396,10 @@ async function resolveReadableSourceBlob(rawBlob: Blob, expectedMime?: string): 
       const freshParts: Blob[] = [];
       let totalFresh = 0;
       for (const seg of desc.segments) {
-        const part = seg.kind === 'opfs' ? await seg.handle.getFile() : seg.blob;
+        const part =
+          seg.kind === 'opfs'
+            ? await withDownloadTimeout(seg.handle.getFile(), 8_000, 'OPFS file handle read')
+            : seg.blob;
         if (!part || part.size === 0) {
           throw new Error('Empty output segment');
         }
@@ -977,8 +990,8 @@ export async function saveBlobReliably(
   const directBlobMaxBytes = (isMobile ? 380 : 1536) * 1024 * 1024;
 
   // SYNCHRONOUS USER-GESTURE FAST PATH (0 awaits before `<a download>.click()`!):
-  // Preserves transient user-gesture activation on Safari, Firefox, Mobile Chrome & strict Desktop Chrome
-  // whenever we already hold a verified live non-OPFS `blob:` URL within the safe direct ceiling.
+  // Preserves transient user-gesture activation on Safari, Firefox, Mobile Chrome, iFrames & strict Desktop Chrome
+  // for ANY verified live `blob:` URL (including OPFS-backed Files already verified on finish()!) within safe ceiling.
   if (
     options?.existingBlobUrl &&
     options.existingBlobUrl.startsWith('blob:') &&
@@ -987,13 +1000,12 @@ export async function saveBlobReliably(
     const trackedSync = getTrackedBlobByUrl(options.existingBlobUrl);
     if (trackedSync && trackedSync.size > 0 && trackedSync.size <= directBlobMaxBytes) {
       const trackedDesc = getBlobStreamDescriptor(trackedSync);
-      const isNonOpfsLiveBlob = !trackedDesc || !trackedDesc.storedInBrowserOpfs;
       const syncExpectedMime = inferDownloadMime(safeName, trackedDesc?.mimeType || trackedSync.type);
       const mimeCompatible =
         !syncExpectedMime ||
         !trackedSync.type ||
         trackedSync.type.toLowerCase() === syncExpectedMime.toLowerCase();
-      if (isNonOpfsLiveBlob && mimeCompatible) {
+      if (mimeCompatible) {
         triggerAnchorDownload(options.existingBlobUrl, safeName, 0);
         options?.onProgress?.(100, trackedSync.size, trackedSync.size);
         return { saved: true, bytesWritten: trackedSync.size, method: 'blob-url' };
@@ -1142,7 +1154,11 @@ export async function saveBlobReliably(
   }
 
   try {
-    const headProbe = await sourceBlob.slice(0, Math.min(64, sourceBlob.size)).arrayBuffer();
+    const headProbe = await withDownloadTimeout(
+      sourceBlob.slice(0, Math.min(64, sourceBlob.size)).arrayBuffer(),
+      6_000,
+      'Output readability probe'
+    );
     if (headProbe.byteLength === 0) {
       throw new Error('Output file is no longer readable from browser storage. Please click Process again.');
     }

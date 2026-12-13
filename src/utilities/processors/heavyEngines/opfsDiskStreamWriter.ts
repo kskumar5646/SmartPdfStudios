@@ -101,6 +101,18 @@ function yieldTick(): Promise<void> {
   return new Promise((r) => setTimeout(r, 0));
 }
 
+function withOpTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 /**
  * Time-budgeted UI yielder: yields at most once every `budgetMs` ms (default 45 ms),
  * preventing thousands of 4–16 ms `setTimeout(0)` browser timer clamps while keeping UI responsive.
@@ -319,8 +331,8 @@ async function getOpfsCacheDir(): Promise<FileSystemDirectoryHandle | null> {
     ) {
       return null;
     }
-    const root = await navigator.storage.getDirectory();
-    return await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
+    const root = await withOpTimeout(navigator.storage.getDirectory(), 6_000, 'OPFS root directory');
+    return await withOpTimeout(root.getDirectoryHandle(OPFS_DIR_NAME, { create: true }), 6_000, 'OPFS cache dir');
   } catch {
     return null;
   }
@@ -334,9 +346,10 @@ async function getOpfsCacheDir(): Promise<FileSystemDirectoryHandle | null> {
  */
 export async function cleanupOldOpfsOutputs(keepLatest = 1): Promise<void> {
   const cleanupStartTs = Date.now();
+  const cleanupDeadline = cleanupStartTs + 3_500;
   try {
     const dir = await getOpfsCacheDir();
-    if (!dir) return;
+    if (!dir || Date.now() >= cleanupDeadline) return;
 
     const keepSet = new Set(keepLatest > 0 ? createdOpfsFiles.slice(-keepLatest) : []);
     if (keepLatest > 0) {
@@ -351,7 +364,11 @@ export async function cleanupOldOpfsOutputs(keepLatest = 1): Promise<void> {
       entries?: () => AsyncIterableIterator<[string, FileSystemHandle]>;
     };
     if (typeof iterDir.entries === 'function') {
-      for await (const [name] of iterDir.entries()) {
+      const iter = iterDir.entries();
+      while (Date.now() < cleanupDeadline) {
+        const nextItem = await withOpTimeout(iter.next(), Math.max(500, cleanupDeadline - Date.now()), 'OPFS entries');
+        if (nextItem.done) break;
+        const [name] = nextItem.value;
         if (
           !name.startsWith('sps_out_') ||
           keepSet.has(name) ||
@@ -371,9 +388,10 @@ export async function cleanupOldOpfsOutputs(keepLatest = 1): Promise<void> {
     }
 
     for (const name of toDelete) {
+      if (Date.now() >= cleanupDeadline) break;
       if (openOpfsFileNames.has(name) || isOpfsFileProtected(name)) continue;
       try {
-        await dir.removeEntry(name);
+        await withOpTimeout(dir.removeEntry(name), Math.max(500, cleanupDeadline - Date.now()), 'OPFS removeEntry');
       } catch {
         // File might still be open/locked; ignore cleanly
       }
@@ -702,7 +720,7 @@ export class OpfsDiskStreamWriter {
     if (this.directWritable) return true;
     if (!this.directFileHandle) return false;
     try {
-      const w = await this.directFileHandle.createWritable();
+      const w = await withOpTimeout(this.directFileHandle.createWritable(), 15_000, 'Direct disk createWritable');
       this.directWritable = w;
       this.opfsMode = 'disabled';
       return true;
@@ -778,7 +796,8 @@ export class OpfsDiskStreamWriter {
     const w = this.ensureSyncWorker();
     if (!w) return Promise.resolve({ id: 0, ok: false, unsupported: true });
     const id = ++this.syncSeq;
-    const timeoutMs = payload.cmd === 'open' ? 10_000 : 35_000;
+    const timeoutMs =
+      payload.cmd === 'open' ? 8_000 : payload.cmd === 'close' || payload.cmd === 'abort' ? 15_000 : 20_000;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.syncPending.delete(id);
@@ -841,7 +860,7 @@ export class OpfsDiskStreamWriter {
   private async hasOpfsHeadroom(): Promise<boolean> {
     try {
       if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.estimate === 'function') {
-        const est = await navigator.storage.estimate();
+        const est = await withOpTimeout(navigator.storage.estimate(), 3_000, 'OPFS storage estimate');
         if (typeof est.quota === 'number' && typeof est.usage === 'number' && est.quota > 0) {
           const avail = est.quota - est.usage;
           // Only stop opening new OPFS segments when remaining browser quota drops below 384 MB
@@ -868,7 +887,11 @@ export class OpfsDiskStreamWriter {
     openOpfsFileNames.add(fileName);
 
     try {
-      const handle = await this.opfsDir.getFileHandle(fileName, { create: true });
+      const handle = await withOpTimeout(
+        this.opfsDir.getFileHandle(fileName, { create: true }),
+        6_000,
+        'OPFS getFileHandle'
+      );
 
       // Fast path 1 (Dedicated Worker thread): Direct native SyncAccessHandle -> ZERO nested worker IPC & ZERO .crswap!
       const maybeCreateSync = (
@@ -883,7 +906,7 @@ export class OpfsDiskStreamWriter {
       ).createSyncAccessHandle;
       if (typeof window === 'undefined' && typeof maybeCreateSync === 'function') {
         try {
-          const syncH = await maybeCreateSync.call(handle);
+          const syncH = await withOpTimeout(maybeCreateSync.call(handle), 6_000, 'OPFS createSyncAccessHandle');
           try {
             syncH.truncate?.(0);
           } catch {
@@ -934,18 +957,22 @@ export class OpfsDiskStreamWriter {
           // on `fileName` can NEVER trigger NoModificationAllowedError!
           openOpfsFileNames.delete(fileName);
           try {
-            await this.opfsDir.removeEntry(fileName);
+            await withOpTimeout(this.opfsDir.removeEntry(fileName), 3_000, 'OPFS removeEntry');
           } catch {
             // ignore if locked
           }
           const fallbackIdx = this.segmentCounter++;
           targetFileName = `sps_out_${Date.now()}_${this.writerId}_s${String(fallbackIdx).padStart(3, '0')}.bin`;
           openOpfsFileNames.add(targetFileName);
-          targetHandle = await this.opfsDir.getFileHandle(targetFileName, { create: true });
+          targetHandle = await withOpTimeout(
+            this.opfsDir.getFileHandle(targetFileName, { create: true }),
+            6_000,
+            'OPFS fallback getFileHandle'
+          );
         }
       }
 
-      const writable = await targetHandle.createWritable();
+      const writable = await withOpTimeout(targetHandle.createWritable(), 10_000, 'OPFS createWritable');
       this.opfsHandle = targetHandle;
       this.opfsFileName = targetFileName;
       this.writable = writable;
@@ -1049,30 +1076,34 @@ export class OpfsDiskStreamWriter {
     } else if (w) {
       if (expectedSegBytes === 0) {
         try {
-          await w.abort();
+          await withOpTimeout(w.abort(), 5_000, 'OPFS abort');
         } catch {
           // ignore
         }
         if (fileName) {
           openOpfsFileNames.delete(fileName);
           try {
-            if (this.opfsDir) await this.opfsDir.removeEntry(fileName);
+            if (this.opfsDir) await withOpTimeout(this.opfsDir.removeEntry(fileName), 3_000, 'OPFS removeEntry');
           } catch {
             // ignore
           }
         }
         return;
       }
-      await w.close();
+      await withOpTimeout(w.close(), 30_000, 'OPFS segment close');
     }
 
-    const diskFile = await h.getFile();
+    const diskFile = await withOpTimeout(h.getFile(), 10_000, 'OPFS segment getFile');
     if (diskFile.size !== expectedSegBytes) {
       throw new Error(
         `Browser storage segment verification failed (expected ${expectedSegBytes} bytes, got ${diskFile.size} bytes).`
       );
     }
-    const headProbe = await diskFile.slice(0, Math.min(64, diskFile.size)).arrayBuffer();
+    const headProbe = await withOpTimeout(
+      diskFile.slice(0, Math.min(64, diskFile.size)).arrayBuffer(),
+      6_000,
+      'OPFS segment read probe'
+    );
     if (headProbe.byteLength === 0) {
       throw new Error('Browser storage segment could not be read back cleanly.');
     }
@@ -1176,7 +1207,11 @@ export class OpfsDiskStreamWriter {
     }
 
     try {
-      await this.writable!.write(view as unknown as FileSystemWriteChunkType);
+      await withOpTimeout(
+        this.writable!.write(view as unknown as FileSystemWriteChunkType),
+        25_000,
+        'OPFS chunk write'
+      );
       this.currentSegBytes += view.byteLength;
     } catch (writeErr) {
       if (this.currentSegBytes === 0) {
@@ -1230,10 +1265,22 @@ export class OpfsDiskStreamWriter {
   ): Promise<void> {
     const expectedWithBackup = committedBytes + (inFlightBackup ? inFlightBackup.byteLength : 0);
     let diskFile: File | null = null;
-    try {
-      diskFile = await handle.getFile();
-    } catch {
-      diskFile = null;
+    // Allow OS/Chrome up to 3 brief retries to release SyncAccessHandle file lock after worker.terminate()
+    const retryDelays = [0, 150, 350];
+    for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+      if (retryDelays[attempt] > 0) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+      }
+      try {
+        const candidate = await withOpTimeout(handle.getFile(), 6_000, 'OPFS recovery getFile');
+        if (candidate && (candidate.size === expectedWithBackup || candidate.size >= committedBytes)) {
+          diskFile = candidate;
+          break;
+        }
+        diskFile = candidate;
+      } catch {
+        diskFile = null;
+      }
     }
 
     if (diskFile && diskFile.size > 0 && diskFile.size === expectedWithBackup) {
@@ -1789,12 +1836,12 @@ export class OpfsDiskStreamWriter {
       if (this.inFlightDirectWrite) {
         const pending = this.inFlightDirectWrite;
         this.inFlightDirectWrite = null;
-        await pending;
+        await withOpTimeout(pending, 30_000, 'Direct disk write flush');
       }
       const dw = this.directWritable;
       const dh = this.directFileHandle;
       this.directWritable = null;
-      await dw.close();
+      await withOpTimeout(dw.close(), 60_000, 'Direct disk file close');
       this.savedToDirectFile = true;
       this.closed = true;
       this.stageBuf = new Uint8Array(0);
@@ -1802,7 +1849,7 @@ export class OpfsDiskStreamWriter {
       this.completedSegments = [];
       let directBlob: Blob;
       try {
-        const diskFile = dh ? await dh.getFile() : null;
+        const diskFile = dh ? await withOpTimeout(dh.getFile(), 10_000, 'Direct disk getFile') : null;
         directBlob =
           diskFile && diskFile.size > 0
             ? diskFile.slice(0, diskFile.size, mimeType)

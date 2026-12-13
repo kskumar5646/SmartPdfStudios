@@ -6,7 +6,9 @@ import { ProcessingProgressCard } from './ProcessingProgressCard';
 import { ToolHowToGuideCard } from './workspace/ToolHowToGuideCard';
 import {
   createChainedFileFromBlob,
+  createTrackedBlobUrl,
   protectBlobOpfsSegments,
+  revokeTrackedBlobUrl,
   saveBlobReliably,
 } from '../utilities/processors/shared';
 import { isToolCompatibleWithOutput } from '../tools/toolSearchHelper';
@@ -113,54 +115,99 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   const [progress, setProgress] = useState(0);
   const [stageMsg, setStageMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [downloadToast, setDownloadToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [downloadToast, setDownloadToast] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+    directUrl?: string;
+    directFilename?: string;
+  } | null>(null);
   const downloadToastTimerRef = useRef<number | null>(null);
+  const blobUrlCacheRef = useRef<WeakMap<Blob, string>>(new WeakMap());
+  const trackedUrlsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    const urls = trackedUrlsRef.current;
     return () => {
       if (downloadToastTimerRef.current !== null) {
         window.clearTimeout(downloadToastTimerRef.current);
       }
+      urls.forEach((u) => revokeTrackedBlobUrl(u));
+      urls.clear();
     };
   }, []);
 
-  const showDownloadToast = (kind: 'ok' | 'err', text: string) => {
-    setDownloadToast({ kind, text });
+  const getOrCreateTrackedDownloadUrl = (blob: Blob): string => {
+    const cached = blobUrlCacheRef.current.get(blob);
+    if (cached) return cached;
+    const url = createTrackedBlobUrl(blob);
+    blobUrlCacheRef.current.set(blob, url);
+    trackedUrlsRef.current.add(url);
+    return url;
+  };
+
+  const showDownloadToast = (
+    kind: 'ok' | 'err',
+    text: string,
+    direct?: { url: string; filename: string }
+  ) => {
+    setDownloadToast({
+      kind,
+      text,
+      directUrl: direct?.url,
+      directFilename: direct?.filename,
+    });
     if (downloadToastTimerRef.current !== null) {
       window.clearTimeout(downloadToastTimerRef.current);
     }
     downloadToastTimerRef.current = window.setTimeout(() => {
       setDownloadToast(null);
       downloadToastTimerRef.current = null;
-    }, 3800);
+    }, direct ? 8500 : 4200);
   };
 
   const downloadBlob = async (blob: Blob, filename: string) => {
+    if (!blob || blob.size === 0) {
+      showDownloadToast(
+        'err',
+        isHi
+          ? 'फ़ाइल खाली (0 bytes) है। कृपया दोबारा प्रोसेस करें।'
+          : 'Output file is empty (0 bytes). Please process again.'
+      );
+      return;
+    }
+    // Create/retrieve tracked blob URL synchronously BEFORE any await so saveBlobReliably
+    // runs its 0-await user-gesture fast path across Safari, Firefox, Mobile Chrome & iFrames.
+    const existingBlobUrl = getOrCreateTrackedDownloadUrl(blob);
     try {
-      const outcome = await saveBlobReliably(async () => blob, filename);
+      const outcome = await saveBlobReliably(async () => blob, filename, {
+        existingBlobUrl,
+      });
       if (outcome.cancelled) return;
       if (outcome.saved) {
         const sizeText = formatBytes(outcome.bytesWritten || blob.size);
         showDownloadToast(
           'ok',
           isHi
-            ? `डाउनलोड हुआ — ${filename} (${sizeText})`
-            : `Downloaded — ${filename} (${sizeText})`
+            ? `डाउनलोड शुरू हुआ — ${filename} (${sizeText})`
+            : `Download started — ${filename} (${sizeText})`,
+          { url: existingBlobUrl, filename }
         );
       } else {
         showDownloadToast(
           'err',
           isHi
-            ? 'डाउनलोड पूरा नहीं हो सका। कृपया दोबारा कोशिश करें।'
-            : 'Download could not be completed. Please try again.'
+            ? 'ऑटो डाउनलोड नहीं हो सका — नीचे Direct Save पर क्लिक करें।'
+            : 'Auto-download blocked — tap Direct Save to save the file.',
+          { url: existingBlobUrl, filename }
         );
       }
     } catch {
       showDownloadToast(
         'err',
         isHi
-          ? 'डाउनलोड के दौरान त्रुटि आई। कृपया दोबारा कोशिश करें।'
-          : 'An error occurred during download. Please try again.'
+          ? 'डाउनलोड के दौरान त्रुटि आई — Direct Save का उपयोग करें।'
+          : 'Download error — use Direct Save link to save the file.',
+        { url: existingBlobUrl, filename }
       );
     }
   };
@@ -1017,23 +1064,35 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Download Confirmation Toast */}
+      {/* Download Confirmation Toast with Direct Save Backup Link */}
       {downloadToast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 left-5 sm:left-auto z-50 max-w-md px-4 py-3 rounded-xl shadow-lg border text-xs sm:text-sm font-medium flex items-center gap-2.5 ${
+          className={`fixed bottom-5 right-5 left-5 sm:left-auto z-50 max-w-md px-4 py-3 rounded-xl shadow-lg border text-xs sm:text-sm font-medium flex items-center justify-between gap-3 ${
             downloadToast.kind === 'ok'
               ? 'bg-emerald-50 dark:bg-emerald-950/95 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100'
               : 'bg-rose-50 dark:bg-rose-950/95 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-100'
           }`}
         >
-          {downloadToast.kind === 'ok' ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-          ) : (
-            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+          <div className="flex items-center gap-2.5 min-w-0">
+            {downloadToast.kind === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            )}
+            <span className="truncate">{downloadToast.text}</span>
+          </div>
+          {downloadToast.directUrl && downloadToast.directFilename && (
+            <a
+              href={downloadToast.directUrl}
+              download={downloadToast.directFilename}
+              className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-current/20 text-[11px] font-semibold hover:opacity-90 transition-opacity"
+            >
+              <Download className="w-3 h-3" />
+              {isHi ? 'डायरेक्ट सेव' : 'Direct Save'}
+            </a>
           )}
-          <span className="truncate">{downloadToast.text}</span>
         </div>
       )}
 

@@ -248,7 +248,11 @@ export async function protectPdfFileEngine(
           alreadyFlattened,
         },
       }),
-      { transfer: transfers }
+      {
+        transfer: transfers,
+        onProgress: options.onProgress,
+        inactivityTimeoutMs: 60_000,
+      }
     );
   };
 
@@ -371,16 +375,23 @@ export async function unlockPdfFileEngine(
         const workerRes = await runIsolatedHeavyWorker<
           SecurityWorkerJob,
           { blob: Blob; pagesUnlocked: number }
-        >(createSecurityWorker, (id) => ({
-          id,
-          kind: 'unlock-vector',
-          file,
-          options: {
-            pageList,
-            flattenForms: options?.flattenForms,
-            stripMetadata: options?.stripMetadata,
-          },
-        }));
+        >(
+          createSecurityWorker,
+          (id) => ({
+            id,
+            kind: 'unlock-vector',
+            file,
+            options: {
+              pageList,
+              flattenForms: options?.flattenForms,
+              stripMetadata: options?.stripMetadata,
+            },
+          }),
+          {
+            onProgress: options?.onProgress,
+            inactivityTimeoutMs: 60_000,
+          }
+        );
         return {
           blob: workerRes.blob,
           pagesUnlocked: workerRes.pagesUnlocked,
