@@ -23014,64 +23014,99 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       );
                     }
                     if (!processingState.resultUrl) return null;
+
+                    const safeDlName = sanitizeDownloadFilename(
+                      processingState.resultFileName || 'document.pdf'
+                    );
+                    const isMobileDl =
+                      typeof navigator !== 'undefined' &&
+                      /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent || '');
+                    const directAnchorLimitBytes = (isMobileDl ? 380 : 1536) * 1024 * 1024;
+                    const trackedLiveBlob = processingState.resultUrl.startsWith('blob:')
+                      ? getTrackedBlobByUrl(processingState.resultUrl)
+                      : undefined;
+                    const useNativeDirectAnchor =
+                      downloadProgressPct === null &&
+                      Boolean(trackedLiveBlob && trackedLiveBlob.size > 0 && trackedLiveBlob.size <= directAnchorLimitBytes);
+
+                    const downloadBtnLabel =
+                      downloadProgressPct !== null ? (
+                        <>
+                          <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                          <span className="truncate">
+                            {downloadProgressLabel
+                              ? downloadProgressLabel
+                              : downloadProgressPct > 1
+                                ? `${tx('Downloading')} ${downloadProgressPct}%`
+                                : tx('Starting download...')}
+                          </span>
+                        </>
+                      ) : processingState.savedDirectlyToDisk && !processingState.savedDirectlyToFolder ? (
+                        <>
+                          <Download className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{tx('Download Copy')}</span>
+                        </>
+                      ) : processingState.resultFileName?.toLowerCase().endsWith('.zip') ? (
+                        <>
+                          <Archive className="w-4 h-4 shrink-0" />
+                          <span className="truncate">
+                            {tx('Download ZIP')} {files.length > 1 ? `(${files.length})` : ''}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{t.download}</span>
+                        </>
+                      );
+
+                    const downloadBtnClass =
+                      'flex-1 min-w-[135px] sm:min-w-0 sm:w-full py-2.5 px-4 rounded-lg text-white font-bold text-sm shadow-xs flex items-center justify-center gap-2 transition active:scale-98 cursor-pointer disabled:opacity-75 bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] dark:border dark:border-blue-400/35 text-center';
+
+                    if (useNativeDirectAnchor && trackedLiveBlob) {
+                      return (
+                        <a
+                          href={processingState.resultUrl}
+                          download={safeDlName}
+                          rel="noopener"
+                          onClick={() => {
+                            setDownloadFeedback({
+                              kind: 'ok',
+                              text: `${tx('Downloaded')} (${formatBytes(trackedLiveBlob.size)})`,
+                            });
+                          }}
+                          className={downloadBtnClass}
+                        >
+                          {downloadBtnLabel}
+                        </a>
+                      );
+                    }
+
                     return (
-                      <button
-                        type="button"
-                        disabled={downloadProgressPct !== null}
-                        onClick={() => {
-                          void handleDownload();
-                        }}
-                        className="flex-1 min-w-[135px] sm:min-w-0 sm:w-full py-2.5 px-4 rounded-lg text-white font-bold text-sm shadow-xs flex items-center justify-center gap-2 transition active:scale-98 cursor-pointer disabled:opacity-75 bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] dark:border dark:border-blue-400/35 text-center"
-                      >
-                        {downloadProgressPct !== null ? (
-                          <>
-                            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                            <span className="truncate">
-                              {downloadProgressLabel
-                                ? downloadProgressLabel
-                                : downloadProgressPct > 1
-                                  ? `${tx('Downloading')} ${downloadProgressPct}%`
-                                  : tx('Starting download...')}
-                            </span>
-                          </>
-                        ) : processingState.savedDirectlyToDisk && !processingState.savedDirectlyToFolder ? (
-                          <>
-                            <Download className="w-4 h-4 shrink-0" />
-                            <span className="truncate">{tx('Download Copy')}</span>
-                          </>
-                        ) : processingState.resultFileName?.toLowerCase().endsWith('.zip') ? (
-                          <>
-                            <Archive className="w-4 h-4 shrink-0" />
-                            <span className="truncate">
-                              {tx('Download ZIP')} {files.length > 1 ? `(${files.length})` : ''}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <Download className="w-4 h-4 shrink-0" />
-                            <span className="truncate">{t.download}</span>
-                          </>
+                      <>
+                        <button
+                          type="button"
+                          disabled={downloadProgressPct !== null}
+                          onClick={() => {
+                            void handleDownload();
+                          }}
+                          className={downloadBtnClass}
+                        >
+                          {downloadBtnLabel}
+                        </button>
+                        {processingState.resultUrl.startsWith('blob:') && processingState.resultFileName && (
+                          <a
+                            href={processingState.resultUrl}
+                            download={safeDlName}
+                            rel="noopener"
+                            className="w-full text-center text-[11px] font-semibold text-[#072a66] dark:text-blue-300 hover:underline py-0.5"
+                          >
+                            {tx('Direct Save Link (if download did not start)')}
+                          </a>
                         )}
-                      </button>
+                      </>
                     );
                   })()}
-                  {processingState.resultUrl &&
-                    processingState.resultUrl.startsWith('blob:') &&
-                    processingState.resultFileName &&
-                    !(
-                      processingState.savedDirectlyToDisk &&
-                      !processingState.savedDirectlyToFolder &&
-                      (getTrackedBlobByUrl(processingState.resultUrl)?.size ?? 0) === 0
-                    ) && (
-                      <a
-                        href={processingState.resultUrl}
-                        download={sanitizeDownloadFilename(processingState.resultFileName)}
-                        rel="noopener"
-                        className="w-full text-center text-[11px] font-semibold text-[#072a66] dark:text-blue-300 hover:underline py-0.5"
-                      >
-                        {tx('Direct Save Link (if download did not start)')}
-                      </a>
-                    )}
                   {downloadFeedback && (
                     <div
                       className={`w-full text-[11px] font-semibold text-center px-2 py-1 rounded-md ${

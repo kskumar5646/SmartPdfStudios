@@ -1074,12 +1074,11 @@ export async function saveBlobReliably(
       }>;
     }>;
   };
+  // Never auto-open an OS "Save As" picker — always route downloads straight into the browser's
+  // native Download Manager (via direct `blob:` link or `/download-sw.js` HTTP stream) like iLovePDF.
   const shouldFallbackToPicker =
-    options?.preferDirectPicker === true ||
-    (!isMobile &&
-      isTopLevel &&
-      totalSize >= 1.5 * 1024 * 1024 * 1024 &&
-      typeof winAny.showSaveFilePicker === 'function');
+    options?.preferDirectPicker === true &&
+    typeof winAny.showSaveFilePicker === 'function';
 
   if (shouldFallbackToPicker && typeof winAny.showSaveFilePicker === 'function') {
     try {
