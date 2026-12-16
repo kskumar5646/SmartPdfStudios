@@ -45,6 +45,7 @@ export type SupportedLanguage =
   | 'es'
   | 'fr'
   | 'pt'
+  | 'id'
   | 'ru'
   | 'ar'
   | 'zh'

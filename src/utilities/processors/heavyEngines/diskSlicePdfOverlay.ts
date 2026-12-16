@@ -24,6 +24,8 @@ import type { SignPdfOptions } from './signEngine';
 import type { WatermarkPdfOptions } from './watermarkEngine';
 import { computeRealisticSignatureSize } from './signatureArtwork';
 import { createYieldController, OpfsDiskStreamWriter } from './opfsDiskStreamWriter';
+import { PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import { registerCancelableTask } from './workerRegistry';
 
 const ASCII_ENCODER = new TextEncoder();
 
@@ -624,10 +626,13 @@ class IncrementalPdfAppender {
 async function assembleIncrementalPdfBlob(
   file: File,
   tailBytes: Uint8Array,
-  onProgress?: (pct: number, msg: string) => void
+  onProgress?: (pct: number, msg: string) => void,
+  checkCancelled?: () => void
 ): Promise<Blob> {
+  checkCancelled?.();
   if (file.size <= 24 * 1024 * 1024) {
     const ab = await file.arrayBuffer();
+    checkCancelled?.();
     return new Blob([ab, tailBytes as unknown as BlobPart], { type: 'application/pdf' });
   }
 
@@ -635,20 +640,23 @@ async function assembleIncrementalPdfBlob(
   const writer = new OpfsDiskStreamWriter({
     expectedBytes: file.size + tailBytes.byteLength,
     allowZeroCopyFallback: true,
-    useSyncWorker: false,
+    useSyncWorker: true,
   });
   try {
     await writer.writeFileSlice(file, 0, file.size, (written, total) => {
+      checkCancelled?.();
       const pct = Math.min(98, 94 + Math.round((written / Math.max(1, total)) * 4));
       onProgress?.(pct, 'Finalizing self-contained PDF output...');
     });
+    checkCancelled?.();
     await writer.writeBytes(tailBytes);
     const finalized = await writer.finish('application/pdf');
     if (finalized && finalized.size === file.size + tailBytes.byteLength) {
       return finalized;
     }
-  } catch {
+  } catch (err) {
     await writer.abort().catch(() => {});
+    if (err instanceof Error && err.message === PROCESSING_CANCELLED_TOKEN) throw err;
   }
 
   // Last-resort fallback if browser OPFS storage is unavailable/full
@@ -884,6 +892,15 @@ export async function signPdfDiskSlicedEngine(
   options: SignPdfOptions,
   onProgress?: (pct: number, msg: string) => void
 ): Promise<{ blob: Blob; pagesSigned: number; previewPage: number }> {
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+  try {
+  checkCancelled();
   const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
   onProgress?.(10, `Indexing ${fileMb} MB PDF via zero-copy disk slicing...`);
 
@@ -942,6 +959,7 @@ export async function signPdfDiskSlicedEngine(
 
   try {
     for (let batchStart = 0; batchStart < uniqueTargetPages.length; batchStart += PAGE_BATCH) {
+      checkCancelled();
       const batchPages = uniqueTargetPages.slice(batchStart, batchStart + PAGE_BATCH);
       const batchObjNums = batchPages
         .map((pNum) => doc.pages[pNum - 1]?.objNum || 0)
@@ -1047,8 +1065,9 @@ export async function signPdfDiskSlicedEngine(
       }
     }
 
+    checkCancelled();
     const tailBytes = appender.buildTailBytes(doc);
-    const blob = await assembleIncrementalPdfBlob(file, tailBytes, onProgress);
+    const blob = await assembleIncrementalPdfBlob(file, tailBytes, onProgress, checkCancelled);
 
     return {
       blob,
@@ -1057,6 +1076,9 @@ export async function signPdfDiskSlicedEngine(
     };
   } finally {
     doc.clearReadCache();
+  }
+  } finally {
+    unregisterCancel();
   }
 }
 
@@ -1085,6 +1107,15 @@ export async function watermarkPdfDiskSlicedEngine(
   },
   onProgress?: (pct: number, msg: string) => void
 ): Promise<Blob> {
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+  try {
+  checkCancelled();
   const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
   onProgress?.(10, `Indexing ${fileMb} MB PDF via zero-copy disk slicing...`);
 
@@ -1457,6 +1488,7 @@ function embedVectorTextWatermarkForm(
         appender.writePlainObject(meta.objNum, updatedPageBytes, pageGen);
 
         if ((i + 1) % 64 === 0 || i === targetPages.length - 1) {
+          checkCancelled();
           const pct = Math.min(82, 36 + Math.round(((i + 1) / Math.max(1, targetPages.length)) * 46));
           onProgress?.(pct, `Stamping lossless watermark (${i + 1}/${targetPages.length} pages)...`);
           await yieldIfNeeded();
@@ -1464,10 +1496,14 @@ function embedVectorTextWatermarkForm(
       }
     }
 
+    checkCancelled();
     const tailBytes = appender.buildTailBytes(doc);
-    return assembleIncrementalPdfBlob(file, tailBytes, onProgress);
+    return await assembleIncrementalPdfBlob(file, tailBytes, onProgress, checkCancelled);
   } finally {
     doc.clearReadCache();
+  }
+  } finally {
+    unregisterCancel();
   }
 }
 

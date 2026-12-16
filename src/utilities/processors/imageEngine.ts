@@ -18,85 +18,179 @@ import type {
   OcrPreprocessMode,
   OcrLayoutMode,
 } from './shared';
+import { registerCancelableTask } from './heavyEngines/workerRegistry';
+import { PROCESSING_CANCELLED_TOKEN } from '../qpdfWasmEngine';
+
+function isMobileImageDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return (
+    /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ||
+    (typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1)
+  );
+}
+
+/**
+ * Guaranteed cross-browser separable 3-pass box blur (Gaussian approximation) directly on RGBA ImageData.
+ * Works identically on iOS Safari, Android WebView, Firefox, Chrome, and Desktop Safari even when ctx.filter is ignored.
+ */
+function applyPixelGaussianBlurRgba(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  radius: number,
+  passes = 3
+): void {
+  const r = Math.max(1, Math.min(80, Math.round(radius)));
+  if (width < 2 || height < 2 || r < 1) return;
+  const tmp = new Uint8ClampedArray(data.length);
+  const windowSize = r * 2 + 1;
+
+  for (let pass = 0; pass < passes; pass++) {
+    // Horizontal pass: data -> tmp
+    for (let y = 0; y < height; y++) {
+      const rowOffset = y * width * 4;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
+      for (let k = -r; k <= r; k++) {
+        const cx = k < 0 ? 0 : k >= width ? width - 1 : k;
+        const idx = rowOffset + cx * 4;
+        sumR += data[idx];
+        sumG += data[idx + 1];
+        sumB += data[idx + 2];
+        sumA += data[idx + 3];
+      }
+      for (let x = 0; x < width; x++) {
+        const outIdx = rowOffset + x * 4;
+        tmp[outIdx] = Math.round(sumR / windowSize);
+        tmp[outIdx + 1] = Math.round(sumG / windowSize);
+        tmp[outIdx + 2] = Math.round(sumB / windowSize);
+        tmp[outIdx + 3] = Math.round(sumA / windowSize);
+
+        const removeX = x - r < 0 ? 0 : x - r;
+        const addX = x + r + 1 >= width ? width - 1 : x + r + 1;
+        const remIdx = rowOffset + removeX * 4;
+        const addIdx = rowOffset + addX * 4;
+        sumR += data[addIdx] - data[remIdx];
+        sumG += data[addIdx + 1] - data[remIdx + 1];
+        sumB += data[addIdx + 2] - data[remIdx + 2];
+        sumA += data[addIdx + 3] - data[remIdx + 3];
+      }
+    }
+
+    // Vertical pass: tmp -> data
+    const stride = width * 4;
+    for (let x = 0; x < width; x++) {
+      const colOffset = x * 4;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
+      for (let k = -r; k <= r; k++) {
+        const cy = k < 0 ? 0 : k >= height ? height - 1 : k;
+        const idx = cy * stride + colOffset;
+        sumR += tmp[idx];
+        sumG += tmp[idx + 1];
+        sumB += tmp[idx + 2];
+        sumA += tmp[idx + 3];
+      }
+      for (let y = 0; y < height; y++) {
+        const outIdx = y * stride + colOffset;
+        data[outIdx] = Math.round(sumR / windowSize);
+        data[outIdx + 1] = Math.round(sumG / windowSize);
+        data[outIdx + 2] = Math.round(sumB / windowSize);
+        data[outIdx + 3] = Math.round(sumA / windowSize);
+
+        const removeY = y - r < 0 ? 0 : y - r;
+        const addY = y + r + 1 >= height ? height - 1 : y + r + 1;
+        const remIdx = removeY * stride + colOffset;
+        const addIdx = addY * stride + colOffset;
+        sumR += tmp[addIdx] - tmp[remIdx];
+        sumG += tmp[addIdx + 1] - tmp[remIdx + 1];
+        sumB += tmp[addIdx + 2] - tmp[remIdx + 2];
+        sumA += tmp[addIdx + 3] - tmp[remIdx + 3];
+      }
+    }
+  }
+}
 
 
-// 1. Image Compression / Format Conversion using HTML5 Canvas (Progressive Anti-Blur Engine)
+// 1. Image Compression / Format Conversion using Studio MozJPEG WASM + PNG-8 + Anti-Blur Engine
 export async function compressImageFile(
   file: File,
   quality: number, // 0.1 to 1.0
   format: 'image/jpeg' | 'image/png' | 'image/webp' = 'image/jpeg',
   maxDimension?: number,
   bgColor = '#ffffff',
-  options?: { sharpenBoost?: boolean; contentProfile?: 'auto' | 'photo' | 'document' }
-): Promise<{ blob: Blob; width: number; height: number }> {
-  const sharpenBoost = options?.sharpenBoost !== false;
-  const contentProfile = options?.contentProfile || 'auto';
+  options?: {
+    sharpenBoost?: boolean;
+    contentProfile?: 'auto' | 'photo' | 'document';
+    baselineJpeg?: boolean;
+    targetDpi?: number;
+    signatureClean?: boolean;
+  }
+): Promise<{ blob: Blob; width: number; height: number; dpi?: number; isBaselineJpeg?: boolean }> {
+  try {
+    const { runStudioQualityImageCompression } = await import('./imageTargetKbEngine');
+    return await runStudioQualityImageCompression(file, quality, format, maxDimension, bgColor, options);
+  } catch {
+    // Graceful HTML5 Canvas fallback if WASM is unavailable
+    const sharpenBoost = options?.sharpenBoost !== false;
+    const contentProfile = options?.contentProfile || 'auto';
+    const img = await loadImageFromFile(file);
 
-  const img = await loadImageFromFile(file);
+    let width = img.width;
+    let height = img.height;
+    const effectiveMaxDim =
+      maxDimension && maxDimension > 0
+        ? maxDimension
+        : width * height > 25_000_000
+        ? 4800
+        : 0;
 
-  let width = img.width;
-  let height = img.height;
+    if (effectiveMaxDim > 0 && (width > effectiveMaxDim || height > effectiveMaxDim)) {
+      if (width > height) {
+        height = Math.max(1, Math.round((height * effectiveMaxDim) / width));
+        width = effectiveMaxDim;
+      } else {
+        width = Math.max(1, Math.round((width * effectiveMaxDim) / height));
+        height = effectiveMaxDim;
+      }
+    }
 
-  const effectiveMaxDim =
-    maxDimension && maxDimension > 0
-      ? maxDimension
-      : width * height > 25_000_000
-      ? 4800
+    const downscaleRatio = width / Math.max(1, img.width);
+    const sharpenStrength = sharpenBoost
+      ? downscaleRatio < 0.55
+        ? 0.28
+        : downscaleRatio < 0.92
+        ? 0.2
+        : 0.1
       : 0;
 
-  if (effectiveMaxDim > 0 && (width > effectiveMaxDim || height > effectiveMaxDim)) {
-    if (width > height) {
-      height = Math.max(1, Math.round((height * effectiveMaxDim) / width));
-      width = effectiveMaxDim;
-    } else {
-      width = Math.max(1, Math.round((width * effectiveMaxDim) / height));
-      height = effectiveMaxDim;
+    const canvas = drawImageProgressiveCrisp(img, width, height, bgColor, format, 0);
+    try {
+      if (sharpenStrength > 0.01 || contentProfile !== 'auto') {
+        applySmartPhotoClarity(canvas, contentProfile, sharpenStrength);
+      }
+      const blob = await canvasToBlobAsync(canvas, format, quality);
+      return { blob, width, height };
+    } finally {
+      releaseCanvas(canvas);
     }
-  }
-
-  const downscaleRatio = width / Math.max(1, img.width);
-  const sharpenStrength = sharpenBoost
-    ? downscaleRatio < 0.55
-      ? 0.28
-      : downscaleRatio < 0.92
-      ? 0.2
-      : 0.1
-    : 0;
-
-  const canvas = drawImageProgressiveCrisp(img, width, height, bgColor, format, 0);
-  try {
-    if (sharpenStrength > 0.01 || contentProfile !== 'auto') {
-      applySmartPhotoClarity(canvas, contentProfile, sharpenStrength);
-    }
-    const blob = await canvasToBlobAsync(canvas, format, quality);
-    return { blob, width, height };
-  } finally {
-    releaseCanvas(canvas);
   }
 }
 
-// 1a. Compress image crisply & legibly to match a Target File Size in KB (Full-Resolution-First MozJPEG & PNG-8 Engine)
+// 1a. Compress image crisply & legibly to match a Target File Size / Govt Exam Min–Max KB Band
 export async function compressImageToTargetSize(
   file: File,
   targetKb: number,
   format: 'image/jpeg' | 'image/png' | 'image/webp' = 'image/jpeg',
   maxDimension?: number,
   bgColor = '#ffffff',
-  options?: {
-    sharpenBoost?: boolean;
-    clarityPriority?: 'sharp' | 'balanced' | 'dimensions';
-    autoSharpFormat?: boolean;
-    contentProfile?: 'auto' | 'photo' | 'document';
-    strictSafetyMargin?: boolean;
-  }
-): Promise<{
-  blob: Blob;
-  width: number;
-  height: number;
-  appliedQuality: number;
-  usedFormat: 'image/jpeg' | 'image/png' | 'image/webp';
-  withinTarget: boolean;
-}> {
+  options?: import('./imageTargetKbEngine').TargetKbCompressOptions
+): Promise<import('./imageTargetKbEngine').TargetKbCompressResult> {
   const { runTargetKbImageCompression } = await import('./imageTargetKbEngine');
   return runTargetKbImageCompression(file, targetKb, format, maxDimension, bgColor, options);
 }
@@ -115,8 +209,11 @@ export async function resizeImageFile(
   }
 ): Promise<{ blob: Blob; width: number; height: number }> {
   const img = await loadImageFromFile(file);
-  const finalWidth = Math.max(1, targetWidth > 0 ? Math.round(targetWidth) : img.width);
-  const finalHeight = Math.max(1, targetHeight > 0 ? Math.round(targetHeight) : img.height);
+  const rawWidth = Math.max(1, targetWidth > 0 ? Math.round(targetWidth) : img.width);
+  const rawHeight = Math.max(1, targetHeight > 0 ? Math.round(targetHeight) : img.height);
+  const safeResize = clampCanvasDimensions(rawWidth, rawHeight);
+  const finalWidth = safeResize.width;
+  const finalHeight = safeResize.height;
   const fitMode = options?.fitMode || 'stretch';
   const bgColor = options?.bgColor || '#ffffff';
 
@@ -249,17 +346,25 @@ export async function upscaleImageFile(
   options?: { sharpenAmount?: number; contrastBoost?: boolean; quality?: number }
 ): Promise<{ blob: Blob; width: number; height: number }> {
   const img = await loadImageFromFile(file);
+  const mobile = isMobileImageDevice();
   const safeUp = clampCanvasDimensions(img.width * scaleFactor, img.height * scaleFactor, {
-    maxSide: 4096,
+    maxSide: mobile ? 3200 : 4096,
+    maxPixels: mobile ? 10_000_000 : 16_777_216,
   });
   const targetW = safeUp.width;
   const targetH = safeUp.height;
+
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
   canvas.height = targetH;
   try {
-    const ctx = canvas.getContext('2d');
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas context not available.');
 
     ctx.imageSmoothingEnabled = true;
@@ -284,6 +389,10 @@ export async function upscaleImageFile(
       // Copy source pixels first so 1px outer borders keep exact RGBA values (fixes black/transparent border bug)
       o.set(d);
       for (let y = 1; y < targetH - 1; y++) {
+        if ((y & 127) === 0) {
+          if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+          await yieldToMain();
+        }
         for (let x = 1; x < targetW - 1; x++) {
           const idx = (y * targetW + x) * 4;
           for (let c = 0; c < 3; c++) {
@@ -302,9 +411,11 @@ export async function upscaleImageFile(
       ctx.putImageData(out, 0, 0);
     }
 
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
     const blob = await canvasToBlobAsync(canvas, format, Math.max(0.1, Math.min(1, options?.quality ?? 0.95)));
     return { blob, width: targetW, height: targetH };
   } finally {
+    unregisterCancel();
     releaseCanvas(canvas);
   }
 }
@@ -1003,24 +1114,43 @@ export async function editPhotoWithFilters(
     enhanceLabel = 'Custom HD Enhancement';
   }
 
-  // Step 1: Orient (Rotate / Flip) + Center Aspect Crop into clean native-resolution source canvas
+  // Step 1: Orient (Rotate / Flip) + Center Aspect Crop into mobile-safe native source canvas
+  const mobile = isMobileImageDevice();
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+
   const rot = options.rotateDeg || 0;
   const swap = rot === 90 || rot === 270;
-  const orientedW = swap ? img.height : img.width;
-  const orientedH = swap ? img.width : img.height;
+  const rawOrientedW = swap ? img.height : img.width;
+  const rawOrientedH = swap ? img.width : img.height;
+  // Clamp huge 48MP-50MP smartphone photos safely before canvas allocation so iOS/Android never OOM-crash
+  const safeOriented = clampCanvasDimensions(rawOrientedW, rawOrientedH, {
+    maxSide: mobile ? 3072 : 6144,
+    maxPixels: mobile ? 9_000_000 : 28_000_000,
+  });
+  const orientedW = safeOriented.width;
+  const orientedH = safeOriented.height;
+  const drawSrcW = Math.max(1, Math.round(img.width * safeOriented.scale));
+  const drawSrcH = Math.max(1, Math.round(img.height * safeOriented.scale));
 
   const orientedCanvas = document.createElement('canvas');
   orientedCanvas.width = orientedW;
   orientedCanvas.height = orientedH;
   const oCtx = orientedCanvas.getContext('2d');
-  if (!oCtx) throw new Error('Canvas context not available.');
+  if (!oCtx) {
+    unregisterCancel();
+    releaseCanvas(orientedCanvas);
+    throw new Error('Canvas context not available.');
+  }
   oCtx.imageSmoothingEnabled = true;
   oCtx.imageSmoothingQuality = 'high';
   oCtx.save();
   oCtx.translate(orientedW / 2, orientedH / 2);
   if (rot) oCtx.rotate((rot * Math.PI) / 180);
   oCtx.scale(options.flipH ? -1 : 1, options.flipV ? -1 : 1);
-  oCtx.drawImage(img, -img.width / 2, -img.height / 2);
+  oCtx.drawImage(img, -drawSrcW / 2, -drawSrcH / 2, drawSrcW, drawSrcH);
   oCtx.restore();
 
   let srcX = 0;
@@ -1118,8 +1248,14 @@ export async function editPhotoWithFilters(
     sCtx.putImageData(srcImgData, 0, 0);
   }
 
-  // Step 3: Compute TRUE target output dimensions (supports true upscaling to 1080p / 2K / 4K!)
-  const maxSafeEdge = 4096;
+  // Step 3: Compute TRUE target output dimensions (with mobile-safe RAM caps so 2K/4K Float32 buffers never OOM-crash phones)
+  if (cancelled) {
+    unregisterCancel();
+    releaseCanvas(srcCanvas);
+    throw new Error(PROCESSING_CANCELLED_TOKEN);
+  }
+  const maxSafeEdge = mobile ? 2560 : 4096;
+  const maxSafePixels = mobile ? 6_500_000 : 16_777_216;
   const srcLongest = Math.max(srcW, srcH);
   const targetRes: PhotoTargetResolution = options.targetResolution || 'auto';
 
@@ -1146,8 +1282,12 @@ export async function editPhotoWithFilters(
 
   targetLongest = Math.max(1, Math.min(maxSafeEdge, targetLongest));
   const finalScale = targetLongest / Math.max(1, srcLongest);
-  const outW = Math.max(1, Math.round(srcW * finalScale));
-  const outH = Math.max(1, Math.round(srcH * finalScale));
+  const safeOut = clampCanvasDimensions(srcW * finalScale, srcH * finalScale, {
+    maxSide: maxSafeEdge,
+    maxPixels: maxSafePixels,
+  });
+  const outW = safeOut.width;
+  const outH = safeOut.height;
   const actualScale = Math.max(outW / Math.max(1, srcW), outH / Math.max(1, srcH));
 
   // Step 4: Iterative Multi-Stage Super-Resolution Upscale (<=1.42x per step) with Inter-Stage Edge Sharpening
@@ -1194,6 +1334,11 @@ export async function editPhotoWithFilters(
       currentCanvas = stepCanvas;
       currW = nextW;
       currH = nextH;
+      if (cancelled) {
+        unregisterCancel();
+        releaseCanvas(currentCanvas);
+        throw new Error(PROCESSING_CANCELLED_TOKEN);
+      }
       await yieldToMain();
     }
   } else if (outW < currW || outH < currH) {
@@ -1226,25 +1371,21 @@ export async function editPhotoWithFilters(
     throw new Error('Canvas context not available.');
   }
 
-  // Optional Soft Focus Blur (only if explicitly requested by user)
+  // Optional Soft Focus Blur (guaranteed cross-browser via pixel Gaussian blur fallback)
   if ((options.blur ?? 0) > 0) {
-    const blurCopy = document.createElement('canvas');
-    blurCopy.width = outW;
-    blurCopy.height = outH;
-    const bCtx = blurCopy.getContext('2d');
-    if (bCtx) {
-      bCtx.drawImage(canvas, 0, 0);
-      ctx.save();
-      ctx.filter = `blur(${options.blur}px)`;
-      ctx.drawImage(blurCopy, 0, 0);
-      ctx.filter = 'none';
-      ctx.restore();
-    }
-    releaseCanvas(blurCopy);
+    const blurRadius = Math.max(1, Math.min(36, Math.round(options.blur || 0)));
+    const imgData = ctx.getImageData(0, 0, outW, outH);
+    applyPixelGaussianBlurRgba(imgData.data, outW, outH, blurRadius, 2);
+    ctx.putImageData(imgData, 0, 0);
   }
 
-  // Step 5: Final Scale-Adaptive Multi-Radius Local Clarity (Dehaze) + Unsharp Mask at 2K/4K resolution
-  if ((effSharpen > 0 || effClarity > 0) && outW * outH <= 16_777_216) {
+  // Step 5: Final Scale-Adaptive Multi-Radius Local Clarity (Dehaze) + Unsharp Mask
+  if ((effSharpen > 0 || effClarity > 0) && outW * outH <= maxSafePixels) {
+    if (cancelled) {
+      unregisterCancel();
+      releaseCanvas(canvas);
+      throw new Error(PROCESSING_CANCELLED_TOKEN);
+    }
     await yieldToMain();
     const finalImgData = ctx.getImageData(0, 0, outW, outH);
     applyMultiScaleClarityAndSharpen(finalImgData.data, outW, outH, {
@@ -1371,6 +1512,7 @@ export async function editPhotoWithFilters(
       scaleMultiplier: Number(actualScale.toFixed(2)),
     };
   } finally {
+    unregisterCancel();
     releaseCanvas(canvas);
   }
 }
@@ -1388,45 +1530,51 @@ export async function rotateImageFile(
   const normAngle = ((angleDeg % 360) + 360) % 360;
   const rad = (angleDeg * Math.PI) / 180;
 
-  let outW = img.width;
-  let outH = img.height;
+  let rawOutW = img.width;
+  let rawOutH = img.height;
   if (normAngle === 90 || normAngle === 270) {
-    outW = img.height;
-    outH = img.width;
+    rawOutW = img.height;
+    rawOutH = img.width;
   } else if (normAngle !== 0 && normAngle !== 180) {
     const cos = Math.abs(Math.cos(rad));
     const sin = Math.abs(Math.sin(rad));
-    outW = Math.max(1, Math.ceil(img.width * cos + img.height * sin));
-    outH = Math.max(1, Math.ceil(img.width * sin + img.height * cos));
+    rawOutW = Math.max(1, Math.ceil(img.width * cos + img.height * sin));
+    rawOutH = Math.max(1, Math.ceil(img.width * sin + img.height * cos));
   }
+
+  // Clamp rotated bounding box safely (45-deg rotations expand canvas area up to 2x on mobile!)
+  const safeRot = clampCanvasDimensions(rawOutW, rawOutH);
+  const outW = safeRot.width;
+  const outH = safeRot.height;
+  const drawW = Math.max(1, Math.round(img.width * safeRot.scale));
+  const drawH = Math.max(1, Math.round(img.height * safeRot.scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
   canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas context not available.');
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas context not available.');
 
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
-  const bgColor = options?.bgColor || (format === 'image/jpeg' ? '#ffffff' : 'transparent');
-  if (format === 'image/jpeg' || bgColor !== 'transparent') {
-    ctx.fillStyle = bgColor === 'transparent' ? '#ffffff' : bgColor;
-    ctx.fillRect(0, 0, outW, outH);
+    const bgColor = options?.bgColor || (format === 'image/jpeg' ? '#ffffff' : 'transparent');
+    if (format === 'image/jpeg' || bgColor !== 'transparent') {
+      ctx.fillStyle = bgColor === 'transparent' ? '#ffffff' : bgColor;
+      ctx.fillRect(0, 0, outW, outH);
+    }
+
+    ctx.translate(outW / 2, outH / 2);
+    ctx.rotate(rad);
+    ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+
+    const blob = await canvasToBlobAsync(canvas, format, Math.max(0.1, Math.min(1, options?.quality ?? 0.94)));
+    return { blob, width: outW, height: outH };
+  } finally {
+    releaseCanvas(canvas);
   }
-
-  ctx.translate(outW / 2, outH / 2);
-  ctx.rotate(rad);
-  ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
-  ctx.drawImage(img, -img.width / 2, -img.height / 2);
-
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => (blob ? resolve({ blob, width: outW, height: outH }) : reject(new Error('Image rotation failed.'))),
-      format,
-      Math.max(0.1, Math.min(1, options?.quality ?? 0.94))
-    );
-  });
 }
 
 // 48. HTML to Image Renderer (Rich SVG foreignObject + Styled DOM Canvas Fallback)
@@ -1538,7 +1686,7 @@ export async function renderHtmlToImage(
       td{border-bottom:1px solid #e2e8f0;padding:9px 12px;font-size:13px;color:#1e293b;}
     `;
     const styleNode = cleanDoc.createElement('style');
-    styleNode.textContent = `${defaultCss}\n${inlineStyles}\n${options.customCss || ''}`;
+    styleNode.textContent = `${defaultCss}\n${inlineStyles}\n${safeCustomCss}`;
     wrapper.appendChild(styleNode);
     Array.from(cleanDoc.body.childNodes).forEach((n) => wrapper.appendChild(n.cloneNode(true)));
 
@@ -1553,24 +1701,29 @@ export async function renderHtmlToImage(
       im.src = svgDataUrl;
     });
 
+    const safeHtmlCanvas = clampCanvasDimensions(width * pixelScale, measuredHeight * pixelScale);
     const canvas = document.createElement('canvas');
-    canvas.width = width * pixelScale;
-    canvas.height = measuredHeight * pixelScale;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas context not available.');
-    ctx.fillStyle = bgColor;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.scale(pixelScale, pixelScale);
-    ctx.drawImage(svgImg, 0, 0, width, measuredHeight);
+    canvas.width = safeHtmlCanvas.width;
+    canvas.height = safeHtmlCanvas.height;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas context not available.');
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const effScaleX = canvas.width / width;
+      const effScaleY = canvas.height / measuredHeight;
+      ctx.scale(effScaleX, effScaleY);
+      ctx.drawImage(svgImg, 0, 0, width, measuredHeight);
 
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Canvas encode failed'))),
+      const blob = await canvasToBlobAsync(
+        canvas,
         options.format,
         Math.max(0.1, Math.min(1, options.quality ?? 0.95))
       );
-    });
-    return { blob, width: canvas.width, height: canvas.height };
+      return { blob, width: canvas.width, height: canvas.height };
+    } finally {
+      releaseCanvas(canvas);
+    }
   } catch {
     // Fallback structured DOM-to-Canvas renderer (zero taint risk)
     const blocks: Array<{ kind: 'h1' | 'h2' | 'p' | 'li' | 'quote' | 'tr'; text: string; cells?: string[] }> = [];
@@ -1594,64 +1747,68 @@ export async function renderHtmlToImage(
         .forEach((t) => blocks.push({ kind: 'p', text: t }));
     }
 
-    const estH = Math.max(480, padding * 2 + blocks.length * 46);
+    const estH = Math.max(480, Math.min(4000, padding * 2 + blocks.length * 46));
+    const safeFbCanvas = clampCanvasDimensions(width * pixelScale, estH * pixelScale);
     const canvas = document.createElement('canvas');
-    canvas.width = width * pixelScale;
-    canvas.height = estH * pixelScale;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas context not available.');
-    ctx.scale(pixelScale, pixelScale);
-    ctx.fillStyle = bgColor;
-    ctx.fillRect(0, 0, width, estH);
+    canvas.width = safeFbCanvas.width;
+    canvas.height = safeFbCanvas.height;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas context not available.');
+      ctx.scale(canvas.width / width, canvas.height / estH);
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(0, 0, width, estH);
 
-    let y = padding + 28;
-    const maxW = width - padding * 2;
-    blocks.forEach((b) => {
-      if (y > estH - padding) return;
-      if (b.kind === 'h1') {
-        ctx.fillStyle = '#072a66';
-        ctx.font = 'bold 30px sans-serif';
-        ctx.fillText(b.text, padding, y, maxW);
-        y += 46;
-      } else if (b.kind === 'h2') {
-        ctx.fillStyle = '#0f172a';
-        ctx.font = 'bold 22px sans-serif';
-        ctx.fillText(b.text, padding, y, maxW);
-        y += 38;
-      } else if (b.kind === 'quote') {
-        ctx.fillStyle = '#eff6ff';
-        ctx.fillRect(padding, y - 20, maxW, 34);
-        ctx.fillStyle = '#0b5ed7';
-        ctx.fillRect(padding, y - 20, 5, 34);
-        ctx.fillStyle = '#1e3a8a';
-        ctx.font = 'italic 16px sans-serif';
-        ctx.fillText(b.text, padding + 16, y + 3, maxW - 24);
-        y += 44;
-      } else if (b.kind === 'tr' && b.cells) {
-        const colW = maxW / Math.max(1, b.cells.length);
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(padding, y - 20, maxW, 30);
-        ctx.strokeStyle = '#cbd5e1';
-        ctx.strokeRect(padding, y - 20, maxW, 30);
-        ctx.fillStyle = '#1e293b';
-        ctx.font = '14px sans-serif';
-        b.cells.forEach((c, idx) => ctx.fillText(c, padding + idx * colW + 10, y, colW - 16));
-        y += 32;
-      } else {
-        ctx.fillStyle = '#334155';
-        ctx.font = '16px sans-serif';
-        ctx.fillText(b.kind === 'li' ? `•  ${b.text}` : b.text, padding + (b.kind === 'li' ? 12 : 0), y, maxW - 16);
-        y += 30;
-      }
-    });
+      let y = padding + 28;
+      const maxW = width - padding * 2;
+      blocks.forEach((b) => {
+        if (y > estH - padding) return;
+        if (b.kind === 'h1') {
+          ctx.fillStyle = '#072a66';
+          ctx.font = 'bold 30px sans-serif';
+          ctx.fillText(b.text, padding, y, maxW);
+          y += 46;
+        } else if (b.kind === 'h2') {
+          ctx.fillStyle = '#0f172a';
+          ctx.font = 'bold 22px sans-serif';
+          ctx.fillText(b.text, padding, y, maxW);
+          y += 38;
+        } else if (b.kind === 'quote') {
+          ctx.fillStyle = '#eff6ff';
+          ctx.fillRect(padding, y - 20, maxW, 34);
+          ctx.fillStyle = '#0b5ed7';
+          ctx.fillRect(padding, y - 20, 5, 34);
+          ctx.fillStyle = '#1e3a8a';
+          ctx.font = 'italic 16px sans-serif';
+          ctx.fillText(b.text, padding + 16, y + 3, maxW - 24);
+          y += 44;
+        } else if (b.kind === 'tr' && b.cells) {
+          const colW = maxW / Math.max(1, b.cells.length);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(padding, y - 20, maxW, 30);
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.strokeRect(padding, y - 20, maxW, 30);
+          ctx.fillStyle = '#1e293b';
+          ctx.font = '14px sans-serif';
+          b.cells.forEach((c, idx) => ctx.fillText(c, padding + idx * colW + 10, y, colW - 16));
+          y += 32;
+        } else {
+          ctx.fillStyle = '#334155';
+          ctx.font = '16px sans-serif';
+          ctx.fillText(b.kind === 'li' ? `•  ${b.text}` : b.text, padding + (b.kind === 'li' ? 12 : 0), y, maxW - 16);
+          y += 30;
+        }
+      });
 
-    return new Promise((resolve, reject) => {
-      canvas.toBlob(
-        (blob) => (blob ? resolve({ blob, width: canvas.width, height: canvas.height }) : reject(new Error('HTML rendering failed.'))),
+      const blob = await canvasToBlobAsync(
+        canvas,
         options.format,
         Math.max(0.1, Math.min(1, options.quality ?? 0.95))
       );
-    });
+      return { blob, width: canvas.width, height: canvas.height };
+    } finally {
+      releaseCanvas(canvas);
+    }
   }
 }
 
@@ -1696,6 +1853,10 @@ export async function watermarkImageFile(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas context not available.');
 
+    if (options.format === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, baseW, baseH);
+    }
     ctx.drawImage(img, 0, 0, baseW, baseH);
     const scaleRatio = Math.max(0.8, baseW / 650);
     const alpha = Math.max(0.08, Math.min(1, options.opacity || 0.45));
@@ -1825,9 +1986,13 @@ export async function blurImageRegion(
   canvas.height = baseH;
   let pixelatedCanvas: HTMLCanvasElement | null = null;
   try {
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas context not available.');
 
+    if (options.format === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, baseW, baseH);
+    }
     ctx.drawImage(img, 0, 0, baseW, baseH);
 
     const regions: BlurImageRegionItem[] =
@@ -1858,6 +2023,10 @@ export async function blurImageRegion(
         const tCtx = tmp.getContext('2d');
         const pCtx = pixelatedCanvas.getContext('2d');
         if (tCtx && pCtx) {
+          if (options.format === 'image/jpeg') {
+            tCtx.fillStyle = '#ffffff';
+            tCtx.fillRect(0, 0, smallW, smallH);
+          }
           tCtx.drawImage(img, 0, 0, smallW, smallH);
           pCtx.imageSmoothingEnabled = false;
           pCtx.drawImage(tmp, 0, 0, smallW, smallH, 0, 0, baseW, baseH);
@@ -1889,9 +2058,43 @@ export async function blurImageRegion(
       } else if (options.style === 'pixelate' && pixelatedCanvas) {
         ctx.drawImage(pixelatedCanvas, 0, 0);
       } else {
-        ctx.filter = `blur(${Math.max(6, options.strength)}px)`;
-        ctx.drawImage(img, 0, 0, baseW, baseH);
-        ctx.filter = 'none';
+        // Cross-browser pixel-level Gaussian blur on the ROI (100% immune to iOS Safari/WebView ignoring ctx.filter)
+        const blurPx = Math.max(8, Math.round(options.strength * Math.max(1, Math.min(baseW, baseH) / 720)));
+        const pad = Math.min(64, blurPx * 2);
+        const halfW = r.shape === 'rect' ? rectW / 2 : radius;
+        const halfH = r.shape === 'rect' ? rectH / 2 : radius;
+        const roiX = Math.max(0, Math.floor(cx - halfW - pad));
+        const roiY = Math.max(0, Math.floor(cy - halfH - pad));
+        const roiR = Math.min(baseW, Math.ceil(cx + halfW + pad));
+        const roiB = Math.min(baseH, Math.ceil(cy + halfH + pad));
+        const roiW = Math.max(2, roiR - roiX);
+        const roiH = Math.max(2, roiB - roiY);
+
+        // Downscale giant ROI patches slightly for fast smooth blur + zero memory spike
+        const maxPatchDim = 420;
+        const patchScale = Math.min(1, maxPatchDim / Math.max(roiW, roiH));
+        const pW = Math.max(2, Math.round(roiW * patchScale));
+        const pH = Math.max(2, Math.round(roiH * patchScale));
+        const patchCanvas = document.createElement('canvas');
+        patchCanvas.width = pW;
+        patchCanvas.height = pH;
+        try {
+          const pCtx = patchCanvas.getContext('2d', { willReadFrequently: true });
+          if (pCtx) {
+            pCtx.imageSmoothingEnabled = true;
+            pCtx.imageSmoothingQuality = 'high';
+            pCtx.drawImage(canvas, roiX, roiY, roiW, roiH, 0, 0, pW, pH);
+            const patchData = pCtx.getImageData(0, 0, pW, pH);
+            const scaledRadius = Math.max(3, Math.round(blurPx * patchScale));
+            applyPixelGaussianBlurRgba(patchData.data, pW, pH, scaledRadius, 3);
+            pCtx.putImageData(patchData, 0, 0);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(patchCanvas, 0, 0, pW, pH, roiX, roiY, roiW, roiH);
+          }
+        } finally {
+          releaseCanvas(patchCanvas);
+        }
       }
       ctx.restore();
     }
@@ -1933,8 +2136,12 @@ export async function extractTextFromImageOcr(
   } else if (maxSide > 3000) {
     scale = 2600 / maxSide;
   }
-  const w = Math.max(1, Math.round(img.width * scale));
-  const h = Math.max(1, Math.round(img.height * scale));
+  const safeOcr = clampCanvasDimensions(img.width * scale, img.height * scale, {
+    maxSide: isMobileImageDevice() ? 2400 : 3000,
+    maxPixels: isMobileImageDevice() ? 6_000_000 : 10_000_000,
+  });
+  const w = safeOcr.width;
+  const h = safeOcr.height;
 
   const rawCanvas = document.createElement('canvas');
   rawCanvas.width = w;
@@ -1954,36 +2161,59 @@ export async function extractTextFromImageOcr(
   const ocrCanvas = prepareOcrCanvasFromSource(rawCanvas, options.preprocess, 28);
   releaseCanvas(rawCanvas);
 
-  options.onProgress?.(22, `Initializing OCR engine (${options.language.toUpperCase()})...`);
-  const { createWorker, OEM, PSM } = await import('tesseract.js');
-  const worker = await createWorker(options.language, OEM.LSTM_ONLY, {
-    logger: (m) => {
-      if (m.status === 'loading language traineddata' && typeof m.progress === 'number') {
-        options.onProgress?.(
-          24 + Math.round(m.progress * 10),
-          `Downloading ${options.language.toUpperCase()} language pack (${Math.round(m.progress * 100)}%)...`
-        );
-      } else if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-        options.onProgress?.(
-          Math.min(94, 36 + Math.round(m.progress * 58)),
-          `Recognizing text (${Math.round(m.progress * 100)}%)...`
-        );
-      }
-    },
-  });
-
-  const layoutMode = options.layoutMode || 'auto';
-  await worker.setParameters({
-    tessedit_pageseg_mode: resolveTesseractPsm(layoutMode, PSM as unknown as Record<string, string>) as never,
-    preserve_interword_spaces: '1',
-    user_defined_dpi: '300',
+  let cancelled = false;
+  let activeWorker: { terminate: () => Promise<unknown> } | null = null;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+    if (activeWorker) {
+      void activeWorker.terminate().catch(() => {});
+    }
   });
 
   try {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+    options.onProgress?.(22, `Initializing OCR engine (${options.language.toUpperCase()})...`);
+    const { createWorker, OEM, PSM } = await import('tesseract.js');
+    const worker = await createWorker(options.language, OEM.LSTM_ONLY, {
+      logger: (m) => {
+        if (cancelled) return;
+        if (
+          (m.status === 'loading tesseract core' || m.status === 'initializing tesseract') &&
+          typeof m.progress === 'number'
+        ) {
+          options.onProgress?.(
+            22 + Math.round(m.progress * 3),
+            `Loading OCR engine core (${Math.round(m.progress * 100)}%)...`
+          );
+        } else if (m.status === 'loading language traineddata' && typeof m.progress === 'number') {
+          options.onProgress?.(
+            25 + Math.round(m.progress * 10),
+            `Downloading ${options.language.toUpperCase()} language pack (${Math.round(m.progress * 100)}%)...`
+          );
+        } else if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+          options.onProgress?.(
+            Math.min(94, 36 + Math.round(m.progress * 58)),
+            `Recognizing text (${Math.round(m.progress * 100)}%)...`
+          );
+        }
+      },
+    });
+    activeWorker = worker;
+
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+    const layoutMode = options.layoutMode || 'auto';
+    await worker.setParameters({
+      tessedit_pageseg_mode: resolveTesseractPsm(layoutMode, PSM as unknown as Record<string, string>) as never,
+      preserve_interword_spaces: '1',
+      user_defined_dpi: '300',
+    });
+
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
     const { data } = await worker.recognize(
       ocrCanvas,
       layoutMode === 'auto-rotate' ? { rotateAuto: true } : undefined
     );
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
     releaseCanvas(ocrCanvas);
 
     let extracted = cleanRecognizedOcrText(data.text || '');
@@ -2033,9 +2263,16 @@ export async function extractTextFromImageOcr(
       confidence,
       fileNameExt: ext,
     };
+  } catch (err) {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+    throw err;
   } finally {
+    unregisterCancel();
     releaseCanvas(ocrCanvas);
-    await worker.terminate();
+    if (activeWorker) {
+      await activeWorker.terminate().catch(() => {});
+      activeWorker = null;
+    }
   }
 }
 
@@ -2182,52 +2419,56 @@ export async function extractImageDominantColors(
   const canvas = document.createElement('canvas');
   canvas.width = sampleSize;
   canvas.height = sampleSize;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return [];
-  ctx.drawImage(img, 0, 0, sampleSize, sampleSize);
-  const data = ctx.getImageData(0, 0, sampleSize, sampleSize).data;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return [];
+    ctx.drawImage(img, 0, 0, sampleSize, sampleSize);
+    const data = ctx.getImageData(0, 0, sampleSize, sampleSize).data;
 
-  const buckets = new Map<string, { rSum: number; gSum: number; bSum: number; count: number }>();
-  let totalPixels = 0;
+    const buckets = new Map<string, { rSum: number; gSum: number; bSum: number; count: number }>();
+    let totalPixels = 0;
 
-  for (let i = 0; i < data.length; i += 4) {
-    if (data[i + 3] < 128) continue;
-    totalPixels++;
-    const qr = data[i] >> 4;
-    const qg = data[i + 1] >> 4;
-    const qb = data[i + 2] >> 4;
-    const key = `${qr},${qg},${qb}`;
-    const prev = buckets.get(key) || { rSum: 0, gSum: 0, bSum: 0, count: 0 };
-    prev.rSum += data[i];
-    prev.gSum += data[i + 1];
-    prev.bSum += data[i + 2];
-    prev.count++;
-    buckets.set(key, prev);
-  }
-
-  const sorted = Array.from(buckets.values()).sort((a, b) => b.count - a.count);
-  const picked: Array<{ r: number; g: number; b: number; count: number }> = [];
-
-  for (const b of sorted) {
-    const r = Math.round(b.rSum / b.count);
-    const g = Math.round(b.gSum / b.count);
-    const bl = Math.round(b.bSum / b.count);
-    const tooClose = picked.some(
-      (p) => Math.hypot(p.r - r, p.g - g, p.b - bl) < 42
-    );
-    if (!tooClose) {
-      picked.push({ r, g, b: bl, count: b.count });
-      if (picked.length >= maxColors) break;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 128) continue;
+      totalPixels++;
+      const qr = data[i] >> 4;
+      const qg = data[i + 1] >> 4;
+      const qb = data[i + 2] >> 4;
+      const key = `${qr},${qg},${qb}`;
+      const prev = buckets.get(key) || { rSum: 0, gSum: 0, bSum: 0, count: 0 };
+      prev.rSum += data[i];
+      prev.gSum += data[i + 1];
+      prev.bSum += data[i + 2];
+      prev.count++;
+      buckets.set(key, prev);
     }
-  }
 
-  return picked.map((p) => {
-    const fmts = rgbToColorFormats(p.r, p.g, p.b);
-    return {
-      ...fmts,
-      percent: totalPixels > 0 ? Math.max(1, Math.round((p.count / totalPixels) * 100)) : 0,
-    };
-  });
+    const sorted = Array.from(buckets.values()).sort((a, b) => b.count - a.count);
+    const picked: Array<{ r: number; g: number; b: number; count: number }> = [];
+
+    for (const b of sorted) {
+      const r = Math.round(b.rSum / b.count);
+      const g = Math.round(b.gSum / b.count);
+      const bl = Math.round(b.bSum / b.count);
+      const tooClose = picked.some(
+        (p) => Math.hypot(p.r - r, p.g - g, p.b - bl) < 42
+      );
+      if (!tooClose) {
+        picked.push({ r, g, b: bl, count: b.count });
+        if (picked.length >= maxColors) break;
+      }
+    }
+
+    return picked.map((p) => {
+      const fmts = rgbToColorFormats(p.r, p.g, p.b);
+      return {
+        ...fmts,
+        percent: totalPixels > 0 ? Math.max(1, Math.round((p.count / totalPixels) * 100)) : 0,
+      };
+    });
+  } finally {
+    releaseCanvas(canvas);
+  }
 }
 
 export async function generateColorPaletteExportBlob(
@@ -2266,49 +2507,51 @@ export async function generateColorPaletteExportBlob(
   const canvas = document.createElement('canvas');
   canvas.width = cardW;
   canvas.height = cardH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas not available.');
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas not available.');
 
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, cardW, cardH);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, cardW, cardH);
 
-  ctx.fillStyle = '#072a66';
-  ctx.font = 'bold 22px sans-serif';
-  ctx.fillText('COLOR PALETTE & EYEDROPPER SWATCH CARD', 32, 46);
+    ctx.fillStyle = '#072a66';
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillText('COLOR PALETTE & EYEDROPPER SWATCH CARD', 32, 46);
 
-  ctx.fillStyle = primary.hex;
-  ctx.fillRect(32, 68, 96, 68);
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.strokeRect(32, 68, 96, 68);
+    ctx.fillStyle = primary.hex;
+    ctx.fillRect(32, 68, 96, 68);
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.strokeRect(32, 68, 96, 68);
 
-  ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 18px monospace';
-  ctx.fillText(`PRIMARY: ${primary.hex.toUpperCase()}`, 144, 92);
-  ctx.font = '14px monospace';
-  ctx.fillStyle = '#475569';
-  ctx.fillText(`${primary.rgb}  •  ${primary.hsl}`, 144, 116);
-  ctx.fillText(primary.cmyk, 144, 136);
-
-  const count = list.length;
-  const gap = 14;
-  const swW = (cardW - 64 - gap * (count - 1)) / count;
-  list.forEach((sw, i) => {
-    const x = 32 + i * (swW + gap);
-    ctx.fillStyle = sw.hex;
-    ctx.fillRect(x, 168, swW, 132);
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.strokeRect(x, 168, swW, 132);
     ctx.fillStyle = '#0f172a';
-    ctx.font = 'bold 14px monospace';
-    ctx.fillText(sw.hex.toUpperCase(), x, 322);
-    ctx.fillStyle = '#64748b';
-    ctx.font = '12px sans-serif';
-    ctx.fillText(`${sw.percent}% share`, x, 342);
-  });
+    ctx.font = 'bold 18px monospace';
+    ctx.fillText(`PRIMARY: ${primary.hex.toUpperCase()}`, 144, 92);
+    ctx.font = '14px monospace';
+    ctx.fillStyle = '#475569';
+    ctx.fillText(`${primary.rgb}  •  ${primary.hsl}`, 144, 116);
+    ctx.fillText(primary.cmyk, 144, 136);
 
-  const previewDataUrl = canvas.toDataURL('image/png');
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed to create palette PNG.'))), 'image/png', 0.95);
-  });
-  return { blob, previewDataUrl, reportText, ext: 'png' };
+    const count = list.length;
+    const gap = 14;
+    const swW = (cardW - 64 - gap * (count - 1)) / count;
+    list.forEach((sw, i) => {
+      const x = 32 + i * (swW + gap);
+      ctx.fillStyle = sw.hex;
+      ctx.fillRect(x, 168, swW, 132);
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.strokeRect(x, 168, swW, 132);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 14px monospace';
+      ctx.fillText(sw.hex.toUpperCase(), x, 322);
+      ctx.fillStyle = '#64748b';
+      ctx.font = '12px sans-serif';
+      ctx.fillText(`${sw.percent}% share`, x, 342);
+    });
+
+    const previewDataUrl = canvas.toDataURL('image/png');
+    const blob = await canvasToBlobAsync(canvas, 'image/png', 0.95);
+    return { blob, previewDataUrl, reportText, ext: 'png' };
+  } finally {
+    releaseCanvas(canvas);
+  }
 }

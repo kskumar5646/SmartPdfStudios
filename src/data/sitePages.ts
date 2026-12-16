@@ -6,7 +6,7 @@ import {
   PRIVACY_POLICY_PAGE,
   TERMS_CONDITIONS_PAGE,
 } from './legalPages';
-import { stripBasePath } from '../utilities/basePath';
+import { parseLocalizedPath } from '../utilities/localeRouting';
 
 export const SITE_PAGE_ORDER: SitePageId[] = [
   'about',
@@ -30,7 +30,8 @@ export function resolveSitePageFromLocation(
   pathname: string = window.location.pathname,
   search: string = window.location.search
 ): SitePageId | null {
-  const cleanPath = stripBasePath(pathname).replace(/\/+$/, '').toLowerCase();
+  const { routePath } = parseLocalizedPath(pathname);
+  const cleanPath = routePath.replace(/\/+$/, '').toLowerCase();
   const normalizedSlug = cleanPath.startsWith('/') ? cleanPath.slice(1) : cleanPath;
 
   if (normalizedSlug && (SITE_PAGE_ORDER as string[]).includes(normalizedSlug)) {

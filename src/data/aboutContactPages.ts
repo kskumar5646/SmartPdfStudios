@@ -10,13 +10,13 @@ export const ABOUT_PAGE: SitePageDocument = {
     'Published and operated by Smart PDF Studio Group from India, Smart PDF Studio delivers 80 fast, free, browser-based PDF, Office, and image utilities engineered so your files stay strictly on your own device.',
   metaTitle: 'About Smart PDF Studio – Smart PDF Studio Group (India)',
   metaDescription:
-    'Learn about Smart PDF Studio by Smart PDF Studio Group (India): 80 free browser-based PDF, Office, and image tools with zero-upload local privacy and 10 languages.',
+    'Learn about Smart PDF Studio by Smart PDF Studio Group (India): 80 free browser-based PDF, Office, and image tools with zero-upload local privacy across 11 languages including Indonesian.',
   edition: 'December 2026',
   highlights: [
     'Operated by Smart PDF Studio Group (India)',
     '80 Specialized PDF, Office & Image Tools',
     'Zero Server Uploads — Local Browser & OPFS Processing',
-    'Free Access Across 10 Languages Without Mandatory Sign-Up',
+    'Free Access Across 11 Languages (Including Indonesian)',
   ],
   sections: [
     {
@@ -40,7 +40,7 @@ export const ABOUT_PAGE: SitePageDocument = {
       title: '2. Zero-Upload Client-Side & Local Disk-Streaming Architecture',
       paragraphs: [
         'When you open or drop a document inside any Smart PDF Studio workspace, your browser reads the file locally through standard Web File APIs. Your document bytes, page previews, OCR text, signatures, and passwords are never transmitted to any Smart PDF Studio Group server.',
-        'For small and medium files, processing executes directly inside local browser memory (RAM). For very large files—such as multi-hundred-megabyte or gigabyte-scale PDF merges, splits, compressions, and Office conversions—our engine uses your browser’s private Origin Private File System (OPFS) sandbox and a local download Service Worker to stream chunks on your own device without overwhelming RAM.',
+        'For small and medium files, processing executes directly inside local browser memory (RAM). For very large files—such as multi-hundred-megabyte or multi-gigabyte PDF merges, splits, compressions, repairs, privacy sanitizations, clutter cleanups, Office conversions, and multi-photo batch ZIP exports—our engine uses your browser’s private Origin Private File System (OPFS) sandbox and a local download Service Worker to stream chunks on your own device without overwhelming RAM.',
         'You can independently verify our zero-upload design anytime by opening your browser Developer Tools Network tab while running any tool.',
       ],
       callout: {
@@ -76,7 +76,7 @@ export const ABOUT_PAGE: SitePageDocument = {
           ['Optimize & Repair', 'Lossless & DPI compression, target KB/MB sizing, repair, linearization', 'Compress PDF, Repair PDF, PDF/A Converter, Inspect PDF'],
           ['Edit & Annotate', 'Text overlays, signatures, watermarks, page numbers, headers, footers', 'Edit PDF, Sign PDF, Watermark PDF, Page Numbers, Compare PDF'],
           ['Security & Privacy', 'Local password encryption, authorized unlocking, redaction, metadata cleanup', 'Protect PDF, Unlock PDF, Redact PDF, Privacy Sanitizer'],
-          ['Image & Creators', 'Batch photo compression, resizing, OCR, invoices, resumes, certificates, QR codes', 'Image Compressor, Photo ID Maker, OCR PDF, Invoice Maker, Resume Builder, QR Code Maker'],
+          ['Image & Creators', 'Batch photo ZIP compression/resizing/conversion, OCR, invoices, resumes, QR codes', 'Image Compressor, Resize & Crop Image, Image Format Converter, OCR PDF, Invoice Maker, Resume Builder'],
         ],
       },
       bullets: [
@@ -102,9 +102,10 @@ export const ABOUT_PAGE: SitePageDocument = {
     },
     {
       id: 'about-languages',
-      title: '5. Multilingual Accessibility Across 10 Languages',
+      title: '5. Multilingual Accessibility Across 11 Languages (Now Including Indonesian)',
       paragraphs: [
-        'Document workflows cross borders, schools, and international workplaces. Smart PDF Studio offers localized interface navigation across 10 languages, including automatic Right-to-Left (RTL) layout adaptation for Arabic.',
+        'Document workflows cross borders, schools, and international workplaces. Smart PDF Studio provides localized interface navigation, tool metadata, and step-by-step How-To guides across 11 languages—including newly introduced Indonesian (Bahasa Indonesia) alongside automatic Right-to-Left (RTL) layout adaptation for Arabic.',
+        'With dedicated Indonesian support (/id and /id/tool/...), Indonesian students, freelancers, and office teams can read full Bahasa Indonesia tool titles, descriptions, workspace controls, and 4-step usage guides natively, with smart browser auto-detection for both standard (id) and legacy Android (in) language tags.',
       ],
       table: {
         caption: 'Supported Interface Languages and Script Directions',
@@ -113,17 +114,19 @@ export const ABOUT_PAGE: SitePageDocument = {
           ['English', 'English', 'Left-to-Right (LTR)'],
           ['Hindi', 'हिन्दी', 'Left-to-Right (LTR)'],
           ['Spanish', 'Español', 'Left-to-Right (LTR)'],
-          ['French', 'Français', 'Left-to-Right (LTR)'],
-          ['German', 'Deutsch', 'Left-to-Right (LTR)'],
           ['Portuguese', 'Português', 'Left-to-Right (LTR)'],
+          ['Indonesian', 'Bahasa Indonesia', 'Left-to-Right (LTR)'],
           ['Russian', 'Русский', 'Left-to-Right (LTR)'],
+          ['German', 'Deutsch', 'Left-to-Right (LTR)'],
+          ['French', 'Français', 'Left-to-Right (LTR)'],
           ['Arabic', 'العربية', 'Right-to-Left (RTL)'],
           ['Chinese (Simplified)', '中文', 'Left-to-Right (LTR)'],
           ['Japanese', '日本語', 'Left-to-Right (LTR)'],
         ],
       },
       bullets: [
-        'Tool names, descriptions, workspace controls, and guides adapt automatically when you switch language.',
+        'Tool names, descriptions, workspace controls, and 4-step How-To guides adapt automatically across all 11 languages.',
+        'Dedicated SEO-friendly localized URLs (/id, /hi, /es, /pt, /ru, /de, /fr, /ar, /zh, /ja) make bookmarking and sharing easy.',
         'Your chosen language is saved locally in your browser so repeat visits open in your preferred language.',
       ],
     },
@@ -204,7 +207,7 @@ export const ABOUT_PAGE: SitePageDocument = {
     {
       question: 'Which languages are supported by the interface?',
       answer:
-        'Smart PDF Studio supports English, Hindi, Spanish, French, German, Portuguese, Russian, Arabic (full RTL layout), Simplified Chinese, and Japanese.',
+        'Smart PDF Studio supports 11 languages: English, Hindi, Spanish, Portuguese, Indonesian (Bahasa Indonesia), Russian, German, French, Arabic (full RTL layout), Simplified Chinese, and Japanese.',
     },
   ],
 };
@@ -240,7 +243,8 @@ export const CONTACT_PAGE: SitePageDocument = {
         'Publisher Name: Smart PDF Studio Group',
         'Country: India',
         'Official Email Address: smartpdfstudio2026@gmail.com',
-        'Languages Accepted: English and Hindi.',
+        'Website Interface Languages: 11 Languages (including English, Hindi, and Indonesian / Bahasa Indonesia).',
+        'Support Desk Languages: English and Hindi (messages written in Bahasa Indonesia or other supported languages are translated and reviewed carefully).',
       ],
     },
     {
@@ -254,7 +258,7 @@ export const CONTACT_PAGE: SitePageDocument = {
         headers: ['Inquiry Type', 'Official Email', 'Recommended Subject Prefix', 'Target Response'],
         rows: [
           ['Technical Support & Bug Reports', 'smartpdfstudio2026@gmail.com', '[Bug Report] / [Support]', '24–48 hours'],
-          ['Privacy, DPDP India, GDPR & CCPA', 'smartpdfstudio2026@gmail.com', '[Privacy Request]', 'Within 72 hours'],
+          ['Privacy, India DPDP, Indonesia PDP, GDPR & CCPA', 'smartpdfstudio2026@gmail.com', '[Privacy Request]', 'Within 72 hours'],
           ['Legal, Copyright & DMCA Notices', 'smartpdfstudio2026@gmail.com', '[Legal / DMCA]', '2–3 business days'],
           ['Security Vulnerability Reports', 'smartpdfstudio2026@gmail.com', '[Security Report]', 'Within 24–48 hours'],
           ['Ad Quality, Accessibility & Feedback', 'smartpdfstudio2026@gmail.com', '[Feedback / Ad Quality]', '2–4 business days'],
@@ -281,7 +285,7 @@ export const CONTACT_PAGE: SitePageDocument = {
         ],
       },
       numbered: [
-        'Mention the exact Tool Name (for example: "Compress PDF", "PDF to Excel", or "PowerPoint to PDF") and selected language.',
+        'Mention the exact Tool Name (for example: "Compress PDF", "PDF to Excel", or "Image Format Converter") and selected language (e.g., English, Hindi, or Bahasa Indonesia).',
         'Share your device type (Android, iOS, Windows, macOS) and browser name (Chrome, Edge, Safari, Firefox).',
         'Note the approximate file size and page count involved.',
         'Include any error message displayed on screen and explain what you expected to happen.',
@@ -296,7 +300,7 @@ export const CONTACT_PAGE: SitePageDocument = {
       bullets: [
         'Ensure your browser is updated to a current stable version supporting WebAssembly and HTML5 Canvas.',
         'If a PDF fails to open, verify whether it requires a password; unlock authorized files first using Unlock PDF.',
-        'For very large documents (hundreds of megabytes to 1 GB+), ensure your device has sufficient free storage for local browser streaming and keep the browser tab open until download completes.',
+        'For very large documents (hundreds of megabytes to multi-GB), ensure your device has sufficient free storage for local browser OPFS streaming and keep the browser tab open until download completes.',
         'Temporarily check if strict script blockers are blocking local PDF worker scripts.',
       ],
     },
@@ -304,7 +308,7 @@ export const CONTACT_PAGE: SitePageDocument = {
       id: 'contact-privacy-legal',
       title: '5. Privacy Rights, Copyright/DMCA, and Ad Quality Reports',
       paragraphs: [
-        'Because Smart PDF Studio does not maintain user accounts or store user documents on servers, we hold no copies of files you process. If you have questions about browser storage, Google AdSense cookies, Indian DPDP Act rights, GDPR, or CCPA/CPRA, email smartpdfstudio2026@gmail.com with "[Privacy Request]" in the subject.',
+        'Because Smart PDF Studio does not maintain user accounts or store user documents on servers, we hold no copies of files you process. If you have questions about browser storage, Google AdSense cookies, Indian DPDP Act rights, Indonesian PDP Law (UU PDP), GDPR, or CCPA/CPRA, email smartpdfstudio2026@gmail.com with "[Privacy Request]" in the subject.',
         'If you believe any static text, graphic, or website asset on Smart PDF Studio infringes a valid copyright or trademark, send a complete notice to smartpdfstudio2026@gmail.com identifying the exact material, page URL, your legal contact details, and a good-faith ownership statement.',
         'If you ever see an inappropriate or misleading advertisement displayed through Google AdSense, report the ad description to smartpdfstudio2026@gmail.com so we can review and filter undesirable ad categories.',
       ],
@@ -333,7 +337,7 @@ export const CONTACT_PAGE: SitePageDocument = {
     {
       question: 'Can I request a new tool or language improvement?',
       answer:
-        'Yes. Email smartpdfstudio2026@gmail.com or use the form above with "Feature / New Tool Request" selected and tell us what format or workflow you need.',
+        'Yes. Email smartpdfstudio2026@gmail.com or use the form above with "Feature / New Tool Request" selected if you would like a new format, workflow, or translation refinement (including Bahasa Indonesia, Hindi, or any of our 11 supported languages).',
     },
     {
       question: 'Where should I report broken or inappropriate advertisements?',

@@ -166,6 +166,13 @@ export async function generateQrCodeOutput(
   return m.generateQrCodeOutput(...args);
 }
 
+export async function generateQrCodePdf(
+  ...args: Parameters<typeof import('./processors/codeCreatorEngine').generateQrCodePdf>
+): ReturnType<typeof import('./processors/codeCreatorEngine').generateQrCodePdf> {
+  const m = await import('./processors/codeCreatorEngine');
+  return m.generateQrCodePdf(...args);
+}
+
 export async function generateBarcodeCanvas(
   ...args: Parameters<typeof import('./processors/codeCreatorEngine').generateBarcodeCanvas>
 ): ReturnType<typeof import('./processors/codeCreatorEngine').generateBarcodeCanvas> {
@@ -507,6 +514,13 @@ export async function repairPdfDocument(
 ): ReturnType<typeof import('./processors/pdfEngine').repairPdfDocument> {
   const m = await import('./processors/pdfEngine');
   return m.repairPdfDocument(...args);
+}
+
+export async function renderSinglePdfReaderPage(
+  ...args: Parameters<typeof import('./processors/pdfEngine').renderSinglePdfReaderPage>
+): ReturnType<typeof import('./processors/pdfEngine').renderSinglePdfReaderPage> {
+  const m = await import('./processors/pdfEngine');
+  return m.renderSinglePdfReaderPage(...args);
 }
 
 export async function upscaleImageFile(

@@ -1,5 +1,7 @@
 import { TOOLS } from '../tools/toolRegistry';
-import { SITE_PAGES, SITE_PAGE_ORDER } from '../data/sitePages';
+import { SITE_PAGE_META, SITE_PAGE_ORDER } from '../data/sitePageMeta';
+import { SupportedLanguage } from '../types';
+import { buildLocalizedPath, SUPPORTED_LANG_CODES } from './localeRouting';
 
 export type SitemapChangeFreq =
   | 'always'
@@ -50,15 +52,17 @@ function buildLoc(normalizedBase: string, path: string): string {
 
 export function getSitemapEntries(
   baseUrl?: string,
-  lastmod: string = DEFAULT_LASTMOD
+  lastmod: string = DEFAULT_LASTMOD,
+  lang: SupportedLanguage = 'en'
 ): SitemapEntry[] {
   const base = normalizeBaseUrl(baseUrl);
   const entries: SitemapEntry[] = [];
 
   // 1. Homepage
+  const homePath = buildLocalizedPath('/', lang);
   entries.push({
-    path: '/',
-    loc: buildLoc(base, '/'),
+    path: homePath,
+    loc: buildLoc(base, homePath),
     lastmod,
     changefreq: 'daily',
     priority: 1.0,
@@ -75,11 +79,12 @@ export function getSitemapEntries(
     'terms-and-conditions',
   ]);
   for (const pageId of SITE_PAGE_ORDER) {
-    const doc = SITE_PAGES[pageId];
+    const doc = SITE_PAGE_META[pageId];
     if (!doc) continue;
+    const pagePath = buildLocalizedPath(doc.slug, lang);
     entries.push({
-      path: doc.slug,
-      loc: buildLoc(base, doc.slug),
+      path: pagePath,
+      loc: buildLoc(base, pagePath),
       lastmod,
       changefreq: 'monthly',
       priority: higherPriorityPages.has(pageId) ? 0.8 : 0.7,
@@ -90,9 +95,10 @@ export function getSitemapEntries(
   }
 
   // 3. Dedicated HTML Sitemap directory page
+  const sitemapPath = buildLocalizedPath('/sitemap', lang);
   entries.push({
-    path: '/sitemap',
-    loc: buildLoc(base, '/sitemap'),
+    path: sitemapPath,
+    loc: buildLoc(base, sitemapPath),
     lastmod,
     changefreq: 'weekly',
     priority: 0.6,
@@ -103,7 +109,7 @@ export function getSitemapEntries(
 
   // 4. Dynamically list every tool in toolRegistry
   for (const tool of TOOLS) {
-    const toolPath = `/tool/${tool.id}`;
+    const toolPath = buildLocalizedPath(`/tool/${tool.id}`, lang);
     entries.push({
       path: toolPath,
       loc: buildLoc(base, toolPath),
@@ -119,24 +125,50 @@ export function getSitemapEntries(
   return entries;
 }
 
+function buildXhtmlAlternateLinks(normalizedBase: string, canonicalRoutePath: string): string {
+  const links = SUPPORTED_LANG_CODES.map((langCode) => {
+    const href = buildLoc(normalizedBase, buildLocalizedPath(canonicalRoutePath, langCode));
+    return `    <xhtml:link rel="alternate" hreflang="${langCode}" href="${escapeXml(href)}" />`;
+  });
+  const xDefaultHref = buildLoc(normalizedBase, buildLocalizedPath(canonicalRoutePath, 'en'));
+  links.push(
+    `    <xhtml:link rel="alternate" hreflang="x-default" href="${escapeXml(xDefaultHref)}" />`
+  );
+  return links.join('\n');
+}
+
 export function generateSitemapXml(
   baseUrl?: string,
   lastmod: string = DEFAULT_LASTMOD
 ): string {
-  const entries = getSitemapEntries(baseUrl, lastmod);
-  const urlBlocks = entries.map(
-    (entry) =>
-      `  <url>\n` +
-      `    <loc>${escapeXml(entry.loc)}</loc>\n` +
-      `    <lastmod>${escapeXml(entry.lastmod)}</lastmod>\n` +
-      `    <changefreq>${entry.changefreq}</changefreq>\n` +
-      `    <priority>${entry.priority.toFixed(1)}</priority>\n` +
-      `  </url>`
-  );
+  const base = normalizeBaseUrl(baseUrl);
+  const baseEntries = getSitemapEntries(base, lastmod, 'en');
+  const urlBlocks: string[] = [];
+
+  for (const entry of baseEntries) {
+    const alternatesXml = buildXhtmlAlternateLinks(base, entry.path);
+    const langsToEmit: readonly SupportedLanguage[] =
+      entry.section === 'home' || entry.section === 'tool'
+        ? SUPPORTED_LANG_CODES
+        : ['en'];
+
+    for (const langCode of langsToEmit) {
+      const loc = buildLoc(base, buildLocalizedPath(entry.path, langCode));
+      urlBlocks.push(
+        `  <url>\n` +
+          `    <loc>${escapeXml(loc)}</loc>\n` +
+          `${alternatesXml}\n` +
+          `    <lastmod>${escapeXml(entry.lastmod)}</lastmod>\n` +
+          `    <changefreq>${entry.changefreq}</changefreq>\n` +
+          `    <priority>${entry.priority.toFixed(1)}</priority>\n` +
+          `  </url>`
+      );
+    }
+  }
 
   return (
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
-    `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+    `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n` +
     `${urlBlocks.join('\n')}\n` +
     `</urlset>\n`
   );

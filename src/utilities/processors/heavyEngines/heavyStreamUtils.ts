@@ -662,3 +662,121 @@ export class StreamingPdf14ImageBuilder {
     return new Blob(this.parts, { type: 'application/pdf' });
   }
 }
+
+/**
+ * OPFS Disk-Backed Streaming PDF 1.4 Image Page Writer (~25 MB Constant RAM up to 4+ GB outputs).
+ * Streams every JPEG page directly to browser OPFS disk segments instead of accumulating Blob parts in RAM.
+ */
+export class OpfsStreamingPdf14ImageBuilder {
+  private encoder = new TextEncoder();
+  private writer: import('./opfsDiskStreamWriter').OpfsDiskStreamWriter | null = null;
+  private initialized = false;
+  private objOffsets: number[] = [0, 0, 0]; // 1 = Catalog, 2 = Pages
+  private nextObjId = 3;
+  private pageObjIds: number[] = [];
+  private expectedBytes: number;
+
+  constructor(expectedBytes = 64 * 1024 * 1024) {
+    this.expectedBytes = expectedBytes;
+  }
+
+  private async ensureWriter(): Promise<import('./opfsDiskStreamWriter').OpfsDiskStreamWriter> {
+    if (!this.writer) {
+      const { OpfsDiskStreamWriter } = await import('./opfsDiskStreamWriter');
+      this.writer = new OpfsDiskStreamWriter({ expectedBytes: this.expectedBytes });
+    }
+    if (!this.initialized) {
+      this.initialized = true;
+      await this.writer.writeBytes(
+        new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a])
+      );
+    }
+    return this.writer;
+  }
+
+  async addJpegPage(
+    jpegBytes: Uint8Array,
+    pixelW: number,
+    pixelH: number,
+    pageWidthPt: number,
+    pageHeightPt: number
+  ): Promise<void> {
+    const w = await this.ensureWriter();
+    const imgObjId = this.nextObjId++;
+    const contentObjId = this.nextObjId++;
+    const pageObjId = this.nextObjId++;
+
+    this.objOffsets[imgObjId] = w.byteCursor;
+    await w.writeAscii(
+      `${imgObjId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${Math.max(1, Math.round(pixelW))} /Height ${Math.max(1, Math.round(pixelH))} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.byteLength} >>\nstream\n`
+    );
+    await w.writeBytes(jpegBytes);
+    await w.writeAscii('\nendstream\nendobj\n');
+
+    const pw = Number(pageWidthPt.toFixed(2));
+    const ph = Number(pageHeightPt.toFixed(2));
+    const contentStream = `q\n${pw} 0 0 ${ph} 0 0 cm\n/Im0 Do\nQ\n`;
+    const contentBytes = this.encoder.encode(contentStream);
+
+    this.objOffsets[contentObjId] = w.byteCursor;
+    await w.writeAscii(`${contentObjId} 0 obj\n<< /Length ${contentBytes.byteLength} >>\nstream\n`);
+    await w.writeBytes(contentBytes);
+    await w.writeAscii('\nendstream\nendobj\n');
+
+    this.objOffsets[pageObjId] = w.byteCursor;
+    await w.writeAscii(
+      `${pageObjId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Im0 ${imgObjId} 0 R >> >> /Contents ${contentObjId} 0 R >>\nendobj\n`
+    );
+    this.pageObjIds.push(pageObjId);
+  }
+
+  getPageCount(): number {
+    return this.pageObjIds.length;
+  }
+
+  async finish(title?: string): Promise<Blob> {
+    const w = await this.ensureWriter();
+    let infoObjId = 0;
+    if (title && title.trim()) {
+      infoObjId = this.nextObjId++;
+      this.objOffsets[infoObjId] = w.byteCursor;
+      const safeTitle = title.replace(/[()\\]/g, '').replace(/[^\x20-\x7e]/g, ' ').trim();
+      await w.writeAscii(
+        `${infoObjId} 0 obj\n<< /Title (${safeTitle}) /Creator (Smart PDF Studio) >>\nendobj\n`
+      );
+    }
+
+    this.objOffsets[1] = w.byteCursor;
+    await w.writeAscii('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    this.objOffsets[2] = w.byteCursor;
+    await w.writeAscii(
+      `2 0 obj\n<< /Type /Pages /Kids [${this.pageObjIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${this.pageObjIds.length} >>\nendobj\n`
+    );
+
+    const xrefStart = w.byteCursor;
+    await w.writeAscii(`xref\n0 ${this.nextObjId}\n0000000000 65535 f \n`);
+    for (let start = 1; start < this.nextObjId; start += 2000) {
+      const end = Math.min(this.nextObjId, start + 2000);
+      let chunk = '';
+      for (let id = start; id < end; id++) {
+        chunk += `${String(Math.floor(this.objOffsets[id] || 0)).padStart(10, '0')} 00000 n \n`;
+      }
+      await w.writeAscii(chunk);
+    }
+
+    const infoPart = infoObjId > 0 ? ` /Info ${infoObjId} 0 R` : '';
+    await w.writeAscii(
+      `trailer\n<< /Size ${this.nextObjId} /Root 1 0 R${infoPart} >>\nstartxref\n${xrefStart}\n%%EOF\n`
+    );
+    return await w.finish('application/pdf');
+  }
+
+  async abort(): Promise<void> {
+    if (this.writer) {
+      await this.writer.abort().catch(() => {});
+      this.writer = null;
+    }
+  }
+}
+

@@ -5,8 +5,11 @@ import path from 'path';
 import { defineConfig, type Plugin } from 'vite';
 import { generateSitemapXml } from './src/utilities/sitemapGenerator';
 import { TOOLS } from './src/tools/toolRegistry';
-import { getToolHowToGuide } from './src/tools/toolGuides';
-import { SITE_PAGES, SITE_PAGE_ORDER } from './src/data/sitePages';
+import { ensureGuideLocaleLoaded, getToolHowToGuide } from './src/tools/toolGuides';
+import { SITE_PAGE_ORDER, getLocalizedSitePageMeta } from './src/data/sitePageMeta';
+import { ensureToolLocaleLoaded, getLocalizedTool } from './src/translations/toolTranslations';
+import { SupportedLanguage } from './src/types';
+import { buildLocalizedPath, SUPPORTED_LANG_CODES } from './src/utilities/localeRouting';
 import {
   DEFAULT_ROBOTS,
   HOME_DESCRIPTION,
@@ -14,17 +17,25 @@ import {
   HOME_TITLE,
   NOINDEX_ROBOTS,
   OG_IMAGE_PATH,
+  OG_LOCALE_BY_LANG,
   SITE_NAME,
   buildHomeJsonLd,
+  buildHreflangAlternates,
   buildSitePageJsonLd,
   buildSitemapJsonLd,
   buildToolJsonLd,
   buildToolSeoDescription,
   buildToolSeoKeywords,
   buildToolSeoTitle,
+  getLocalizedHomeSeo,
   getRelatedToolsForSeo,
   resolveAbsoluteUrl,
 } from './src/utilities/seoMeta';
+
+// Pre-render all 10 non-English languages across all 80 tool landing pages, Trust/Legal pages, and Sitemap
+const PRERENDER_TOOL_LANGS: readonly SupportedLanguage[] = SUPPORTED_LANG_CODES.filter(
+  (code): code is SupportedLanguage => code !== 'en'
+);
 
 function escapeHtmlAttr(str: string): string {
   return str
@@ -42,6 +53,8 @@ function buildPrerenderedHtml(
   templateHtml: string,
   opts: {
     routePath: string;
+    canonicalBaseRoute?: string;
+    lang?: SupportedLanguage;
     baseUrl: string;
     title: string;
     description: string;
@@ -55,6 +68,9 @@ function buildPrerenderedHtml(
     basePath?: string;
   }
 ): string {
+  const lang: SupportedLanguage = opts.lang || 'en';
+  const dir = lang === 'ar' ? 'rtl' : 'ltr';
+  const ogLocale = OG_LOCALE_BY_LANG[lang] || 'en_US';
   const canonicalUrl = resolveAbsoluteUrl(opts.baseUrl, opts.routePath);
   const ogImageUrl = resolveAbsoluteUrl(opts.baseUrl, OG_IMAGE_PATH);
   const safeTitle = escapeHtmlAttr(opts.title);
@@ -65,6 +81,16 @@ function buildPrerenderedHtml(
   const robotsValue = opts.robots || DEFAULT_ROBOTS;
   const safeRobots = escapeHtmlAttr(robotsValue);
   const isNoIndex = robotsValue.toLowerCase().includes('noindex');
+
+  const hreflangTags =
+    !isNoIndex && opts.canonicalBaseRoute
+      ? buildHreflangAlternates(opts.baseUrl, opts.canonicalBaseRoute)
+          .map(
+            (alt) =>
+              `    <link rel="alternate" hreflang="${escapeHtmlAttr(alt.hreflang)}" href="${escapeHtmlAttr(alt.href)}" />`
+          )
+          .join('\n')
+      : '';
 
   const stepsHtml =
     opts.howToSteps && opts.howToSteps.length > 0
@@ -81,6 +107,7 @@ function buildPrerenderedHtml(
       : '';
 
   const html = templateHtml
+    .replace(/<html\s+lang="[^"]*"/i, `<html lang="${lang}" dir="${dir}"`)
     .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
     .replace(
       /<meta\s+name="description"[\s\S]*?content="[^"]*"\s*\/?>/i,
@@ -97,6 +124,10 @@ function buildPrerenderedHtml(
     .replace(
       /<meta\s+name="googlebot"\s+content="[^"]*"\s*\/?>/i,
       `<meta name="googlebot" content="${safeRobots}" />`
+    )
+    .replace(
+      /<meta\s+property="og:locale"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:locale" content="${escapeHtmlAttr(ogLocale)}" />`
     )
     .replace(
       /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
@@ -126,7 +157,7 @@ function buildPrerenderedHtml(
       /<script(?:\s+id="dynamic-route-jsonld")?\s+type="application\/ld\+json">[\s\S]*?<\/script>/i,
       isNoIndex
         ? ''
-        : `<link rel="canonical" href="${safeCanon}" />\n    <meta property="og:url" content="${safeCanon}" />\n    <script id="dynamic-route-jsonld" type="application/ld+json">${safeJsonLd(opts.jsonLd || {})}</script>`
+        : `<link rel="canonical" href="${safeCanon}" />\n${hreflangTags ? `${hreflangTags}\n` : ''}    <meta property="og:url" content="${safeCanon}" />\n    <script id="dynamic-route-jsonld" type="application/ld+json">${safeJsonLd(opts.jsonLd || {})}</script>`
     )
     .replace(
       /<div id="root"><\/div>/i,
@@ -193,7 +224,12 @@ function dynamicSitemapPlugin(basePath = '/'): Plugin {
     configurePreviewServer(server) {
       server.middlewares.use(serveSitemap);
     },
-    generateBundle(_options, bundle) {
+    async generateBundle(_options, bundle) {
+      await Promise.all(
+        PRERENDER_TOOL_LANGS.map((l) =>
+          Promise.all([ensureGuideLocaleLoaded(l), ensureToolLocaleLoaded(l)])
+        )
+      );
       const envSiteUrl = process.env.VITE_SITE_URL?.trim() || '';
       const envAppUrl = process.env.APP_URL?.trim() || '';
       const isInternalDevUrl =
@@ -213,10 +249,12 @@ function dynamicSitemapPlugin(basePath = '/'): Plugin {
 
       if (!templateHtml) return;
 
-      // Enrich homepage index.html with canonical URL, absolute OG image, and complete @graph JSON-LD
+      // 1. Enrich root English homepage index.html with canonical URL, hreflang alternates, and complete @graph JSON-LD
       if (indexChunk && indexChunk.type === 'asset') {
         indexChunk.source = buildPrerenderedHtml(templateHtml, {
           routePath: '/',
+          canonicalBaseRoute: '/',
+          lang: 'en',
           baseUrl: configuredBase,
           basePath,
           title: HOME_TITLE,
@@ -228,82 +266,149 @@ function dynamicSitemapPlugin(basePath = '/'): Plugin {
             href: `${basePrefix}/tool/${t.id}`,
             label: t.name,
           })),
-          jsonLd: buildHomeJsonLd(configuredBase),
+          jsonLd: buildHomeJsonLd(configuredBase, 'en'),
         });
       }
 
-      // Pre-render static SEO landing HTML for every tool route (/tool/<id>)
+      // 1b. Pre-render localized homepage HTML for all non-English languages (/es, /pt, /id, /hi, /ru, /de, /fr, /ar, /zh, /ja)
+      for (const langCode of SUPPORTED_LANG_CODES) {
+        if (langCode === 'en') continue;
+        const homeSeo = getLocalizedHomeSeo(langCode);
+        const localizedHomeRoute = buildLocalizedPath('/', langCode);
+        this.emitFile({
+          type: 'asset',
+          fileName: `${langCode}/index.html`,
+          source: buildPrerenderedHtml(templateHtml, {
+            routePath: localizedHomeRoute,
+            canonicalBaseRoute: '/',
+            lang: langCode,
+            baseUrl: configuredBase,
+            basePath,
+            title: homeSeo.title,
+            description: homeSeo.description,
+            keywords: homeSeo.keywords,
+            heading: homeSeo.heading,
+            bodySummary: homeSeo.description,
+            relatedLinks: TOOLS.slice(0, 12).map((t) => {
+              const loc = getLocalizedTool(t, langCode);
+              return {
+                href: `${basePrefix}${buildLocalizedPath(`/tool/${t.id}`, langCode)}`,
+                label: loc.name,
+              };
+            }),
+            jsonLd: buildHomeJsonLd(configuredBase, langCode),
+          }),
+        });
+      }
+
+      // 2. Pre-render static SEO landing HTML for every tool route (/tool/<id>) + top global markets (/es, /pt, /id, /hi, /ru)
+      const toolLanguagesToPrerender: readonly SupportedLanguage[] = ['en', ...PRERENDER_TOOL_LANGS];
       for (const tool of TOOLS) {
-        const routePath = `/tool/${tool.id}`;
-        const pageTitle = buildToolSeoTitle(tool.name);
-        const pageDesc = buildToolSeoDescription(tool);
-        const howTo = getToolHowToGuide(tool, 'en');
+        const baseToolRoute = `/tool/${tool.id}`;
         const related = getRelatedToolsForSeo(tool, 6);
-        const html = buildPrerenderedHtml(templateHtml, {
-          routePath,
-          baseUrl: configuredBase,
-          basePath,
-          title: pageTitle,
-          description: pageDesc,
-          keywords: buildToolSeoKeywords(tool),
-          heading: tool.name,
-          bodySummary: pageDesc,
-          howToSteps: howTo.steps,
-          relatedLinks: related.map((r) => ({ href: `${basePrefix}/tool/${r.id}`, label: r.name })),
-          jsonLd: buildToolJsonLd(tool, configuredBase, 'en'),
-        });
+
+        for (const langCode of toolLanguagesToPrerender) {
+          const localizedTool = getLocalizedTool(tool, langCode);
+          const routePath = buildLocalizedPath(baseToolRoute, langCode);
+          const pageTitle = buildToolSeoTitle(localizedTool.name, langCode);
+          const pageDesc = buildToolSeoDescription(localizedTool, langCode);
+          const howTo = getToolHowToGuide(localizedTool, langCode);
+          const html = buildPrerenderedHtml(templateHtml, {
+            routePath,
+            canonicalBaseRoute: baseToolRoute,
+            lang: langCode,
+            baseUrl: configuredBase,
+            basePath,
+            title: pageTitle,
+            description: pageDesc,
+            keywords: buildToolSeoKeywords(localizedTool, langCode),
+            heading: localizedTool.name,
+            bodySummary: pageDesc,
+            howToSteps: howTo.steps,
+            relatedLinks: related.map((r) => {
+              const locRel = getLocalizedTool(r, langCode);
+              return {
+                href: `${basePrefix}${buildLocalizedPath(`/tool/${r.id}`, langCode)}`,
+                label: locRel.name,
+              };
+            }),
+            jsonLd: buildToolJsonLd(localizedTool, configuredBase, langCode),
+          });
+          const fileName =
+            langCode === 'en'
+              ? `tool/${tool.id}/index.html`
+              : `${langCode}/tool/${tool.id}/index.html`;
+          this.emitFile({
+            type: 'asset',
+            fileName,
+            source: html,
+          });
+        }
+      }
+
+      // 3. Pre-render static SEO HTML for Trust, Legal & HTML Sitemap routes across all 11 languages
+      for (const langCode of SUPPORTED_LANG_CODES) {
+        for (const pageId of SITE_PAGE_ORDER) {
+          const doc = getLocalizedSitePageMeta(pageId, langCode);
+          if (!doc) continue;
+          const routeSlug = doc.slug.replace(/^\/+/, '');
+          const localizedRoutePath = buildLocalizedPath(doc.slug, langCode);
+          const html = buildPrerenderedHtml(templateHtml, {
+            routePath: localizedRoutePath,
+            canonicalBaseRoute: doc.slug,
+            lang: langCode,
+            baseUrl: configuredBase,
+            basePath,
+            title: doc.metaTitle,
+            description: doc.metaDescription,
+            heading: doc.title,
+            bodySummary: doc.subtitle || doc.metaDescription,
+            jsonLd: buildSitePageJsonLd(pageId, configuredBase, langCode),
+          });
+          this.emitFile({
+            type: 'asset',
+            fileName:
+              langCode === 'en'
+                ? `${routeSlug}/index.html`
+                : `${langCode}/${routeSlug}/index.html`,
+            source: html,
+          });
+        }
+
+        const localizedSitemapRoute = buildLocalizedPath('/sitemap', langCode);
         this.emitFile({
           type: 'asset',
-          fileName: `tool/${tool.id}/index.html`,
-          source: html,
+          fileName: langCode === 'en' ? 'sitemap/index.html' : `${langCode}/sitemap/index.html`,
+          source: buildPrerenderedHtml(templateHtml, {
+            routePath: localizedSitemapRoute,
+            canonicalBaseRoute: '/sitemap',
+            lang: langCode,
+            baseUrl: configuredBase,
+            basePath,
+            title: `Sitemap – All ${TOOLS.length} PDF & Image Tools | ${SITE_NAME}`,
+            description: `Complete HTML & XML directory covering all ${TOOLS.length} browser PDF and image tools, Trust pages, and Legal policies for ${SITE_NAME}.`,
+            heading: `${SITE_NAME} Sitemap`,
+            bodySummary: `Browse all ${TOOLS.length} client-side PDF and image tools, About, Contact, and Legal pages.`,
+            relatedLinks: TOOLS.map((t) => {
+              const loc = getLocalizedTool(t, langCode);
+              return {
+                href: `${basePrefix}${buildLocalizedPath(`/tool/${t.id}`, langCode)}`,
+                label: loc.name,
+              };
+            }),
+            robots: DEFAULT_ROBOTS,
+            jsonLd: buildSitemapJsonLd(configuredBase, langCode),
+          }),
         });
       }
 
-      // Pre-render static SEO HTML for Trust, Legal & HTML Sitemap routes
-      for (const pageId of SITE_PAGE_ORDER) {
-        const doc = SITE_PAGES[pageId];
-        if (!doc) continue;
-        const routeSlug = doc.slug.replace(/^\/+/, '');
-        const html = buildPrerenderedHtml(templateHtml, {
-          routePath: doc.slug,
-          baseUrl: configuredBase,
-          basePath,
-          title: doc.metaTitle,
-          description: doc.metaDescription,
-          heading: doc.title,
-          bodySummary: doc.subtitle || doc.metaDescription,
-          jsonLd: buildSitePageJsonLd(pageId, configuredBase),
-        });
-        this.emitFile({
-          type: 'asset',
-          fileName: `${routeSlug}/index.html`,
-          source: html,
-        });
-      }
-
-      this.emitFile({
-        type: 'asset',
-        fileName: 'sitemap/index.html',
-        source: buildPrerenderedHtml(templateHtml, {
-          routePath: '/sitemap',
-          baseUrl: configuredBase,
-          basePath,
-          title: `Sitemap – All ${TOOLS.length} PDF & Image Tools | ${SITE_NAME}`,
-          description: `Complete HTML & XML directory covering all ${TOOLS.length} browser PDF and image tools, Trust pages, and Legal policies for ${SITE_NAME}.`,
-          heading: `${SITE_NAME} Sitemap`,
-          bodySummary: `Browse all ${TOOLS.length} client-side PDF and image tools, About, Contact, and Legal pages.`,
-          relatedLinks: TOOLS.map((t) => ({ href: `${basePrefix}/tool/${t.id}`, label: t.name })),
-          robots: DEFAULT_ROBOTS,
-          jsonLd: buildSitemapJsonLd(configuredBase),
-        }),
-      });
-
-      // Pre-render explicit noindex 404.html so non-existent routes are never indexed
+      // 4. Pre-render explicit noindex 404.html so non-existent routes are never indexed
       this.emitFile({
         type: 'asset',
         fileName: '404.html',
         source: buildPrerenderedHtml(templateHtml, {
           routePath: '/404',
+          lang: 'en',
           baseUrl: configuredBase,
           basePath,
           title: `Page Not Found | ${SITE_NAME}`,
@@ -422,7 +527,7 @@ export default defineConfig(() => {
         'tesseract.js',
         'qpdf-run',
       ],
-      exclude: ['@imgly/background-removal', 'onnxruntime-web'],
+      exclude: ['onnxruntime-web'],
     },
     build: {
       sourcemap: false,

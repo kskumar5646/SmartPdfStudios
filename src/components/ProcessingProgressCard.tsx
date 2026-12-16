@@ -1,7 +1,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronRight, Clock, Loader2, X } from 'lucide-react';
+import { Check, ChevronRight, Clock, DownloadCloud, Loader2, X } from 'lucide-react';
 import { SupportedLanguage } from '../types';
 import { formatBytes } from '../utilities/processors/shared';
+import { translateUiPhrase } from '../translations/workspaceUiPhrases';
 
 export interface ProcessingProgressCardProps {
   progress: number;
@@ -1049,6 +1050,8 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
     : 2;
   const steps = isHi
     ? ['1. लोड', '2. प्रोसेस', '3. तैयार']
+    : currentLang === 'id'
+    ? ['1. Muat', '2. Proses', '3. Selesai']
     : ['1. Load', '2. Process', '3. Finalize'];
 
   const fileSummary = useMemo(() => {
@@ -1073,6 +1076,37 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
     [stageMessage, isComplete]
   );
 
+  const localizedStageMessage = useMemo(() => {
+    const raw = (stageMessage || '').trim();
+    if (!raw || currentLang === 'en') return raw;
+    return translateUiPhrase(raw, currentLang);
+  }, [stageMessage, currentLang]);
+
+  const isEngineDownloadStage = useMemo(() => {
+    if (isComplete || phase !== 'running') return false;
+    const raw = `${stageMessage || ''} ${localizedStageMessage}`;
+    return /downloading.*(?:model|language pack|pack|cutout)|loading ocr engine core|initializing (?:neural|ocr|.*ocr) engine|कटआउट मॉडल|भाषा पैक|इंजन कोर|मॉडल डाउनलोड|model potongan|paket bahasa|mesin ocr|descargando|freistellungsmodell|sprachpaket|téléchargement|baixando|загрузка|تحميل|正在下载|モデル|言語/i.test(
+      raw
+    );
+  }, [stageMessage, localizedStageMessage, isComplete, phase]);
+
+  const engineDownloadHintText = useMemo(() => {
+    const hints: Partial<Record<SupportedLanguage, string>> = {
+      en: 'First-time AI/OCR engine setup — your browser saves it so future runs start right away.',
+      hi: 'पहली बार AI/OCR इंजन डाउनलोड हो रहा है — आपका ब्राउज़र इसे सहेज लेगा ताकि अगली बार यह तुरंत चले।',
+      id: 'Unduhan mesin AI/OCR pertama kali — browser menyimpannya agar penggunaan berikutnya langsung cepat.',
+      es: 'Descarga inicial del motor IA/OCR — el navegador lo guarda para usos futuros.',
+      pt: 'Download inicial do motor IA/OCR — o navegador salva para uso instantâneo depois.',
+      de: 'Erstmaliges Laden der KI/OCR-Engine — der Browser speichert sie für spätere Starts.',
+      fr: 'Téléchargement initial du moteur IA/OCR — votre navigateur le mémorise ensuite.',
+      ru: 'Первая загрузка движка ИИ/OCR — браузер сохранит его для мгновенного запуска далее.',
+      ar: 'التنزيل الأول لمحرك الذكاء الاصطناعي/OCR — سيحفظه متصفحك للاستخدام الفوري لاحقاً.',
+      zh: '首次加载 AI/OCR 引擎 — 浏览器将自动缓存，后续使用可秒速启动。',
+      ja: 'AI/OCRエンジンの初回ダウンロード中 — 次回からはブラウザに保存され高速に起動します。',
+    };
+    return hints[currentLang] || hints.en!;
+  }, [currentLang]);
+
   if (!isVisible) {
     return null;
   }
@@ -1080,13 +1114,17 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
   const displayStage = isComplete
     ? isHi
       ? 'प्रोसेसिंग पूरी हुई! फ़ाइल डाउनलोड के लिए तैयार है।'
+      : currentLang === 'id'
+      ? 'Proses selesai! File Anda siap diunduh.'
       : 'Processing complete! Your file is ready.'
     : phase === 'finishing'
     ? isHi
       ? 'आउटपुट तैयार हो रहा है...'
+      : currentLang === 'id'
+      ? 'Menyiapkan hasil akhir...'
       : 'Finalizing output...'
-    : (stageMessage && stageMessage.trim()) ||
-      (isHi ? 'फ़ाइल प्रोसेस हो रही है...' : 'Processing document...');
+    : localizedStageMessage ||
+      (isHi ? 'फ़ाइल प्रोसेस हो रही है...' : currentLang === 'id' ? 'Memproses dokumen...' : 'Processing document...');
 
   return (
     <div
@@ -1099,7 +1137,7 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
       } ${
         phase === 'fading'
           ? 'max-h-0 !py-0 !my-0 !mt-0 !mb-0 border-transparent opacity-0 -translate-y-1 pointer-events-none'
-          : `max-h-[420px] p-4 sm:p-5 opacity-100 translate-y-0 ${className}`
+          : `max-h-[480px] p-4 sm:p-5 opacity-100 translate-y-0 ${className}`
       }`}
     >
       {/* Top Row: Icon + Stage/File Context on left, Bold % + Cancel on right */}
@@ -1152,11 +1190,19 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
               className="inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 active:scale-[0.98] dark:bg-rose-950/60 dark:hover:bg-rose-900/70 text-rose-700 dark:text-rose-300 border border-rose-200/90 dark:border-rose-500/35 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/40"
             >
               <X className="w-3.5 h-3.5 shrink-0" />
-              <span>{cancelLabel || (isHi ? 'रद्द करें' : 'Cancel')}</span>
+              <span>{cancelLabel || (isHi ? 'रद्द करें' : translateUiPhrase('Cancel', currentLang))}</span>
             </button>
           )}
         </div>
       </div>
+
+      {/* First-Time AI / OCR Engine Download Guidance Strip */}
+      {isEngineDownloadStage && (
+        <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-blue-50/85 dark:bg-sky-950/45 border border-blue-200/80 dark:border-sky-500/25 text-[11px] sm:text-xs text-[#0b4da2] dark:text-sky-200">
+          <DownloadCloud className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span className="leading-snug">{engineDownloadHintText}</span>
+        </div>
+      )}
 
       {/* Live Page-Range & Page-Counting Strip (shows exact active range & real-time page counter) */}
       {pageProgressInfo && (

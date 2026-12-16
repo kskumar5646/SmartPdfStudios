@@ -19,6 +19,7 @@ import {
 import {
   canUseQpdfWasmForBytes,
   isProcessingCancelledError,
+  PROCESSING_CANCELLED_TOKEN,
   runQpdfDecryptWasm,
   runQpdfEncryptWasm,
 } from '../../qpdfWasmEngine';
@@ -33,7 +34,7 @@ import {
   isLowMemoryMobileDevice,
   StreamingPdf14ImageBuilder,
 } from './heavyStreamUtils';
-import { isIsolatedWorkerAvailable, runIsolatedHeavyWorker } from './workerRegistry';
+import { isIsolatedWorkerAvailable, registerCancelableTask, runIsolatedHeavyWorker } from './workerRegistry';
 import { unlockPdfDiskSlicedEngine } from './diskSlicePdfUnlock';
 import { protectPdfDiskSlicedEngine } from './diskSlicePdfProtect';
 import type { SecurityWorkerJob } from '../../../workers/heavy/securityPdfWorker';
@@ -62,66 +63,96 @@ async function streamRenderPdfFileToFlatBlob(
     pageRange?: string;
     title?: string;
     jpegQuality?: number;
+    onProgress?: (pct: number, msg: string) => void;
+    progressLabel?: string;
+    progressStart?: number;
+    progressEnd?: number;
   }
 ): Promise<{ blob: Blob; pagesRendered: number }> {
-  const pdfjsLib = await getPdfJs();
-  const opened = await openPdfJsDocumentFromFile(pdfjsLib, file, options.password || '');
-  const jsDoc = opened.pdf;
-  const mobile = isLowMemoryMobileDevice();
-  const reqDpi = options.dpi || (mobile ? 145 : 175);
-  const desiredScale = Math.max(1.2, Math.min(mobile ? 2.1 : 3.0, reqDpi / 72));
-  const maxDim = mobile ? 2100 : 3200;
-  const maxPixels = mobile ? 4_200_000 : 8_800_000;
-  const jpegQuality = options.jpegQuality ?? (mobile ? 0.87 : 0.92);
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
 
   try {
-    const pageList = parsePageRangeList(options.pageRange, jsDoc.numPages);
-    const builder = new StreamingPdf14ImageBuilder();
+    checkCancelled();
+    const pdfjsLib = await getPdfJs();
+    const opened = await openPdfJsDocumentFromFile(pdfjsLib, file, options.password || '');
+    const jsDoc = opened.pdf;
+    const mobile = isLowMemoryMobileDevice();
+    const reqDpi = options.dpi || (mobile ? 145 : 175);
+    const desiredScale = Math.max(1.2, Math.min(mobile ? 2.1 : 3.0, reqDpi / 72));
+    const maxDim = mobile ? 2100 : 3200;
+    const maxPixels = mobile ? 4_200_000 : 8_800_000;
+    const jpegQuality = options.jpegQuality ?? (mobile ? 0.87 : 0.92);
+    const pStart = options.progressStart ?? 12;
+    const pEnd = options.progressEnd ?? 92;
+    const pLabel = options.progressLabel || 'Rendering page';
 
-    for (const pNum of pageList) {
-      const jsPage = await jsDoc.getPage(pNum);
-      let canvas: HTMLCanvasElement | null = null;
-      try {
-        const unscaledVp = jsPage.getViewport({ scale: 1 });
-        const safeScale = clampCanvasScale(unscaledVp.width, unscaledVp.height, desiredScale, maxDim, maxPixels);
-        const renderVp = jsPage.getViewport({ scale: safeScale });
-        canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(renderVp.width));
-        canvas.height = Math.max(1, Math.round(renderVp.height));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
+    try {
+      const pageList = parsePageRangeList(options.pageRange, jsDoc.numPages);
+      const builder = new StreamingPdf14ImageBuilder();
 
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await jsPage.render({ canvasContext: ctx, viewport: renderVp }).promise;
+      for (let idx = 0; idx < pageList.length; idx++) {
+        checkCancelled();
+        const pNum = pageList[idx];
+        const pct = Math.min(
+          pEnd,
+          pStart + Math.round(((idx + 1) / Math.max(1, pageList.length)) * (pEnd - pStart))
+        );
+        options.onProgress?.(pct, `${pLabel} ${idx + 1}/${pageList.length}...`);
 
-        const jpgBlob = await new Promise<Blob>((resolve, reject) => {
-          canvas!.toBlob(
-            (b) => (b ? resolve(b) : reject(new Error('Streaming PDF page encode failed'))),
-            'image/jpeg',
-            jpegQuality
-          );
-        });
-        const cw = canvas.width;
-        const ch = canvas.height;
-        releaseCanvas(canvas);
-        canvas = null;
+        const jsPage = await jsDoc.getPage(pNum);
+        let canvas: HTMLCanvasElement | null = null;
+        try {
+          const unscaledVp = jsPage.getViewport({ scale: 1 });
+          const safeScale = clampCanvasScale(unscaledVp.width, unscaledVp.height, desiredScale, maxDim, maxPixels);
+          const renderVp = jsPage.getViewport({ scale: safeScale });
+          canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(renderVp.width));
+          canvas.height = Math.max(1, Math.round(renderVp.height));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) continue;
 
-        const jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
-        builder.addJpegPage(jpgBytes, cw, ch, unscaledVp.width, unscaledVp.height);
-      } finally {
-        releaseCanvas(canvas);
-        cleanupPdfJsPage(jsPage);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await jsPage.render({ canvasContext: ctx, viewport: renderVp }).promise;
+          checkCancelled();
+
+          const jpgBlob = await new Promise<Blob>((resolve, reject) => {
+            canvas!.toBlob(
+              (b) => (b ? resolve(b) : reject(new Error('Streaming PDF page encode failed'))),
+              'image/jpeg',
+              jpegQuality
+            );
+          });
+          const cw = canvas.width;
+          const ch = canvas.height;
+          releaseCanvas(canvas);
+          canvas = null;
+
+          const jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
+          builder.addJpegPage(jpgBytes, cw, ch, unscaledVp.width, unscaledVp.height);
+        } finally {
+          releaseCanvas(canvas);
+          cleanupPdfJsPage(jsPage);
+        }
+        await yieldToMain();
       }
-      await yieldToMain();
-    }
 
-    return {
-      blob: builder.finish(options.title),
-      pagesRendered: builder.getPageCount(),
-    };
+      checkCancelled();
+      return {
+        blob: builder.finish(options.title),
+        pagesRendered: builder.getPageCount(),
+      };
+    } finally {
+      await opened.cleanup();
+    }
   } finally {
-    await opened.cleanup();
+    unregisterCancel();
   }
 }
 
@@ -141,35 +172,78 @@ export interface ProtectPdfOptions {
   securityFooterText?: string;
   pageRange?: string;
   flattenDpi?: number;
+  directFileHandle?: FileSystemFileHandle;
   onProgress?: (pct: number, msg: string) => void;
 }
 
 export async function protectPdfFileEngine(
   file: File,
   options: ProtectPdfOptions
-): Promise<{ blob: Blob; algorithmUsed: 'aes-256' | 'rc4-128' }> {
+): Promise<{
+  blob: Blob;
+  algorithmUsed: 'aes-256' | 'rc4-128';
+  savedDirectlyToDisk?: boolean;
+  totalOutputBytes?: number;
+}> {
+  // Fast 64 KB preflight guard: prevent silently double-encrypting an already-encrypted PDF into corrupted output
+  if (options.mode !== 'flatten-encrypt' && (await hasPdfEncryptDictionaryFast(file))) {
+    throw new Error(
+      'This PDF is already password-protected or encrypted. Please unlock it first with the Unlock PDF tool before setting a new password.'
+    );
+  }
+
   const hasCustomProtectRange = Boolean(
     options.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all'
   );
 
-  // Tier 0: True 3 GB – 10 GB+ Disk-Sliced Streaming Encryptor (Hardware AES-256 R=6 / RC4-128)
-  // Streams 4 MB chunks directly from disk without loading multi-GB PDFs into RAM — 100% lossless!
+  // Tier 0: True 10 GB / 100,000+ Pages Ultra-Scale Zero-RAM Streaming Encryptor
+  // (TypedArray BFS, Balanced /Pages B-Tree, Hardware AES-256 R=6 / RC4-128, 64-bit XRef Stream)
   const footerIsWinAnsi = !options.addSecurityFooter || isWinAnsiEncodable(
     options.securityFooterText?.trim() || 'PROTECTED DOCUMENT - AUTHORIZED ACCESS ONLY'
   );
-  if (
+  let fastProtectPageCount = 0;
+  if (options.mode !== 'flatten-encrypt' && footerIsWinAnsi && file.size >= 5 * 1024 * 1024 && file.size < 35 * 1024 * 1024) {
+    try {
+      const { countPdfPagesUltraFast } = await import('./ultraScaleSplitEngine');
+      fastProtectPageCount = await countPdfPagesUltraFast(file);
+    } catch {
+      fastProtectPageCount = 0;
+    }
+  }
+  const useUltraScaleProtect =
     options.mode !== 'flatten-encrypt' &&
     footerIsWinAnsi &&
-    file.size >= 35 * 1024 * 1024
-  ) {
+    (Boolean(options.directFileHandle) || file.size >= 35 * 1024 * 1024 || fastProtectPageCount >= 800);
+
+  if (useUltraScaleProtect) {
     try {
-      return await protectPdfDiskSlicedEngine(file, options);
+      const { runUltraScaleProtectPdfEngine } = await import('./ultraScaleSecurityEngine');
+      return await runUltraScaleProtectPdfEngine(file, options);
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;
-      if (file.size >= 220 * 1024 * 1024) {
+      const errName = err instanceof Error ? err.name : '';
+      const errMsg = err instanceof Error ? err.message : '';
+      if (errName === 'DiskSliceEncryptedPdfError' || /already encrypted|password-protected/i.test(errMsg)) {
         throw new Error(
-          `Could not encrypt large PDF (${Math.round(file.size / (1024 * 1024))} MB): ${err instanceof Error ? err.message : 'PDF structure unsupported'}`
+          'This PDF is already password-protected or encrypted. Please unlock it first with the Unlock PDF tool before setting a new password.'
         );
+      }
+      if (options.directFileHandle || /Not enough free browser storage/i.test(errMsg)) throw err;
+      if (file.size >= 220 * 1024 * 1024 || fastProtectPageCount >= 2000) {
+        throw new Error(
+          `Could not encrypt large PDF (${Math.round(file.size / (1024 * 1024))} MB): ${errMsg || 'PDF structure unsupported'}`
+        );
+      }
+      // Graceful fallback to standard Disk-Sliced Protect for edge-case mid-sized PDFs
+      try {
+        return await protectPdfDiskSlicedEngine(file, options);
+      } catch (fbErr) {
+        if (isProcessingCancelledError(fbErr)) throw fbErr;
+        if (fbErr instanceof Error && fbErr.name === 'DiskSliceEncryptedPdfError') {
+          throw new Error(
+            'This PDF is already password-protected or encrypted. Please unlock it first with the Unlock PDF tool before setting a new password.'
+          );
+        }
       }
     }
   }
@@ -263,6 +337,10 @@ export async function protectPdfFileEngine(
       pageRange: options.pageRange,
       title: options.stripMetadata ? '' : `Protected - ${file.name}`,
       jpegQuality: isLowMemoryMobileDevice() ? 0.84 : 0.9,
+      onProgress: options.onProgress,
+      progressLabel: 'Flattening page',
+      progressStart: 10,
+      progressEnd: 74,
     });
     return runWorkerProtect(flat.blob, true);
   }
@@ -283,6 +361,10 @@ export async function protectPdfFileEngine(
     pageRange: options.pageRange,
     title: options.stripMetadata ? '' : `Protected - ${file.name}`,
     jpegQuality: isLowMemoryMobileDevice() ? 0.8 : 0.86,
+    onProgress: options.onProgress,
+    progressLabel: 'Preparing page',
+    progressStart: 12,
+    progressEnd: 74,
   });
   return runWorkerProtect(compacted.blob, true);
 }
@@ -294,30 +376,65 @@ export interface UnlockPdfOptions {
   stripMetadata?: boolean;
   flattenForms?: boolean;
   pageRange?: string;
+  directFileHandle?: FileSystemFileHandle;
   onProgress?: (pct: number, msg: string) => void;
 }
 
 export async function unlockPdfFileEngine(
   file: File,
   options?: UnlockPdfOptions
-): Promise<{ blob: Blob; pagesUnlocked: number; usedRebuild: boolean }> {
+): Promise<{
+  blob: Blob;
+  pagesUnlocked: number;
+  usedRebuild: boolean;
+  savedDirectlyToDisk?: boolean;
+  totalOutputBytes?: number;
+}> {
   const mode = options?.mode || 'smart';
   const hasCustomUnlockRange = Boolean(
     options?.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all'
   );
 
-  // Tier 0: True Disk-Sliced 4 GB - 10 GB Streaming Unlock & Decryptor (RC4 / AES-128 / AES-256 / Unencrypted!)
+  // Tier 0: True 10 GB / 100,000+ Pages Ultra-Scale Zero-RAM Streaming Unlock & Decryptor
+  // (RC4-40/128, AES-128, AES-256 R=5/6, Balanced /Pages B-Tree, 64-bit XRef Stream > 9.3 GiB safe!)
   const DISK_SLICE_THRESHOLD = 35 * 1024 * 1024;
   const pdfJsSafeCap = (isLowMemoryMobileDevice() ? 300 : 850) * 1024 * 1024;
-  if (file.size >= DISK_SLICE_THRESHOLD && (mode === 'smart' || file.size > pdfJsSafeCap)) {
+  let fastUnlockPageCount = 0;
+  if (file.size >= 5 * 1024 * 1024 && file.size < DISK_SLICE_THRESHOLD && mode === 'smart') {
     try {
-      return await unlockPdfDiskSlicedEngine(file, options);
+      const { countPdfPagesUltraFast } = await import('./ultraScaleSplitEngine');
+      fastUnlockPageCount = await countPdfPagesUltraFast(file);
+    } catch {
+      fastUnlockPageCount = 0;
+    }
+  }
+  const useUltraScaleUnlock =
+    (Boolean(options?.directFileHandle) || file.size >= DISK_SLICE_THRESHOLD || fastUnlockPageCount >= 800) &&
+    (mode === 'smart' || Boolean(options?.directFileHandle) || file.size > pdfJsSafeCap);
+
+  if (useUltraScaleUnlock) {
+    try {
+      const { runUltraScaleUnlockPdfEngine } = await import('./ultraScaleSecurityEngine');
+      return await runUltraScaleUnlockPdfEngine(file, options);
     } catch (err) {
       if (isProcessingCancelledError(err)) throw err;
       const msg = err instanceof Error ? err.message : '';
-      // Propagate wrong/missing password errors immediately!
-      if (/password/i.test(msg) || file.size > pdfJsSafeCap) {
+      // Propagate wrong/missing password, Direct-to-Disk, & storage quota errors immediately!
+      if (
+        options?.directFileHandle ||
+        /password|Not enough free browser storage/i.test(msg) ||
+        file.size > pdfJsSafeCap ||
+        fastUnlockPageCount >= 2000
+      ) {
         throw err;
+      }
+      // Graceful fallback to standard Disk-Sliced Unlock for edge-case mid-sized PDFs
+      try {
+        return await unlockPdfDiskSlicedEngine(file, options);
+      } catch (fbErr) {
+        if (isProcessingCancelledError(fbErr)) throw fbErr;
+        const fbMsg = fbErr instanceof Error ? fbErr.message : '';
+        if (/password/i.test(fbMsg)) throw fbErr;
       }
     }
   }
@@ -370,6 +487,52 @@ export async function unlockPdfFileEngine(
     const hasEncryptDict = await hasPdfEncryptDictionaryFast(file);
     const safeWorkerCap = getSafePdfLibLoadCapBytes();
 
+    // Lossless vector decrypt for small/medium encrypted PDFs with stripMetadata, custom pageRange,
+    // `-`-prefixed passwords, or QPDF fallback — avoids unnecessarily rasterizing text to JPEG!
+    if (hasEncryptDict && !useUltraScaleUnlock) {
+      try {
+        const { runUltraScaleUnlockPdfEngine } = await import('./ultraScaleSecurityEngine');
+        const losslessUnlocked = await runUltraScaleUnlockPdfEngine(file, options);
+        if (!options?.flattenForms) {
+          return losslessUnlocked;
+        }
+        // If user also requested Flatten Forms on a small/medium encrypted PDF, flatten the decrypted vector PDF losslessly!
+        if (isIsolatedWorkerAvailable() && losslessUnlocked.blob.size <= safeWorkerCap) {
+          const decryptedFile = new File([losslessUnlocked.blob], file.name, { type: 'application/pdf' });
+          const flatRes = await runIsolatedHeavyWorker<
+            SecurityWorkerJob,
+            { blob: Blob; pagesUnlocked: number }
+          >(
+            createSecurityWorker,
+            (id) => ({
+              id,
+              kind: 'unlock-vector',
+              file: decryptedFile,
+              options: {
+                pageList: Array.from({ length: losslessUnlocked.pagesUnlocked }, (_, i) => i + 1),
+                flattenForms: true,
+                stripMetadata: options?.stripMetadata,
+              },
+            }),
+            {
+              onProgress: options?.onProgress,
+              inactivityTimeoutMs: 60_000,
+            }
+          );
+          return {
+            blob: flatRes.blob,
+            pagesUnlocked: flatRes.pagesUnlocked,
+            usedRebuild: false,
+          };
+        }
+        return losslessUnlocked;
+      } catch (err) {
+        if (isProcessingCancelledError(err)) throw err;
+        const msg = err instanceof Error ? err.message : '';
+        if (/password/i.test(msg)) throw err;
+      }
+    }
+
     if (!hasEncryptDict && isIsolatedWorkerAvailable() && file.size <= safeWorkerCap) {
       try {
         const workerRes = await runIsolatedHeavyWorker<
@@ -411,6 +574,10 @@ export async function unlockPdfFileEngine(
     pageRange: options?.pageRange,
     title: options?.stripMetadata ? '' : `Unlocked - ${file.name}`,
     jpegQuality: isLowMemoryMobileDevice() ? 0.88 : 0.93,
+    onProgress: options?.onProgress,
+    progressLabel: 'Rebuilding unrestricted page',
+    progressStart: 12,
+    progressEnd: 95,
   });
 
   return {

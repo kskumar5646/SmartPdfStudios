@@ -1,5 +1,10 @@
 import { LanguageOption, SupportedLanguage } from '../types';
-import { WORKSPACE_TRANSLATIONS, WorkspaceUIText } from './workspaceTranslations';
+import { ensureToolLocaleLoaded } from './toolTranslations';
+import {
+  WORKSPACE_TRANSLATIONS,
+  WorkspaceUIText,
+  ensureWorkspaceLocaleLoaded,
+} from './workspaceTranslations';
 export * from './toolTranslations';
 export * from './workspaceTranslations';
 
@@ -7,10 +12,11 @@ export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'en', name: 'English', nativeName: 'English', dir: 'ltr' },
   { code: 'hi', name: 'Hindi', nativeName: 'हिन्दी', dir: 'ltr' },
   { code: 'es', name: 'Spanish', nativeName: 'Español', dir: 'ltr' },
+  { code: 'pt', name: 'Portuguese', nativeName: 'Português', dir: 'ltr' },
+  { code: 'id', name: 'Indonesian', nativeName: 'Bahasa Indonesia', dir: 'ltr' },
+  { code: 'ru', name: 'Russian', nativeName: 'Русский', dir: 'ltr' },
   { code: 'de', name: 'German', nativeName: 'Deutsch', dir: 'ltr' },
   { code: 'fr', name: 'French', nativeName: 'Français', dir: 'ltr' },
-  { code: 'pt', name: 'Portuguese', nativeName: 'Português', dir: 'ltr' },
-  { code: 'ru', name: 'Russian', nativeName: 'Русский', dir: 'ltr' },
   { code: 'ar', name: 'Arabic', nativeName: 'العربية', dir: 'rtl' },
   { code: 'zh', name: 'Chinese', nativeName: '中文', dir: 'ltr' },
   { code: 'ja', name: 'Japanese', nativeName: '日本語', dir: 'ltr' },
@@ -524,17 +530,79 @@ const BASE_TRANSLATIONS: Record<SupportedLanguage, Omit<TranslationDictionary, '
     saved: '削減率',
     settings: '設定とオプション',
   },
+  id: {
+    appName: 'Smart PDF Studio',
+    appSubtitle: 'Semua Alat PDF di Satu Tempat',
+    tagline: 'Cepat. Aman. Privat. Semua di Browser Anda.',
+    heroHeadingBefore: 'Smart ',
+    heroHeadingPdf: 'PDF',
+    heroHeadingAfter: ' Studio',
+    heroDescription:
+      'Edit, konversi, kompres, gabung, pisah PDF dan lainnya — 100% gratis, tanpa instalasi, tanpa daftar. File Anda tetap di perangkat Anda.',
+    searchPlaceholder: 'Cari alat (mis. PDF ke Word, Kompres PDF, Gabung PDF...)',
+    searchButton: 'Cari',
+    navHome: 'Beranda',
+    navAllTools: 'Semua Alat',
+    navCategories: 'Kategori',
+    navAbout: 'Tentang',
+    navContact: 'Kontak',
+    badge1Title: '100% Berbasis Browser',
+    badge1Sub: 'Tanpa perlu instalasi',
+    badge2Title: 'Privasi Terjaga',
+    badge2Sub: 'File tetap di perangkat Anda',
+    badge3Title: 'Cepat & Andal',
+    badge3Sub: 'Didukung teknologi web modern',
+    badge4Title: 'Gratis Selamanya',
+    badge4Sub: 'Tanpa daftar, tanpa batas',
+    popularTitle: 'Alat Populer',
+    popularSubtitle: 'Alat PDF & gambar yang paling sering digunakan',
+    allToolsTitle: 'Semua Alat PDF',
+    allToolsSubtitle: 'Jelajahi koleksi lengkap 80 alat berbasis browser kami',
+    searchNoResults: 'Tidak ada alat yang cocok dengan pencarian Anda. Coba kata kunci lain.',
+    privacyNotice: 'File Anda diproses secara lokal dan aman di browser Anda.',
+    dragDropText: 'Seret & Lepas file Anda di sini',
+    chooseFiles: 'Pilih File',
+    or: 'atau',
+    download: 'Unduh',
+    reset: 'Reset',
+    backToTools: 'Kembali ke Semua Alat',
+    processing: 'Memproses...',
+    completed: 'Proses Selesai!',
+    installApp: 'Pasang Aplikasi',
+    whyChooseTitle: 'Mengapa Memilih Smart PDF Studio?',
+    footerRights: 'Hak cipta dilindungi.',
+    originalSize: 'Ukuran Asli',
+    newSize: 'Ukuran Baru',
+    saved: 'Dihemat',
+    settings: 'Opsi & Pengaturan',
+  },
 };
+
+export function getDictionary(lang: SupportedLanguage): TranslationDictionary {
+  const base = BASE_TRANSLATIONS[lang] || BASE_TRANSLATIONS.en;
+  const ws = WORKSPACE_TRANSLATIONS[lang] || WORKSPACE_TRANSLATIONS.en;
+  return { ...base, ws };
+}
+
+export async function ensureAllLocaleBundlesLoaded(lang: SupportedLanguage): Promise<boolean> {
+  if (lang === 'en') return false;
+  const [toolLoaded, wsLoaded] = await Promise.all([
+    ensureToolLocaleLoaded(lang),
+    ensureWorkspaceLocaleLoaded(lang),
+  ]);
+  return toolLoaded || wsLoaded;
+}
 
 export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
   en: { ...BASE_TRANSLATIONS.en, ws: WORKSPACE_TRANSLATIONS.en },
-  hi: { ...BASE_TRANSLATIONS.hi, ws: WORKSPACE_TRANSLATIONS.hi },
-  es: { ...BASE_TRANSLATIONS.es, ws: WORKSPACE_TRANSLATIONS.es },
-  de: { ...BASE_TRANSLATIONS.de, ws: WORKSPACE_TRANSLATIONS.de },
-  fr: { ...BASE_TRANSLATIONS.fr, ws: WORKSPACE_TRANSLATIONS.fr },
-  pt: { ...BASE_TRANSLATIONS.pt, ws: WORKSPACE_TRANSLATIONS.pt },
-  ru: { ...BASE_TRANSLATIONS.ru, ws: WORKSPACE_TRANSLATIONS.ru },
-  ar: { ...BASE_TRANSLATIONS.ar, ws: WORKSPACE_TRANSLATIONS.ar },
-  zh: { ...BASE_TRANSLATIONS.zh, ws: WORKSPACE_TRANSLATIONS.zh },
-  ja: { ...BASE_TRANSLATIONS.ja, ws: WORKSPACE_TRANSLATIONS.ja },
+  hi: { ...BASE_TRANSLATIONS.hi, ws: WORKSPACE_TRANSLATIONS.hi || WORKSPACE_TRANSLATIONS.en },
+  es: { ...BASE_TRANSLATIONS.es, ws: WORKSPACE_TRANSLATIONS.es || WORKSPACE_TRANSLATIONS.en },
+  de: { ...BASE_TRANSLATIONS.de, ws: WORKSPACE_TRANSLATIONS.de || WORKSPACE_TRANSLATIONS.en },
+  fr: { ...BASE_TRANSLATIONS.fr, ws: WORKSPACE_TRANSLATIONS.fr || WORKSPACE_TRANSLATIONS.en },
+  pt: { ...BASE_TRANSLATIONS.pt, ws: WORKSPACE_TRANSLATIONS.pt || WORKSPACE_TRANSLATIONS.en },
+  id: { ...BASE_TRANSLATIONS.id, ws: WORKSPACE_TRANSLATIONS.id || WORKSPACE_TRANSLATIONS.en },
+  ru: { ...BASE_TRANSLATIONS.ru, ws: WORKSPACE_TRANSLATIONS.ru || WORKSPACE_TRANSLATIONS.en },
+  ar: { ...BASE_TRANSLATIONS.ar, ws: WORKSPACE_TRANSLATIONS.ar || WORKSPACE_TRANSLATIONS.en },
+  zh: { ...BASE_TRANSLATIONS.zh, ws: WORKSPACE_TRANSLATIONS.zh || WORKSPACE_TRANSLATIONS.en },
+  ja: { ...BASE_TRANSLATIONS.ja, ws: WORKSPACE_TRANSLATIONS.ja || WORKSPACE_TRANSLATIONS.en },
 };

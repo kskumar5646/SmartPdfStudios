@@ -275,13 +275,17 @@ export const ToolResultInspectors: React.FC<ToolResultInspectorsProps> = ({
             </div>
           </div>
           <div className="max-h-[460px] overflow-auto rounded-xl bg-slate-200/70 dark:bg-slate-950 p-3 flex justify-center">
-            {readerPages[readerActivePage - 1]?.imageUrl && (
+            {readerPages[readerActivePage - 1]?.imageUrl ? (
               <img
                 src={readerPages[readerActivePage - 1].imageUrl}
                 alt={`Page ${readerActivePage}`}
                 style={{ width: `${readerZoom}%`, maxWidth: 'none' }}
                 className="rounded-lg shadow-md transition-all"
               />
+            ) : (
+              <div className="py-16 px-4 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                Rendering page {readerActivePage}...
+              </div>
             )}
           </div>
         </div>

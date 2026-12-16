@@ -36,6 +36,7 @@ import {
   OpfsDiskStreamWriter,
   SequentialDiskReader,
   createYieldController,
+  disposeOpfsBlobNow,
 } from './opfsDiskStreamWriter';
 import { detectDeviceFormFactor } from './pdfHeavyShared';
 import { registerCancelableTask } from './workerRegistry';
@@ -93,9 +94,9 @@ export function resolveUltraScaleHardwareProfile(): UltraScaleHardwareProfile {
       workers: 2,
       readAheadBytes: 8 * 1024 * 1024,
       rawBlockBytes: 4 * 1024 * 1024,
-      maxInFlight: 6,
+      maxInFlight: 4,
       maxPixelBudget: 2_400_000,
-      thermalYieldEveryN: 24,
+      thermalYieldEveryN: 20,
       thermalYieldMs: 4,
       deviceRamGb,
       cpuCores,
@@ -119,14 +120,14 @@ export function resolveUltraScaleHardwareProfile(): UltraScaleHardwareProfile {
     };
   }
 
-  const workers = Math.max(4, Math.min(6, cpuCores - 2));
-  const readAheadBytes = deviceRamGb >= 16 ? 32 * 1024 * 1024 : 24 * 1024 * 1024;
+  const workers = Math.max(6, Math.min(8, cpuCores - 2));
+  const readAheadBytes = deviceRamGb >= 16 ? 48 * 1024 * 1024 : 32 * 1024 * 1024;
   return {
     tier: 'high-spec-desktop',
     label: `Turbo Boost: ${workers}× Desktop (${deviceRamGb} GB+ · ${cpuCores} Cores)`,
     workers,
     readAheadBytes,
-    rawBlockBytes: 8 * 1024 * 1024,
+    rawBlockBytes: 12 * 1024 * 1024,
     maxInFlight: workers * 2,
     maxPixelBudget: 4_200_000,
     thermalYieldEveryN: 0,
@@ -292,19 +293,19 @@ function resolveUltraCompressionIntent(
       goalTotalBytes: Math.round(referenceSizeBytes * 0.11),
       ceilingTotalBytes: Math.round(referenceSizeBytes * 0.15),
       defaultQuality: 0.24,
-      minQuality: 0.12,
-      maxQuality: 0.46,
+      minQuality: 0.10,
+      maxQuality: 0.48,
       defaultMaxDimPx: capDim(1150),
-      minMaxDimPx: capDim(460),
-      minScaleFactor: 0.22,
+      minMaxDimPx: capDim(440),
+      minScaleFactor: 0.20,
       useMozJpeg: true,
       profiles: [
-        { quality: 0.44, maxDimPx: capDim(1450), scaleFactor: 0.72 },
+        { quality: 0.46, maxDimPx: capDim(1500), scaleFactor: 0.75 },
         { quality: 0.34, maxDimPx: capDim(1260), scaleFactor: 0.60 },
         { quality: 0.26, maxDimPx: capDim(1080), scaleFactor: 0.50 },
         { quality: 0.20, maxDimPx: capDim(920), scaleFactor: 0.42 },
         { quality: 0.15, maxDimPx: capDim(760), scaleFactor: 0.34 },
-        { quality: 0.12, maxDimPx: capDim(620), scaleFactor: 0.26 },
+        { quality: 0.11, maxDimPx: capDim(600), scaleFactor: 0.25 },
       ],
     };
   }
@@ -315,35 +316,36 @@ function resolveUltraCompressionIntent(
       goalTotalBytes: Math.round(referenceSizeBytes * 0.15),
       ceilingTotalBytes: Math.round(referenceSizeBytes * 0.20),
       defaultQuality: 0.34,
-      minQuality: 0.14,
-      maxQuality: 0.58,
-      defaultMaxDimPx: capDim(1350),
-      minMaxDimPx: capDim(520),
-      minScaleFactor: 0.24,
+      minQuality: 0.11,
+      maxQuality: 0.60,
+      defaultMaxDimPx: capDim(1320),
+      minMaxDimPx: capDim(480),
+      minScaleFactor: 0.22,
       useMozJpeg: true,
       profiles: [
-        { quality: 0.56, maxDimPx: capDim(1750), scaleFactor: 0.85 },
-        { quality: 0.46, maxDimPx: capDim(1550), scaleFactor: 0.74 },
-        { quality: 0.36, maxDimPx: capDim(1360), scaleFactor: 0.62 },
-        { quality: 0.28, maxDimPx: capDim(1180), scaleFactor: 0.52 },
-        { quality: 0.22, maxDimPx: capDim(1000), scaleFactor: 0.44 },
-        { quality: 0.16, maxDimPx: capDim(820), scaleFactor: 0.36 },
-        { quality: 0.14, maxDimPx: capDim(680), scaleFactor: 0.28 },
+        { quality: 0.58, maxDimPx: capDim(1650), scaleFactor: 0.88 },
+        { quality: 0.48, maxDimPx: capDim(1480), scaleFactor: 0.78 },
+        { quality: 0.39, maxDimPx: capDim(1340), scaleFactor: 0.66 },
+        { quality: 0.32, maxDimPx: capDim(1200), scaleFactor: 0.56 },
+        { quality: 0.25, maxDimPx: capDim(1040), scaleFactor: 0.46 },
+        { quality: 0.19, maxDimPx: capDim(880), scaleFactor: 0.38 },
+        { quality: 0.15, maxDimPx: capDim(740), scaleFactor: 0.31 },
+        { quality: 0.12, maxDimPx: capDim(600), scaleFactor: 0.24 },
       ],
     };
   }
 
-  // Balanced (default): < 50% size with #1 sharp quality via GPU OffscreenCanvas (or MozJPEG DeviceGray for Grayscale)
+  // Balanced (default): < 50% size with #1 sharp quality via Hardware GPU OffscreenCanvas (or MozJPEG WASM for Grayscale)
   return {
     tier: 'balanced',
     goalTotalBytes: Math.round(referenceSizeBytes * 0.42),
     ceilingTotalBytes: Math.round(referenceSizeBytes * 0.49),
     defaultQuality: 0.72,
-    minQuality: 0.32,
+    minQuality: 0.24,
     maxQuality: 0.88,
     defaultMaxDimPx: capDim(2200),
-    minMaxDimPx: capDim(980),
-    minScaleFactor: 0.45,
+    minMaxDimPx: capDim(880),
+    minScaleFactor: 0.40,
     useMozJpeg: Boolean(options.grayscale),
     profiles: [
       { quality: 0.84, maxDimPx: capDim(2600), scaleFactor: 1.0 },
@@ -353,6 +355,7 @@ function resolveUltraCompressionIntent(
       { quality: 0.48, maxDimPx: capDim(1480), scaleFactor: 0.66 },
       { quality: 0.38, maxDimPx: capDim(1260), scaleFactor: 0.56 },
       { quality: 0.32, maxDimPx: capDim(1080), scaleFactor: 0.48 },
+      { quality: 0.24, maxDimPx: capDim(920), scaleFactor: 0.40 },
     ],
   };
 }
@@ -392,7 +395,12 @@ function getColorSpaceName(val: PdfVal | undefined): string {
   return '';
 }
 
-function computeStreamFingerprint(sampleHead: Uint8Array, sampleTail: Uint8Array, totalLen: number): string {
+function computeStreamFingerprint(
+  sampleHead: Uint8Array,
+  sampleMid: Uint8Array,
+  sampleTail: Uint8Array,
+  totalLen: number
+): string {
   let h1 = 0x811c9dc5 >>> 0;
   let h2 = 0x9e3779b9 >>> 0;
   for (let i = 0; i < sampleHead.length; i++) {
@@ -400,6 +408,12 @@ function computeStreamFingerprint(sampleHead: Uint8Array, sampleTail: Uint8Array
     h1 = Math.imul(h1, 0x01000193) >>> 0;
     h2 ^= sampleHead[i] ^ (i & 0xff);
     h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  for (let i = 0; i < sampleMid.length; i++) {
+    h1 ^= sampleMid[i];
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= sampleMid[i] ^ ((i + 7) & 0xff);
+    h2 = Math.imul(h2, 0x9e3779b1) >>> 0;
   }
   for (let i = 0; i < sampleTail.length; i++) {
     h1 ^= sampleTail[i];
@@ -439,6 +453,42 @@ function containsPdfEofMarker(buf: Uint8Array): boolean {
     }
   }
   return false;
+}
+
+function bytesContainsAscii(haystack: Uint8Array, needle: string): boolean {
+  const nLen = needle.length;
+  const hLen = haystack.length;
+  if (nLen === 0 || hLen < nLen) return false;
+  const first = needle.charCodeAt(0);
+  const limit = hLen - nLen;
+  for (let i = 0; i <= limit; i++) {
+    if (haystack[i] !== first) continue;
+    let match = true;
+    for (let j = 1; j < nLen; j++) {
+      if (haystack[i + j] !== needle.charCodeAt(j)) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+function hasIndirectRefHint(buf: Uint8Array): boolean {
+  return (
+    buf.length >= 9 &&
+    buf.indexOf(0x52) !== -1 &&
+    (buf.indexOf(0x3c) !== -1 || buf.indexOf(0x5b) !== -1)
+  );
+}
+
+function bytesHasImgContainerKey(dictBytes: Uint8Array): boolean {
+  return (
+    bytesContainsAscii(dictBytes, '/Form') ||
+    bytesContainsAscii(dictBytes, '/Resources') ||
+    bytesContainsAscii(dictBytes, '/XObject')
+  );
 }
 
 function rewriteIndirectRefsInPdfBytes(
@@ -834,7 +884,8 @@ async function writeFinalPdfXRefAndTrailer(
   if (!needs64BitXRef) {
     // Universal Classic ASCII XRef (fast chunked writes, 100% compatible with every PDF reader)
     const size = maxObjNum + 1;
-    await writer.writeAscii(`xref\n0 ${size}\n0000000000 65535 f \n`);
+    const xrefHead = `xref\n0 ${size}\n0000000000 65535 f \n`;
+    if (!writer.tryWriteAsciiSync(xrefHead)) await writer.writeAscii(xrefHead);
     const CHUNK = 4000;
     for (let start = 1; start < size; start += CHUNK) {
       const end = Math.min(size, start + CHUNK);
@@ -847,7 +898,7 @@ async function writeFinalPdfXRefAndTrailer(
           block += '0000000000 65535 f \n';
         }
       }
-      await writer.writeAscii(block);
+      if (!writer.tryWriteAsciiSync(block)) await writer.writeAscii(block);
     }
 
     let trailer = `trailer\n<< /Size ${size} /Root ${rootObjNum} 0 R`;
@@ -858,7 +909,7 @@ async function writeFinalPdfXRefAndTrailer(
       trailer += ` /ID ${bytesToLatin1(trailerIdRaw, 0, trailerIdRaw.length)}`;
     }
     trailer += ` >>\nstartxref\n${Math.floor(xrefStart)}\n%%EOF\n`;
-    await writer.writeAscii(trailer);
+    if (!writer.tryWriteAsciiSync(trailer)) await writer.writeAscii(trailer);
     return;
   }
 
@@ -1027,9 +1078,10 @@ class UltraImageWorkerPool {
       this.pending.set(task.req.id, { resolve: task.resolve, reject: task.reject });
       this.activeJobByWorker.set(idx, { id: task.req.id, kind: task.req.kind });
       this.clearWorkerTimer(idx);
+      const timeoutMs = task.req.kind === 'calibrate' ? 60_000 : 35_000;
       const timer = setTimeout(() => {
         this.recoverStalledWorker(idx, w);
-      }, 25_000);
+      }, timeoutMs);
       this.workerTimers.set(idx, timer);
       try {
         w.postMessage(task.req, task.transfers);
@@ -1087,6 +1139,8 @@ interface UltraImageCandidate {
   gen: number;
   streamStart: number;
   streamLen: number;
+  dictBytes?: Uint8Array;
+  dictVal?: Extract<PdfVal, { type: 'dict' }>;
   srcWidth: number;
   srcHeight: number;
   streamKind: UltraImageStreamKind;
@@ -1097,6 +1151,40 @@ interface UltraImageCandidate {
   predictor?: number;
   predictorColors?: number;
   predictorColumns?: number;
+}
+
+async function readFastPageCount(doc: PdfDiskDocument): Promise<number> {
+  try {
+    const rootObj = await doc.readObject(doc.rootObjNum);
+    if (
+      rootObj &&
+      rootObj.kind === 'plain' &&
+      rootObj.value &&
+      typeof rootObj.value === 'object' &&
+      rootObj.value.type === 'dict'
+    ) {
+      const pagesVal = rootObj.value.map.get('Pages');
+      if (pagesVal && typeof pagesVal === 'object' && pagesVal.type === 'ref') {
+        const pagesObj = await doc.readObject(pagesVal.num);
+        if (
+          pagesObj &&
+          pagesObj.kind === 'plain' &&
+          pagesObj.value &&
+          typeof pagesObj.value === 'object' &&
+          pagesObj.value.type === 'dict'
+        ) {
+          const countVal = pagesObj.value.map.get('Count');
+          if (typeof countVal === 'number' && Number.isFinite(countVal) && countVal > 0) {
+            return Math.floor(countVal);
+          }
+        }
+      }
+    }
+  } catch {
+    // Fallback to full tree traversal
+  }
+  await doc.collectPageTree();
+  return Math.max(1, doc.allPageObjNums.size);
 }
 
 // ============================================================================
@@ -1113,11 +1201,13 @@ export async function runUltraScaleDirectEngine(
   let activePool: UltraImageWorkerPool | null = null;
   let activeWriter: OpfsDiskStreamWriter | null = null;
   let activeSeqReader: SequentialDiskReader | null = null;
+  let activeImageSeqReader: SequentialDiskReader | null = null;
 
   const unregisterCancel = registerCancelableTask(() => {
     cancelled = true;
     activePool?.terminate();
     activeSeqReader?.release();
+    activeImageSeqReader?.release();
     if (activeWriter) {
       void activeWriter.abort().catch(() => {});
     }
@@ -1166,9 +1256,12 @@ export async function runUltraScaleDirectEngine(
 
     const initialDoc = new PdfDiskDocument(file);
     try {
-      await initialDoc.init((pct, msg) => {
-        options.onProgress?.(Math.min(12, Math.max(3, Math.round(pct * 0.4))), `Ultra-Scale Direct · ${msg}`);
-      });
+      await initialDoc.init(
+        (pct, msg) => {
+          options.onProgress?.(Math.min(12, Math.max(3, Math.round(pct * 0.4))), `Ultra-Scale Direct · ${msg}`);
+        },
+        { skipPageTree: true }
+      );
     } catch (err) {
       if (err instanceof DiskSliceEncryptedPdfError) {
         throw new Error(
@@ -1178,14 +1271,19 @@ export async function runUltraScaleDirectEngine(
       throw err;
     }
 
-    await initialDoc.collectPageTree((pct) => {
-      options.onProgress?.(12 + Math.round(pct * 0.05), `Ultra-Scale Direct · Mapping ${initialDoc.allPageObjNums.size.toLocaleString()} pages...`);
-    });
-    totalOriginalPages = Math.max(1, initialDoc.allPageObjNums.size);
-    checkCancelled();
-
-    // If user requested a specific page range OR pure Lossless mode, handle via zero-copy disk-sliced builder first
     const intent = resolveUltraCompressionIntent(options, file.size);
+    if (pageRange || intent.tier === 'lossless') {
+      await initialDoc.collectPageTree((pct) => {
+        options.onProgress?.(
+          12 + Math.round(pct * 0.05),
+          `Ultra-Scale Direct · Mapping ${initialDoc.allPageObjNums.size.toLocaleString()} pages...`
+        );
+      });
+      totalOriginalPages = Math.max(1, initialDoc.allPageObjNums.size);
+    } else {
+      totalOriginalPages = await readFastPageCount(initialDoc);
+    }
+    checkCancelled();
 
     if (pageRange) {
       const selectedPages = parsePageRangeList(pageRange, totalOriginalPages);
@@ -1245,11 +1343,11 @@ export async function runUltraScaleDirectEngine(
 
     // Re-open workingFile if pageRange created a sliced subset
     const doc = workingFile === file ? initialDoc : new PdfDiskDocument(workingFile);
+    let processedPagesCount = totalOriginalPages;
     if (doc !== initialDoc) {
-      await doc.init();
-      await doc.collectPageTree();
+      await doc.init(undefined, { skipPageTree: true });
+      processedPagesCount = await readFastPageCount(doc);
     }
-    const processedPagesCount = Math.max(1, doc.allPageObjNums.size);
     const maxObjNum = Math.max(doc.maxObjNum, doc.rootObjNum, doc.infoObjNum);
     checkCancelled();
 
@@ -1298,10 +1396,13 @@ export async function runUltraScaleDirectEngine(
     // 3. Adaptive Zero-IPC-Storm Image Discovery + Stream Deduplication + Deflate Detection
     const isMassiveDoc = workingFile.size >= 800 * 1024 * 1024 || processedPagesCount >= 2000;
     const minCandidateBytes = isMassiveDoc ? 6 * 1024 : 4 * 1024;
-    const candidates: UltraImageCandidate[] = [];
+    let candidates: UltraImageCandidate[] = [];
     const candidateByObjNum = new Map<number, UltraImageCandidate>();
     const skipSystemObjNums = new Set<number>();
     const deflateObjNums = new Set<number>();
+    const mayContainImgRefSet = new Set<number>();
+    const pageObjNumSet = new Set<number>();
+    const smaskRefObjNums = new Set<number>();
     const redirectMap = new Map<number, number>();
     const dedupFingerprints = new Map<string, number>();
 
@@ -1330,13 +1431,65 @@ export async function runUltraScaleDirectEngine(
       const nextOff = s + 1 < type1Count ? type1Offsets[sortOrder[s + 1]] : workingFile.size;
       const approxGap = nextOff - offset;
 
-      // Skip tiny indirect integer/name objects (< 96 B, e.g. /Length refs) while still catching all streams (/XRef, /ObjStm, /Image)
-      if (approxGap < 96 && !doc.allPageObjNums.has(objNum) && objNum !== doc.rootObjNum && objNum !== doc.infoObjNum) {
-        continue;
+      // Sync zero-Promise fast inspection when hot in read-ahead RAM window
+      const fast = doc.readObjectFastSyncIfHot(objNum, scanSeqReader);
+      if (fast) {
+        if (fast.typeTag === 'XRef' || fast.typeTag === 'ObjStm') {
+          skipSystemObjNums.add(objNum);
+          continue;
+        }
+        if (fast.kind === 'plain') {
+          if (stripAnnotations && fast.typeTag === 'Page') {
+            pageObjNumSet.add(objNum);
+          }
+          if (hasIndirectRefHint(fast.rawBytes)) {
+            mayContainImgRefSet.add(objNum);
+          }
+          continue;
+        }
+        // Stream fast-path: skip full AST dict parse for non-image content streams & fonts!
+        if (
+          fast.dictBytes.indexOf(0x23) === -1 &&
+          !bytesContainsAscii(fast.dictBytes, '/Image') &&
+          !(stripMetadata && bytesContainsAscii(fast.dictBytes, '/Metadata'))
+        ) {
+          if (bytesHasImgContainerKey(fast.dictBytes)) {
+            mayContainImgRefSet.add(objNum);
+          }
+          if (
+            !bytesContainsAscii(fast.dictBytes, '/Filter') &&
+            fast.streamLen >= 4096 &&
+            fast.streamLen <= 16 * 1024 * 1024
+          ) {
+            deflateObjNums.add(objNum);
+            totalDedupAndDeflateSavings += Math.round(fast.streamLen * 0.55);
+          }
+          continue;
+        }
+      } else {
+        // Skip tiny indirect integer/name scalars (< 32 B) while still catching all XObject/stream/Page dicts
+        if (approxGap < 32 && objNum !== doc.rootObjNum && objNum !== doc.infoObjNum) {
+          continue;
+        }
       }
 
       const parsed = await doc.readObject(objNum, { seqReader: scanSeqReader });
-      if (!parsed || parsed.kind !== 'stream') continue;
+      if (!parsed) continue;
+      if (parsed.kind === 'plain') {
+        if (
+          stripAnnotations &&
+          parsed.value &&
+          typeof parsed.value === 'object' &&
+          parsed.value.type === 'dict' &&
+          getPdfName(parsed.value.map.get('Type')) === 'Page'
+        ) {
+          pageObjNumSet.add(objNum);
+        }
+        if (hasIndirectRefHint(parsed.rawBytes)) {
+          mayContainImgRefSet.add(objNum);
+        }
+        continue;
+      }
 
       const dict = parsed.dictVal.map;
       const tName = getPdfName(dict.get('Type'));
@@ -1353,8 +1506,24 @@ export async function runUltraScaleDirectEngine(
       const filters = getFilterNames(dict.get('Filter'));
 
       if (subtype === 'Image') {
-        // Skip soft-masks & 1-bit image masks to keep transparency/text crisp
-        if (dict.get('ImageMask') === true || dict.has('SMask') || dict.has('Mask')) continue;
+        // Track referenced /SMask and /Mask objects so alpha masks keep exact edges; parent RGB images ARE compressed cleanly!
+        const smaskVal = dict.get('SMask');
+        if (smaskVal && typeof smaskVal === 'object' && smaskVal.type === 'ref') {
+          smaskRefObjNums.add(smaskVal.num);
+        }
+        const maskVal = dict.get('Mask');
+        if (maskVal && typeof maskVal === 'object' && maskVal.type === 'ref') {
+          smaskRefObjNums.add(maskVal.num);
+        }
+
+        // Skip 1-bit image masks, soft-mask targets themselves, & inverted /Decode images
+        if (dict.get('ImageMask') === true || smaskRefObjNums.has(objNum)) continue;
+        const decodeVal = dict.get('Decode');
+        if (decodeVal && typeof decodeVal === 'object' && decodeVal.type === 'array' && decodeVal.items.length >= 2) {
+          const d0 = decodeVal.items[0];
+          const d1 = decodeVal.items[1];
+          if (typeof d0 === 'number' && typeof d1 === 'number' && d0 > d1) continue;
+        }
         const srcW = getPdfNumber(dict.get('Width'));
         const srcH = getPdfNumber(dict.get('Height'));
         if (srcW < 24 || srcH < 24) continue;
@@ -1404,13 +1573,24 @@ export async function runUltraScaleDirectEngine(
           predictorColumns = getPdfNumber(dpVal.map.get('Columns')) || 0;
         }
 
-        // Deduplicate identical images (>= 4 KB) so repeated watermarks/stamps/logos compress ONCE!
+        // Deduplicate identical images (>= 4 KB) using head + middle + tail + color/filter fingerprint
         if (parsed.streamLen >= 4096 && dedupFingerprints.size < 250_000) {
           const headLen = Math.min(256, parsed.streamLen);
-          const head = (await scanSeqReader.readRange(parsed.streamFileStart, headLen)).slice();
+          const head = (
+            scanSeqReader.readRangeSyncIfHot(parsed.streamFileStart, headLen) ??
+            (await scanSeqReader.readRange(parsed.streamFileStart, headLen))
+          ).slice();
+          const midStart = parsed.streamFileStart + Math.max(0, Math.floor((parsed.streamLen - headLen) / 2));
+          const mid = (
+            scanSeqReader.readRangeSyncIfHot(midStart, headLen) ??
+            (await scanSeqReader.readRange(midStart, headLen))
+          ).slice();
           const tailStart = parsed.streamFileStart + Math.max(0, parsed.streamLen - headLen);
-          const tail = (await scanSeqReader.readRange(tailStart, headLen)).slice();
-          const fp = `img:${srcW}x${srcH}:${computeStreamFingerprint(head, tail, parsed.streamLen)}`;
+          const tail = (
+            scanSeqReader.readRangeSyncIfHot(tailStart, headLen) ??
+            (await scanSeqReader.readRange(tailStart, headLen))
+          ).slice();
+          const fp = `img:${srcW}x${srcH}:${colorType}:${streamKind}:${computeStreamFingerprint(head, mid, tail, parsed.streamLen)}`;
           const existing = dedupFingerprints.get(fp);
           if (existing !== undefined && existing !== objNum) {
             redirectMap.set(objNum, existing);
@@ -1421,11 +1601,14 @@ export async function runUltraScaleDirectEngine(
           dedupFingerprints.set(fp, objNum);
         }
 
+        const cacheDict = candidates.length < 40_000;
         const cand: UltraImageCandidate = {
           objNum,
           gen: type1Gens[idx],
           streamStart: parsed.streamFileStart,
           streamLen: parsed.streamLen,
+          dictBytes: cacheDict ? parsed.dictBytes : undefined,
+          dictVal: cacheDict ? parsed.dictVal : undefined,
           srcWidth: srcW,
           srcHeight: srcH,
           streamKind,
@@ -1441,19 +1624,32 @@ export async function runUltraScaleDirectEngine(
         candidateByObjNum.set(objNum, cand);
         totalCandidateImageBytes += parsed.streamLen;
       } else {
-        // Non-image streams: detect uncompressed bloat for native C++ deflate + deduplication
-        if (filters.length === 0 && parsed.streamLen >= 2048 && parsed.streamLen <= 16 * 1024 * 1024) {
+        if (bytesHasImgContainerKey(parsed.dictBytes)) {
+          mayContainImgRefSet.add(objNum);
+        }
+        // Non-image streams: detect uncompressed bloat (>= 4 KB) for native C++ deflate
+        if (filters.length === 0 && parsed.streamLen >= 4096 && parsed.streamLen <= 16 * 1024 * 1024) {
           deflateObjNums.add(objNum);
           totalDedupAndDeflateSavings += Math.round(parsed.streamLen * 0.55);
         }
       }
     }
 
+    // Remove any soft-mask alpha targets that were discovered before their parent Image XObject
+    if (smaskRefObjNums.size > 0 && candidates.length > 0) {
+      candidates = candidates.filter((c) => {
+        if (!smaskRefObjNums.has(c.objNum)) return true;
+        candidateByObjNum.delete(c.objNum);
+        totalCandidateImageBytes = Math.max(0, totalCandidateImageBytes - c.streamLen);
+        return false;
+      });
+    }
+
     scanSeqReader.release();
     activeSeqReader = null;
     checkCancelled();
 
-    // 4. 16-Sample Stratified Calibration across Parallel Worker Pool
+    // 4. Single-Wave Parallel 4-Anchor Calibration (Decode Samples ONCE across All Workers!)
     const pool = new UltraImageWorkerPool(hw.workers);
     activePool = pool;
 
@@ -1475,14 +1671,15 @@ export async function runUltraScaleDirectEngine(
         : null;
 
     if (candidates.length > 0 && intent.profiles.length > 1) {
+      const targetSampleCount = hw.workers <= 2 ? 4 : 6;
+      const sampleCount = Math.min(targetSampleCount, candidates.length);
       options.onProgress?.(
         31,
-        `Ultra-Scale Direct · Calibrating ${Math.min(16, candidates.length)} samples across ${hw.workers}× workers...`
+        `Ultra-Scale Direct · Turbo calibrating ${sampleCount} samples across ${hw.workers}× workers...`
       );
-      const sampleCount = Math.min(16, candidates.length);
+
       const sampleSet = new Set<number>();
-      // 12 offset-stratified samples + 4 largest-image heavy-tail samples
-      const stratCount = Math.min(12, sampleCount);
+      const stratCount = Math.min(4, sampleCount);
       for (let k = 0; k < stratCount; k++) {
         sampleSet.add(Math.floor((k * candidates.length) / stratCount));
       }
@@ -1496,9 +1693,17 @@ export async function runUltraScaleDirectEngine(
         }
       }
       const samples = Array.from(sampleSet).map((idx) => candidates[idx]);
-      const sampleOrigTotal = samples.reduce((s, c) => s + c.streamLen, 0);
 
-      const calReplies = await Promise.all(
+      const P = intent.profiles.length;
+      const rawAnchors =
+        P <= 4
+          ? intent.profiles.map((_, idx) => idx)
+          : [0, Math.round((P - 1) / 3), Math.round(((P - 1) * 2) / 3), P - 1];
+      const anchorIndices = Array.from(new Set(rawAnchors)).sort((a, b) => a - b);
+      const anchorProfiles = anchorIndices.map((idx) => intent.profiles[idx]);
+
+      // One parallel wave: each worker decodes its sample image ONCE and encodes all 4 anchors on reused canvas
+      const replies = await Promise.all(
         samples.map((c) =>
           pool
             .submit({
@@ -1521,60 +1726,125 @@ export async function runUltraScaleDirectEngine(
               enhanceTextContrast,
               sharpenBoost,
               maxPixelBudget: hw.maxPixelBudget,
-              profiles: intent.profiles,
+              profiles: anchorProfiles,
             })
             .catch((): UltraImageCalibrateReply => ({ kind: 'calibrate', id: 0, ok: false, sizes: [] }))
         )
       );
       checkCancelled();
 
-      // Pick the SHARPEST (highest-quality) profile that fits under the ceiling!
-      const goalTarget = intent.goalTotalBytes ?? workingFile.size * 0.45;
-      const ceilingTarget = intent.ceilingTotalBytes ?? workingFile.size * 0.5;
-      let chosenProfile = intent.profiles[intent.profiles.length - 1];
-
-      for (let p = 0; p < intent.profiles.length; p++) {
+      const anchorProjected: number[] = [];
+      let validAnchors = 0;
+      for (let k = 0; k < anchorIndices.length; k++) {
         let outSum = 0;
         let origSum = 0;
         for (let s = 0; s < samples.length; s++) {
-          const r = calReplies[s];
-          if (r.ok && r.sizes[p] > 0) {
-            outSum += r.sizes[p];
+          const r = replies[s];
+          const sz = r.ok ? r.sizes[k] : 0;
+          if (sz > 0) {
+            outSum += sz;
             origSum += samples[s].streamLen;
           }
         }
-        if (origSum <= 0) continue;
-        const ratio = outSum / origSum;
-        const projectedTotal = estimatedNonImageBytes + totalCandidateImageBytes * ratio;
-        if (projectedTotal <= ceilingTarget) {
-          chosenProfile = intent.profiles[p];
-          if (projectedTotal <= goalTarget || p === intent.profiles.length - 1) {
-            break;
-          }
-          // Continue looking one notch tighter only if still above goal; stop if next would be overkill
-          break;
+        if (origSum > 0) {
+          anchorProjected.push(estimatedNonImageBytes + totalCandidateImageBytes * (outSum / origSum));
+          validAnchors++;
+        } else {
+          anchorProjected.push(Infinity);
         }
       }
 
-      liveQuality = chosenProfile.quality;
-      liveMaxDimPx = chosenProfile.maxDimPx;
-      liveScaleFactor = chosenProfile.scaleFactor ?? 1.0;
-      void sampleOrigTotal;
+      const goalTarget = intent.goalTotalBytes ?? workingFile.size * 0.44;
+      const ceilingTarget = intent.ceilingTotalBytes ?? workingFile.size * 0.49;
+
+      if (validAnchors > 0) {
+        const desiredTarget = Math.min(ceilingTarget * 0.97, Math.max(goalTarget, ceilingTarget * 0.88));
+        let resolved = false;
+
+        // 1. Sharpest anchor already fits under ceiling
+        if (anchorProjected[0] <= ceilingTarget) {
+          const p0 = intent.profiles[anchorIndices[0]];
+          if (anchorProjected[0] <= goalTarget || anchorIndices.length === 1 || anchorProjected[0] <= ceilingTarget * 0.95) {
+            liveQuality = p0.quality;
+            liveMaxDimPx = p0.maxDimPx;
+            liveScaleFactor = p0.scaleFactor ?? 1.0;
+          } else {
+            const p1 = intent.profiles[anchorIndices[1]];
+            const frac =
+              anchorProjected[1] < anchorProjected[0]
+                ? Math.min(0.45, Math.max(0, (anchorProjected[0] - desiredTarget) / (anchorProjected[0] - anchorProjected[1])))
+                : 0.25;
+            liveQuality = Number((p0.quality + frac * (p1.quality - p0.quality)).toFixed(2));
+            liveMaxDimPx = Math.round(p0.maxDimPx + frac * (p1.maxDimPx - p0.maxDimPx));
+            liveScaleFactor = Number(
+              ((p0.scaleFactor ?? 1) + frac * ((p1.scaleFactor ?? 1) - (p0.scaleFactor ?? 1))).toFixed(2)
+            );
+          }
+          resolved = true;
+        }
+
+        // 2. Interpolate smoothly between bracketing anchors (projA > ceilingTarget >= projB)
+        if (!resolved) {
+          for (let k = 1; k < anchorIndices.length; k++) {
+            const projB = anchorProjected[k];
+            if (projB <= ceilingTarget) {
+              const projA = anchorProjected[k - 1];
+              const profA = intent.profiles[anchorIndices[k - 1]];
+              const profB = intent.profiles[anchorIndices[k]];
+              const t =
+                Number.isFinite(projA) && projA > projB
+                  ? Math.max(0, Math.min(1, (projA - desiredTarget) / (projA - projB)))
+                  : 1;
+              liveQuality = Number((profA.quality + t * (profB.quality - profA.quality)).toFixed(2));
+              liveMaxDimPx = Math.round(profA.maxDimPx + t * (profB.maxDimPx - profA.maxDimPx));
+              liveScaleFactor = Number(
+                ((profA.scaleFactor ?? 1) + t * ((profB.scaleFactor ?? 1) - (profA.scaleFactor ?? 1))).toFixed(2)
+              );
+              resolved = true;
+              break;
+            }
+          }
+        }
+
+        // 3. Already-compressed PDF: pick sharpest anchor within +4% of minimum achieved
+        if (!resolved) {
+          let minProj = Infinity;
+          for (const proj of anchorProjected) {
+            if (proj < minProj) minProj = proj;
+          }
+          let chosenAnchorIdx = anchorIndices[anchorIndices.length - 1];
+          for (let k = 0; k < anchorIndices.length; k++) {
+            if (anchorProjected[k] <= minProj * 1.04) {
+              chosenAnchorIdx = anchorIndices[k];
+              break;
+            }
+          }
+          const chosenProfile = intent.profiles[chosenAnchorIdx];
+          liveQuality = chosenProfile.quality;
+          liveMaxDimPx = chosenProfile.maxDimPx;
+          liveScaleFactor = chosenProfile.scaleFactor ?? 1.0;
+        }
+      }
     }
 
-    // 5. Single-Pass Sequential Rewrite with Saturated Parallel Prefetch & Direct-to-Disk Streaming
+    // 5. Single-Pass Sequential Rewrite with Dual Sequential Readers + Direct-to-Disk Streaming
     const expectedOutBytes = intent.goalTotalBytes ?? Math.round(workingFile.size * 0.48);
     const writer = new OpfsDiskStreamWriter({
       expectedBytes: expectedOutBytes,
       directFileHandle: options.directFileHandle,
       useSyncWorker: !options.directFileHandle,
+      stageBytes: hw.tier === 'high-spec-desktop' ? 16 * 1024 * 1024 : undefined,
       segmentMaxBytes: hw.tier === 'low-ram-mobile' ? 64 * 1024 * 1024 : 256 * 1024 * 1024,
       minHeadroomBytes: hw.tier === 'low-ram-mobile' ? 96 * 1024 * 1024 : 192 * 1024 * 1024,
+      allowZeroCopyFallback: true,
     });
     activeWriter = writer;
 
     const objSeqReader = new SequentialDiskReader(workingFile, hw.readAheadBytes, true);
     activeSeqReader = objSeqReader;
+    const imageSeqReader =
+      candidates.length > 0 ? new SequentialDiskReader(workingFile, hw.readAheadBytes, true) : null;
+    activeImageSeqReader = imageSeqReader;
 
     await writer.writeAscii('%PDF-1.7\n');
     await writer.writeBytes(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
@@ -1586,18 +1856,23 @@ export async function runUltraScaleDirectEngine(
     const inFlightMap = new Map<number, Promise<UltraImageTranscodeReply>>();
     let nextQueueCandIdx = 0;
 
+    const maxTransferPreloadBytes = hw.tier === 'low-ram-mobile' ? 4 * 1024 * 1024 : 12 * 1024 * 1024;
     const primeImageQueue = async () => {
       while (nextQueueCandIdx < candidates.length && inFlightMap.size < hw.maxInFlight) {
         checkCancelled();
         const c = candidates[nextQueueCandIdx++];
         let rawBuf: ArrayBuffer | undefined;
         const transfers: Transferable[] = [];
-        // Zero-copy Transferable from hot sequential read-ahead buffer when <= 16 MB
-        if (c.streamLen <= 16 * 1024 * 1024 && objSeqReader.containsRange(c.streamStart, c.streamLen)) {
-          const view = await objSeqReader.readRange(c.streamStart, c.streamLen);
-          const copied = view.slice();
-          rawBuf = copied.buffer;
-          transfers.push(rawBuf);
+        // Sequential read-ahead strictly dedicated to candidate image payloads -> zero random-seek IPC storms
+        if (imageSeqReader && c.streamLen <= maxTransferPreloadBytes) {
+          const view =
+            imageSeqReader.readRangeSyncIfHot(c.streamStart, c.streamLen) ??
+            (await imageSeqReader.readRange(c.streamStart, c.streamLen));
+          if (view.byteLength === c.streamLen) {
+            const copied = view.slice();
+            rawBuf = copied.buffer;
+            transfers.push(rawBuf);
+          }
         }
         const promise = pool.submit(
           {
@@ -1642,14 +1917,14 @@ export async function runUltraScaleDirectEngine(
     let lastProgressReportMs = performance.now();
 
     const canRawCoalesce = (sIdx: number): boolean => {
-      if (redirectMap.size > 0) return false;
       if (sIdx >= type1Count - 1) return false;
       const idx = sortOrder[sIdx];
       const n = type1ObjNums[idx];
+      if (redirectMap.size > 0 && mayContainImgRefSet.has(n)) return false;
       if (candidateByObjNum.has(n) || skipSystemObjNums.has(n) || deflateObjNums.has(n)) return false;
       if (type2ByObjStm.has(n)) return false;
       if (stripMetadata && (n === doc.rootObjNum || n === doc.infoObjNum)) return false;
-      if (stripAnnotations && doc.allPageObjNums.has(n)) return false;
+      if (stripAnnotations && pageObjNumSet.has(n)) return false;
       if (doc.lastStartXRefOffset > 0 && type1Offsets[sortOrder[sIdx + 1]] > doc.lastStartXRefOffset) {
         return false;
       }
@@ -1658,7 +1933,6 @@ export async function runUltraScaleDirectEngine(
 
     for (let s = 0; s < type1Count; s++) {
       checkCancelled();
-      await yieldIfNeeded();
 
       const idx = sortOrder[s];
       const objNum = type1ObjNums[idx];
@@ -1668,6 +1942,9 @@ export async function runUltraScaleDirectEngine(
       if (stripMetadata && objNum === doc.infoObjNum) continue;
 
       const cand = candidateByObjNum.get(objNum);
+      if (cand || (s & 63) === 0) {
+        await yieldIfNeeded();
+      }
       if (cand) {
         // Wait for our pre-dispatched parallel worker result
         let promise = inFlightMap.get(objNum);
@@ -1704,16 +1981,24 @@ export async function runUltraScaleDirectEngine(
         const reply = await promise;
         checkCancelled();
 
-        const parsedImg = await doc.readObject(objNum, { seqReader: objSeqReader });
-        if (parsedImg && parsedImg.kind === 'stream') {
+        let imgDictBytes = cand.dictBytes;
+        let imgDictVal = cand.dictVal;
+        if (!imgDictBytes || !imgDictVal) {
+          const parsedImg = await doc.readObject(objNum, { seqReader: objSeqReader });
+          if (parsedImg && parsedImg.kind === 'stream') {
+            imgDictBytes = parsedImg.dictBytes;
+            imgDictVal = parsedImg.dictVal;
+          }
+        }
+        if (imgDictBytes && imgDictVal) {
           processedImagesCount++;
           processedOrigImageBytes += cand.streamLen;
 
           if (reply.ok && !reply.skipped && reply.jpgBuffer && reply.jpgBuffer.byteLength > 0 && reply.outWidth && reply.outHeight) {
             const jpgBytes = new Uint8Array(reply.jpgBuffer);
             const newDict = buildUpdatedImageDictBytes(
-              parsedImg.dictBytes,
-              parsedImg.dictVal,
+              imgDictBytes,
+              imgDictVal,
               reply.outWidth,
               reply.outHeight,
               jpgBytes.byteLength,
@@ -1722,33 +2007,41 @@ export async function runUltraScaleDirectEngine(
             const finalDict = redirectMap.size > 0 ? rewriteIndirectRefsInPdfBytes(newDict, redirectMap) : newDict;
             outOffsets[objNum] = writer.byteCursor;
             outGens[objNum] = objGen;
-            await writer.writeAscii(`${objNum} ${objGen} obj\n`);
-            await writer.writeBytes(finalDict);
-            await writer.writeAscii('\nstream\n');
-            await writer.writeBytes(jpgBytes);
-            await writer.writeAscii('\nendstream\nendobj\n');
+            const headAscii = `${objNum} ${objGen} obj\n`;
+            if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+            if (!writer.tryWriteBytesSync(finalDict)) await writer.writeBytes(finalDict);
+            if (!writer.tryWriteAsciiSync('\nstream\n')) await writer.writeAscii('\nstream\n');
+            if (!writer.tryWriteBytesSync(jpgBytes)) await writer.writeBytes(jpgBytes);
+            if (!writer.tryWriteAsciiSync('\nendstream\nendobj\n')) await writer.writeAscii('\nendstream\nendobj\n');
             processedOutImageBytes += jpgBytes.byteLength;
             optimizedImagesCount++;
           } else {
             const finalDict =
               redirectMap.size > 0
-                ? rewriteIndirectRefsInPdfBytes(parsedImg.dictBytes, redirectMap)
-                : parsedImg.dictBytes;
+                ? rewriteIndirectRefsInPdfBytes(imgDictBytes, redirectMap)
+                : imgDictBytes;
             outOffsets[objNum] = writer.byteCursor;
             outGens[objNum] = objGen;
-            await writer.writeAscii(`${objNum} ${objGen} obj\n`);
-            await writer.writeBytes(finalDict);
-            await writer.writeAscii('\nstream\n');
-            await writer.writeFileSlice(workingFile, cand.streamStart, cand.streamLen, undefined, objSeqReader);
-            await writer.writeAscii('\nendstream\nendobj\n');
+            const headAscii = `${objNum} ${objGen} obj\n`;
+            if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+            if (!writer.tryWriteBytesSync(finalDict)) await writer.writeBytes(finalDict);
+            if (!writer.tryWriteAsciiSync('\nstream\n')) await writer.writeAscii('\nstream\n');
+            const hotImg = objSeqReader.readRangeSyncIfHot(cand.streamStart, cand.streamLen);
+            if (hotImg && hotImg.byteLength === cand.streamLen) {
+              if (!writer.tryWriteBytesSync(hotImg)) await writer.writeBytes(hotImg);
+            } else {
+              await writer.writeFileSlice(workingFile, cand.streamStart, cand.streamLen, undefined, objSeqReader);
+            }
+            if (!writer.tryWriteAsciiSync('\nendstream\nendobj\n')) await writer.writeAscii('\nendstream\nendobj\n');
             processedOutImageBytes += cand.streamLen;
           }
 
-          // Live Closed-Loop Budget Controller every 12 images -> locks Balanced <50% & Smallest 10-20%
+          // Live Closed-Loop Budget Controller -> locks Balanced <50% & Smallest 10-20% across small & massive PDFs
+          const driftCheckStep = Math.max(4, Math.min(12, Math.floor(candidates.length / 4) || 4));
           if (
             targetImageBudgetTotal &&
-            processedImagesCount >= 12 &&
-            processedImagesCount % 12 === 0 &&
+            processedImagesCount >= driftCheckStep &&
+            processedImagesCount % driftCheckStep === 0 &&
             processedOrigImageBytes > 0
           ) {
             const shareDone = processedOrigImageBytes / Math.max(1, totalCandidateImageBytes);
@@ -1790,7 +2083,9 @@ export async function runUltraScaleDirectEngine(
           const runEndOff = type1Offsets[sortOrder[runEnd]];
           const rawLen = runEndOff - runStartOff;
           if (rawLen > 0 && rawLen <= hw.rawBlockBytes && runEnd - s >= 2) {
-            const rawView = await objSeqReader.readRange(runStartOff, rawLen);
+            const rawView =
+              objSeqReader.readRangeSyncIfHot(runStartOff, rawLen) ??
+              (await objSeqReader.readRange(runStartOff, rawLen));
             if (rawView.byteLength === rawLen && !containsPdfEofMarker(rawView)) {
               const delta = writer.byteCursor - runStartOff;
               for (let k = s; k < runEnd; k++) {
@@ -1799,10 +2094,10 @@ export async function runUltraScaleDirectEngine(
                 outOffsets[kObj] = type1Offsets[kIdx] + delta;
                 outGens[kObj] = type1Gens[kIdx];
               }
-              await writer.writeBytes(rawView);
+              if (!writer.tryWriteBytesSync(rawView)) await writer.writeBytes(rawView);
               const lastByte = rawView[rawView.byteLength - 1];
               if (lastByte !== 0x0a && lastByte !== 0x0d) {
-                await writer.writeAscii('\n');
+                if (!writer.tryWriteAsciiSync('\n')) await writer.writeAscii('\n');
               }
               s = runEnd - 1;
               didRawCopy = true;
@@ -1811,76 +2106,136 @@ export async function runUltraScaleDirectEngine(
         }
 
         if (!didRawCopy) {
-          const parsed = await doc.readObject(objNum, { seqReader: objSeqReader });
-          if (!parsed) continue;
+          let handledFast = false;
+          const fast = doc.readObjectFastSyncIfHot(objNum, objSeqReader);
+          if (fast) {
+            if (fast.typeTag === 'XRef' || fast.typeTag === 'ObjStm') {
+              handledFast = true;
+            } else if (
+              fast.kind === 'stream' &&
+              fast.dictBytes.indexOf(0x23) === -1 &&
+              !deflateObjNums.has(objNum) &&
+              !(stripMetadata && bytesContainsAscii(fast.dictBytes, '/Metadata'))
+            ) {
+              const finalDict =
+                redirectMap.size > 0 && mayContainImgRefSet.has(objNum)
+                  ? rewriteIndirectRefsInPdfBytes(fast.dictBytes, redirectMap)
+                  : fast.dictBytes;
+              outOffsets[objNum] = writer.byteCursor;
+              outGens[objNum] = objGen;
+              const headAscii = `${objNum} ${objGen} obj\n`;
+              if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+              if (!writer.tryWriteBytesSync(finalDict)) await writer.writeBytes(finalDict);
+              if (!writer.tryWriteAsciiSync('\nstream\n')) await writer.writeAscii('\nstream\n');
+              const hotStream = objSeqReader.readRangeSyncIfHot(fast.streamFileStart, fast.streamLen);
+              if (hotStream && hotStream.byteLength === fast.streamLen) {
+                if (!writer.tryWriteBytesSync(hotStream)) await writer.writeBytes(hotStream);
+              } else {
+                await writer.writeFileSlice(workingFile, fast.streamFileStart, fast.streamLen, undefined, objSeqReader);
+              }
+              if (!writer.tryWriteAsciiSync('\nendstream\nendobj\n')) await writer.writeAscii('\nendstream\nendobj\n');
+              handledFast = true;
+            } else if (
+              fast.kind === 'plain' &&
+              !(stripMetadata && objNum === doc.rootObjNum) &&
+              !(stripAnnotations && fast.typeTag === 'Page')
+            ) {
+              const outBytes =
+                redirectMap.size > 0 && mayContainImgRefSet.has(objNum)
+                  ? rewriteIndirectRefsInPdfBytes(fast.rawBytes, redirectMap)
+                  : fast.rawBytes;
+              outOffsets[objNum] = writer.byteCursor;
+              outGens[objNum] = objGen;
+              const headAscii = `${objNum} ${objGen} obj\n`;
+              if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+              if (!writer.tryWriteBytesSync(outBytes)) await writer.writeBytes(outBytes);
+              if (!writer.tryWriteAsciiSync('\nendobj\n')) await writer.writeAscii('\nendobj\n');
+              handledFast = true;
+            }
+          }
 
-          if (parsed.kind === 'stream') {
-            const tName = getPdfName(parsed.dictVal.map.get('Type'));
-            if (tName === 'XRef' || tName === 'ObjStm') continue;
-            if (stripMetadata && tName === 'Metadata') continue;
+          if (!handledFast) {
+            const parsed = await doc.readObject(objNum, { seqReader: objSeqReader });
+            if (!parsed) continue;
 
-            let wroteDeflated = false;
-            if (deflateObjNums.has(objNum) && parsed.streamLen >= 2048) {
-              const rawView = await objSeqReader.readRange(parsed.streamFileStart, parsed.streamLen);
-              if (rawView.byteLength === parsed.streamLen) {
-                const deflated = await deflateNativeBytes(rawView);
-                if (deflated && deflated.byteLength < parsed.streamLen * 0.85) {
-                  const updatedDict = buildDeflatedStreamDictBytes(
-                    parsed.dictBytes,
-                    parsed.dictVal,
-                    deflated.byteLength
-                  );
-                  if (updatedDict) {
-                    const finalDict =
-                      redirectMap.size > 0
-                        ? rewriteIndirectRefsInPdfBytes(updatedDict, redirectMap)
-                        : updatedDict;
-                    outOffsets[objNum] = writer.byteCursor;
-                    outGens[objNum] = objGen;
-                    await writer.writeAscii(`${objNum} ${objGen} obj\n`);
-                    await writer.writeBytes(finalDict);
-                    await writer.writeAscii('\nstream\n');
-                    await writer.writeBytes(deflated);
-                    await writer.writeAscii('\nendstream\nendobj\n');
-                    wroteDeflated = true;
+            if (parsed.kind === 'stream') {
+              const tName = getPdfName(parsed.dictVal.map.get('Type'));
+              if (tName === 'XRef' || tName === 'ObjStm') continue;
+              if (stripMetadata && tName === 'Metadata') continue;
+
+              let wroteDeflated = false;
+              if (deflateObjNums.has(objNum) && parsed.streamLen >= 4096) {
+                const rawView =
+                  objSeqReader.readRangeSyncIfHot(parsed.streamFileStart, parsed.streamLen) ??
+                  (await objSeqReader.readRange(parsed.streamFileStart, parsed.streamLen));
+                if (rawView.byteLength === parsed.streamLen) {
+                  const deflated = await deflateNativeBytes(rawView);
+                  if (deflated && deflated.byteLength < parsed.streamLen * 0.85) {
+                    const updatedDict = buildDeflatedStreamDictBytes(
+                      parsed.dictBytes,
+                      parsed.dictVal,
+                      deflated.byteLength
+                    );
+                    if (updatedDict) {
+                      const finalDict =
+                        redirectMap.size > 0 && mayContainImgRefSet.has(objNum)
+                          ? rewriteIndirectRefsInPdfBytes(updatedDict, redirectMap)
+                          : updatedDict;
+                      outOffsets[objNum] = writer.byteCursor;
+                      outGens[objNum] = objGen;
+                      const headAscii = `${objNum} ${objGen} obj\n`;
+                      if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+                      if (!writer.tryWriteBytesSync(finalDict)) await writer.writeBytes(finalDict);
+                      if (!writer.tryWriteAsciiSync('\nstream\n')) await writer.writeAscii('\nstream\n');
+                      if (!writer.tryWriteBytesSync(deflated)) await writer.writeBytes(deflated);
+                      if (!writer.tryWriteAsciiSync('\nendstream\nendobj\n')) await writer.writeAscii('\nendstream\nendobj\n');
+                      wroteDeflated = true;
+                    }
                   }
                 }
               }
-            }
 
-            if (!wroteDeflated) {
-              const finalDict =
-                redirectMap.size > 0
-                  ? rewriteIndirectRefsInPdfBytes(parsed.dictBytes, redirectMap)
-                  : parsed.dictBytes;
+              if (!wroteDeflated) {
+                const finalDict =
+                  redirectMap.size > 0 && mayContainImgRefSet.has(objNum)
+                    ? rewriteIndirectRefsInPdfBytes(parsed.dictBytes, redirectMap)
+                    : parsed.dictBytes;
+                outOffsets[objNum] = writer.byteCursor;
+                outGens[objNum] = objGen;
+                const headAscii = `${objNum} ${objGen} obj\n`;
+                if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+                if (!writer.tryWriteBytesSync(finalDict)) await writer.writeBytes(finalDict);
+                if (!writer.tryWriteAsciiSync('\nstream\n')) await writer.writeAscii('\nstream\n');
+                const hotStream = objSeqReader.readRangeSyncIfHot(parsed.streamFileStart, parsed.streamLen);
+                if (hotStream && hotStream.byteLength === parsed.streamLen) {
+                  if (!writer.tryWriteBytesSync(hotStream)) await writer.writeBytes(hotStream);
+                } else {
+                  await writer.writeFileSlice(workingFile, parsed.streamFileStart, parsed.streamLen, undefined, objSeqReader);
+                }
+                if (!writer.tryWriteAsciiSync('\nendstream\nendobj\n')) await writer.writeAscii('\nendstream\nendobj\n');
+              }
+            } else {
+              let outBytes = parsed.rawBytes;
+              if (parsed.value && typeof parsed.value === 'object' && parsed.value.type === 'dict') {
+                const keysToStrip: string[] = [];
+                if (stripMetadata && objNum === doc.rootObjNum) keysToStrip.push('Metadata');
+                if (stripAnnotations && getPdfName(parsed.value.map.get('Type')) === 'Page') {
+                  keysToStrip.push('Annots');
+                }
+                if (keysToStrip.length > 0) {
+                  outBytes = stripDictKeysBytes(parsed.rawBytes, parsed.value, keysToStrip);
+                }
+              }
+              if (redirectMap.size > 0 && hasIndirectRefHint(outBytes)) {
+                outBytes = rewriteIndirectRefsInPdfBytes(outBytes, redirectMap);
+              }
               outOffsets[objNum] = writer.byteCursor;
               outGens[objNum] = objGen;
-              await writer.writeAscii(`${objNum} ${objGen} obj\n`);
-              await writer.writeBytes(finalDict);
-              await writer.writeAscii('\nstream\n');
-              await writer.writeFileSlice(workingFile, parsed.streamFileStart, parsed.streamLen, undefined, objSeqReader);
-              await writer.writeAscii('\nendstream\nendobj\n');
+              const headAscii = `${objNum} ${objGen} obj\n`;
+              if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+              if (!writer.tryWriteBytesSync(outBytes)) await writer.writeBytes(outBytes);
+              if (!writer.tryWriteAsciiSync('\nendobj\n')) await writer.writeAscii('\nendobj\n');
             }
-          } else {
-            let outBytes = parsed.rawBytes;
-            if (parsed.value && typeof parsed.value === 'object' && parsed.value.type === 'dict') {
-              const keysToStrip: string[] = [];
-              if (stripMetadata && objNum === doc.rootObjNum) keysToStrip.push('Metadata');
-              if (stripAnnotations && getPdfName(parsed.value.map.get('Type')) === 'Page') {
-                keysToStrip.push('Annots');
-              }
-              if (keysToStrip.length > 0) {
-                outBytes = stripDictKeysBytes(parsed.rawBytes, parsed.value, keysToStrip);
-              }
-            }
-            if (redirectMap.size > 0) {
-              outBytes = rewriteIndirectRefsInPdfBytes(outBytes, redirectMap);
-            }
-            outOffsets[objNum] = writer.byteCursor;
-            outGens[objNum] = objGen;
-            await writer.writeAscii(`${objNum} ${objGen} obj\n`);
-            await writer.writeBytes(outBytes);
-            await writer.writeAscii('\nendobj\n');
           }
         }
       }
@@ -1924,14 +2279,15 @@ export async function runUltraScaleDirectEngine(
               outBytes = stripDictKeysBytes(parsed.rawBytes, parsed.value, keysToStrip);
             }
           }
-          if (redirectMap.size > 0) {
+          if (redirectMap.size > 0 && hasIndirectRefHint(outBytes)) {
             outBytes = rewriteIndirectRefsInPdfBytes(outBytes, redirectMap);
           }
           outOffsets[objNum] = writer.byteCursor;
           outGens[objNum] = 0;
-          await writer.writeAscii(`${objNum} 0 obj\n`);
-          await writer.writeBytes(outBytes);
-          await writer.writeAscii('\nendobj\n');
+          const headAscii = `${objNum} 0 obj\n`;
+          if (!writer.tryWriteAsciiSync(headAscii)) await writer.writeAscii(headAscii);
+          if (!writer.tryWriteBytesSync(outBytes)) await writer.writeBytes(outBytes);
+          if (!writer.tryWriteAsciiSync('\nendobj\n')) await writer.writeAscii('\nendobj\n');
         }
       }
     }
@@ -1956,8 +2312,31 @@ export async function runUltraScaleDirectEngine(
     activePool = null;
     objSeqReader.release();
     activeSeqReader = null;
+    imageSeqReader?.release();
+    activeImageSeqReader = null;
 
     const compressedSize = outBlob.size > 0 ? outBlob.size : writer.byteCursor;
+    if (!savedDirectly && !grayscale && !enhanceTextContrast && !pageRange && compressedSize > file.size) {
+      disposeOpfsBlobNow(outBlob);
+      options.onProgress?.(100, 'Ultra-Scale Direct compression complete (kept smaller original)!');
+      return {
+        bytes: new Uint8Array(0),
+        blob: file,
+        originalSize: file.size,
+        compressedSize: file.size,
+        savedBytes: 0,
+        savedPercent: 0,
+        pageCount: totalOriginalPages,
+        processedPages: processedPagesCount,
+        methodUsed: 'lossless',
+        appliedDpi: options.dpi ?? 150,
+        appliedQuality: liveQuality,
+        optimizedImagesCount: 0,
+        withinTarget: false,
+        savedDirectlyToDisk: false,
+      };
+    }
+
     const savedBytes = Math.max(0, file.size - compressedSize);
     const savedPercent = file.size > 0 ? Math.max(0, Math.round((savedBytes / file.size) * 100)) : 0;
     const withinTarget =
@@ -1998,6 +2377,7 @@ export async function runUltraScaleDirectEngine(
     unregisterCancel();
     activePool?.terminate();
     activeSeqReader?.release();
+    activeImageSeqReader?.release();
     if (activeWriter) {
       void activeWriter.abort().catch(() => {});
     }

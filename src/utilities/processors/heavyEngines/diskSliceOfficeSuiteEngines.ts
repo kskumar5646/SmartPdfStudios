@@ -18,6 +18,7 @@
  */
 
 import {
+  canvasToBlobAsync,
   clampCanvasScale,
   cleanupPdfJsPage,
   getPdfJs,
@@ -38,6 +39,8 @@ import {
   readFileSliceBytes,
 } from './diskSlicePdfSplitter';
 import { DiskZipReader } from './diskSliceOfficeEngines';
+import { isProcessingCancelledError, PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import { registerCancelableTask } from './workerRegistry';
 
 const UTF8_ENC = new TextEncoder();
 const UTF8_DEC = new TextDecoder('utf-8', { fatal: false });
@@ -101,16 +104,7 @@ function escapeCsvCell(val: string | number, sep: string): string {
 }
 
 async function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => {
-        if (b) resolve(b);
-        else reject(new Error('Failed to encode slide image frame.'));
-      },
-      'image/jpeg',
-      quality
-    );
-  });
+  return await canvasToBlobAsync(canvas, 'image/jpeg', quality);
 }
 
 function wrapCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
@@ -354,8 +348,10 @@ async function streamPdfPagesInBatches(
   pageRange: string | undefined,
   batchSize: number,
   onTotalPages: (selectedCount: number, totalDocPages: number) => void,
-  onPage: (pdfJsPage: any, originalPageNum: number, doneIdx: number, selectedCount: number) => Promise<void>
+  onPage: (pdfJsPage: any, originalPageNum: number, doneIdx: number, selectedCount: number) => Promise<void>,
+  checkCancelled?: () => void
 ): Promise<void> {
+  checkCancelled?.();
   const pdfjsLib = await getPdfJs();
   const yieldIfNeeded = createYieldController(45);
 
@@ -363,6 +359,7 @@ async function streamPdfPagesInBatches(
   try {
     indexedDoc = await getOrIndexDiskDocument(file);
   } catch (err) {
+    if (isProcessingCancelledError(err)) throw err;
     if (err instanceof DiskSliceEncryptedPdfError) {
       indexedDoc = null;
     } else {
@@ -370,6 +367,7 @@ async function streamPdfPagesInBatches(
     }
   }
 
+  checkCancelled?.();
   if (indexedDoc && indexedDoc.pages.length > 0) {
     const totalDocPages = indexedDoc.pages.length;
     const selectedPages = parsePageRangeList(pageRange, totalDocPages);
@@ -383,6 +381,7 @@ async function streamPdfPagesInBatches(
 
     let doneIdx = 0;
     for (let start = 0; start < totalSelected; start += safeBatchSize) {
+      checkCancelled?.();
       const sliceNums = selectedPages.slice(start, Math.min(totalSelected, start + safeBatchSize));
       let batchBlob: Blob | null = null;
       let batchUrl = '';
@@ -390,6 +389,7 @@ async function streamPdfPagesInBatches(
       let localProcessed = 0;
       try {
         batchBlob = await buildDiskSlicedPdfPart(indexedDoc, sliceNums);
+        checkCancelled?.();
         const ab = await batchBlob.arrayBuffer();
         batchBlob = null;
         const task = pdfjsLib.getDocument({
@@ -403,6 +403,7 @@ async function streamPdfPagesInBatches(
         batchPdf = await task.promise;
 
         for (let localIdx = 0; localIdx < sliceNums.length; localIdx++) {
+          checkCancelled?.();
           const origPageNum = sliceNums[localIdx];
           const page = await batchPdf.getPage(localIdx + 1);
           try {
@@ -414,12 +415,14 @@ async function streamPdfPagesInBatches(
           doneIdx++;
           await yieldIfNeeded();
         }
-      } catch {
+      } catch (err) {
+        if (isProcessingCancelledError(err)) throw err;
         // Fallback for remaining pages in this batch via FileSliceRangeTransport if sub-PDF fails on unusual PDF objects
         if (localProcessed < sliceNums.length) {
           const opened = await openPdfJsDocumentFromFile(pdfjsLib, file);
           try {
             for (let localIdx = localProcessed; localIdx < sliceNums.length; localIdx++) {
+              checkCancelled?.();
               const origPageNum = sliceNums[localIdx];
               const page = await opened.pdf.getPage(origPageNum);
               try {
@@ -457,6 +460,7 @@ async function streamPdfPagesInBatches(
     onTotalPages(totalSelected, opened.pdf.numPages);
 
     for (let idx = 0; idx < totalSelected; idx++) {
+      checkCancelled?.();
       const origPageNum = selectedPages[idx];
       const page = await opened.pdf.getPage(origPageNum);
       try {
@@ -623,6 +627,14 @@ export async function pdfToExcelDiskSlicedEngine(
   file: File,
   options?: DiskSlicedPdfToExcelOptions
 ): Promise<{ blob: Blob; previewRows: (string | number)[][]; sheetCount: number }> {
+  let cancelled = false;
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+
   const delimiterMode = options?.delimiterMode || 'auto';
   const outputFormat = options?.outputFormat || 'xlsx';
   const sheetMode = outputFormat === 'xlsx' ? options?.sheetMode || 'single' : 'single';
@@ -640,6 +652,7 @@ export async function pdfToExcelDiskSlicedEngine(
   let totalColsMax = 1;
   let totalNonEmptyCells = 0;
 
+  try {
   // CSV / TSV / JSON direct OPFS streaming path
   if (outputFormat === 'csv' || outputFormat === 'tsv' || outputFormat === 'json') {
     const sep = outputFormat === 'tsv' ? '\t' : ',';
@@ -664,6 +677,7 @@ export async function pdfToExcelDiskSlicedEngine(
 
       let jsonFirst = true;
       let jsonHeaders: string[] | null = null;
+      let jsonSingleHeaderRow: (string | number)[] | null = null;
       let textBuf = '';
       const flushBuf = async (force = false) => {
         if (textBuf.length >= 262144 || (force && textBuf.length > 0)) {
@@ -681,6 +695,7 @@ export async function pdfToExcelDiskSlicedEngine(
           options?.onProgress?.(8, `Streaming ${selectedCount} PDF pages to ${outputFormat.toUpperCase()}...`);
         },
         async (pdfPage, origPageNum, doneIdx, selectedCount) => {
+          checkCancelled();
           const extracted = await extractStructuredRowsFromPdfJsPage(pdfPage);
           const grid = buildPageExcelRows(extracted.rows, delimiterMode, parseNumbers, skipBlankRows);
           totalPagesProcessed++;
@@ -695,33 +710,63 @@ export async function pdfToExcelDiskSlicedEngine(
           for (const row of grid) {
             totalRowsWritten++;
             if (row.length > totalColsMax) totalColsMax = row.length;
-            if (previewRows.length < 120) previewRows.push(row);
+            for (const c of row) {
+              if (String(c ?? '').trim()) totalNonEmptyCells++;
+            }
+            const joinedLine = row.map((v) => String(v ?? '')).join(' ').trim();
+            const rowWords = joinedLine ? joinedLine.split(/\s+/).filter(Boolean).length : 0;
+            const outRow = includeStats && outputFormat !== 'json'
+              ? [origPageNum, ...row, rowWords, joinedLine.length]
+              : row;
+            if (previewRows.length < 120) previewRows.push(outRow);
 
             if (outputFormat === 'json') {
               if (!jsonHeaders) {
                 jsonHeaders = row.map((v, i) => String(v || '').trim() || `Column_${i + 1}`);
+                jsonSingleHeaderRow = row;
               } else {
                 const obj: Record<string, string | number> = {};
+                if (includeStats) obj.Page = origPageNum;
                 for (let i = 0; i < Math.max(jsonHeaders.length, row.length); i++) {
                   const key = jsonHeaders[i] || `Column_${i + 1}`;
                   obj[key] = row[i] ?? '';
+                }
+                if (includeStats) {
+                  obj.Words = rowWords;
+                  obj.Characters = joinedLine.length;
                 }
                 textBuf += `${jsonFirst ? '  ' : ',\n  '}${JSON.stringify(obj)}`;
                 jsonFirst = false;
               }
             } else {
-              textBuf += `${row.map((c) => escapeCsvCell(c, sep)).join(sep)}\n`;
+              textBuf += `${outRow.map((c) => escapeCsvCell(c, sep)).join(sep)}\n`;
             }
             await flushBuf(false);
           }
 
           const pct = Math.min(94, 10 + Math.round(((doneIdx + 1) / Math.max(1, selectedCount)) * 84));
           options?.onProgress?.(pct, `Streaming table data (${doneIdx + 1}/${selectedCount} pages)...`);
-        }
+        },
+        checkCancelled
       );
 
       if (outputFormat === 'json') {
+        const finalHeaders = jsonHeaders as string[] | null;
+        const finalSingleRow = jsonSingleHeaderRow as string[] | null;
+        if (jsonFirst && finalSingleRow && finalHeaders) {
+          const obj: Record<string, string | number> = {};
+          finalHeaders.forEach((k, i) => {
+            obj[`Column_${i + 1}`] = finalSingleRow[i] ?? k;
+          });
+          textBuf += `  ${JSON.stringify(obj)}`;
+        }
         textBuf += '\n]\n';
+      } else if (includeStats) {
+        textBuf += `\n${escapeCsvCell('--- Summary ---', sep)}\n`;
+        textBuf += `${escapeCsvCell('Pages Processed', sep)}${sep}${totalPagesProcessed}\n`;
+        textBuf += `${escapeCsvCell('Total Rows', sep)}${sep}${totalRowsWritten}\n`;
+        textBuf += `${escapeCsvCell('Max Columns', sep)}${sep}${totalColsMax}\n`;
+        textBuf += `${escapeCsvCell('Non-Empty Cells', sep)}${sep}${totalNonEmptyCells}\n`;
       }
       await flushBuf(true);
       options?.onProgress?.(98, `Finalizing ${outputFormat.toUpperCase()} file...`);
@@ -811,7 +856,8 @@ export async function pdfToExcelDiskSlicedEngine(
 
           const pct = Math.min(86, 10 + Math.round(((doneIdx + 1) / Math.max(1, selectedCount)) * 76));
           options?.onProgress?.(pct, `Extracting tables (${doneIdx + 1}/${selectedCount} pages)...`);
-        }
+        },
+        checkCancelled
       );
 
       if (rowNum === 0) {
@@ -872,7 +918,8 @@ export async function pdfToExcelDiskSlicedEngine(
 
           const pct = Math.min(90, 10 + Math.round(((doneIdx + 1) / Math.max(1, selectedCount)) * 80));
           options?.onProgress?.(pct, `Building sheet ${doneIdx + 1}/${selectedCount}...`);
-        }
+        },
+        checkCancelled
       );
     }
 
@@ -958,6 +1005,9 @@ ${wbRelsEntries}
     if (singleSheetWriter) await singleSheetWriter.abort();
     await zip.abort();
     throw err;
+  }
+  } finally {
+    unregisterCancel();
   }
 }
 
@@ -1108,6 +1158,14 @@ export async function pdfToPowerPointDiskSlicedEngine(
   file: File,
   options?: DiskSlicedPdfToPptOptions
 ): Promise<Blob> {
+  let cancelled = false;
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+
   const theme = PPT_THEMES[options?.theme || 'navy'];
   const is4x3 = options?.ratio === '4x3';
   const slideW = is4x3 ? 9144000 : 12192000; // EMUs (10" or 13.333")
@@ -1140,6 +1198,7 @@ export async function pdfToPowerPointDiskSlicedEngine(
         options?.onProgress?.(8, `Streaming ${selectedCount} PDF pages into PowerPoint slides...`);
       },
       async (pdfPage, origPageNum, doneIdx, selectedCount) => {
+        checkCancelled();
         // Add optional Cover Slide before first page
         if (doneIdx === 0 && includeCover) {
           slideCount++;
@@ -1287,7 +1346,8 @@ export async function pdfToPowerPointDiskSlicedEngine(
 
         const pct = Math.min(93, 10 + Math.round(((doneIdx + 1) / Math.max(1, selectedCount)) * 83));
         options?.onProgress?.(pct, `Building slide ${doneIdx + 1}/${selectedCount}...`);
-      }
+      },
+      checkCancelled
     );
 
     if (slideCount === 0) {
@@ -1393,6 +1453,7 @@ ${slideRels}
     await zip.abort();
     throw err;
   } finally {
+    unregisterCancel();
     releaseCanvas(canvas);
   }
 }
@@ -1510,8 +1571,14 @@ export async function powerpointToPdfDiskSlicedEngine(
 
   const pdfBuilder = new StreamingOpfsPdf14Writer(Math.min(1024 * 1024 * 1024, Math.max(8 * 1024 * 1024, Math.round(file.size * 0.7))));
   const canvas = document.createElement('canvas');
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+    void pdfBuilder.abort().catch(() => {});
+  });
 
   try {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
     if (!isZipPptx) {
       // Legacy giant binary .ppt fallback: stream printable text slices in 2 MB chunks onto slides
       const slideW = mobile ? 1024 : 1360;
@@ -1970,17 +2037,20 @@ export async function powerpointToPdfDiskSlicedEngine(
       const jpgBlob = await canvasToJpegBlob(canvas, jpgQuality);
       await pdfBuilder.addJpegPage(jpgBlob, canvasW, canvasH, pagePtW, pagePtH);
 
+      if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
       const pct = Math.min(94, 10 + Math.round(((sIdx + 1) / totalSlides) * 84));
       options?.onProgress?.(pct, `Converting slide ${sIdx + 1}/${totalSlides} to PDF...`);
       await yieldIfNeeded();
     }
 
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
     options?.onProgress?.(98, 'Finalizing PDF document...');
     return await pdfBuilder.finish();
   } catch (err) {
     await pdfBuilder.abort();
     throw err;
   } finally {
+    unregisterCancel();
     releaseCanvas(canvas);
   }
 }

@@ -1,8 +1,8 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { BookOpen, HelpCircle, Info } from 'lucide-react';
 import { SupportedLanguage, ToolDefinition } from '../../types';
 import { TranslationDictionary } from '../../translations';
-import { getToolHowToGuide } from '../../tools/toolGuides';
+import { ensureGuideLocaleLoaded, getToolHowToGuide } from '../../tools/toolGuides';
 import { getToolEditorialContent } from '../../tools/popularToolFaqs';
 
 interface ToolHowToGuideCardProps {
@@ -18,6 +18,18 @@ export const ToolHowToGuideCard: React.FC<ToolHowToGuideCardProps> = ({
   t,
   tx = (phrase: string) => phrase,
 }) => {
+  const [, setGuideVersion] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    void ensureGuideLocaleLoaded(currentLang).then((loaded) => {
+      if (loaded && active) setGuideVersion((v) => v + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentLang]);
+
   const howTo = getToolHowToGuide(tool, currentLang);
   const editorial = getToolEditorialContent(tool, currentLang);
   const isHi = currentLang === 'hi';

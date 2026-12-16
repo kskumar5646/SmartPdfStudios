@@ -11,6 +11,7 @@ import {
   hasNonWinAnsiUnicode,
   yieldToMain,
   releaseCanvas,
+  canvasToBlobAsync,
 } from '../shared';
 import type { PDFDocument } from '../shared';
 import {
@@ -496,11 +497,9 @@ export async function mergePdfAdvancedEngine(
         'DOCUMENT SECTION'
       );
       try {
-        const pngBlob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
-        if (pngBlob) {
-          const img = await mergedPdf.embedPng(await pngBlob.arrayBuffer());
-          divPage.drawImage(img, { x: 0, y: 0, width: divSize.width, height: divSize.height });
-        }
+        const pngBlob = await canvasToBlobAsync(canvas, 'image/png', 0.95);
+        const img = await mergedPdf.embedPng(await pngBlob.arrayBuffer());
+        divPage.drawImage(img, { x: 0, y: 0, width: divSize.width, height: divSize.height });
       } finally {
         releaseCanvas(canvas);
       }
@@ -690,11 +689,9 @@ export async function mergePdfAdvancedEngine(
         options.outputTitle?.trim() || 'TABLE OF CONTENTS'
       );
       try {
-        const pngBlob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
-        if (pngBlob) {
-          const img = await mergedPdf.embedPng(await pngBlob.arrayBuffer());
-          tocPage.drawImage(img, { x: 0, y: 0, width: tocSize.width, height: tocSize.height });
-        }
+        const pngBlob = await canvasToBlobAsync(canvas, 'image/png', 0.95);
+        const img = await mergedPdf.embedPng(await pngBlob.arrayBuffer());
+        tocPage.drawImage(img, { x: 0, y: 0, width: tocSize.width, height: tocSize.height });
       } finally {
         releaseCanvas(canvas);
       }

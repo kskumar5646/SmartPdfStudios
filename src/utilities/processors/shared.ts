@@ -938,28 +938,50 @@ async function tryDownloadViaServiceWorker(
       }
     }, 1500);
 
-    // IMPORTANT: Never use `<a href="/__sps_download__/..." download>`!
-    // If a browser/extension ever bypasses the SW, `<a download>` forces saving SPA `index.html` (1-2 KB)
-    // as a fake PDF! A hidden `<iframe>` ONLY triggers a file download when `/download-sw.js` genuinely
-    // responds with `Content-Disposition: attachment` — making fake 1-2 KB HTML downloads impossible.
-    hiddenFrame = document.createElement('iframe');
-    hiddenFrame.style.display = 'none';
-    hiddenFrame.setAttribute('aria-hidden', 'true');
-    hiddenFrame.src = downloadUrl;
-    document.body.appendChild(hiddenFrame);
+    // Use a hidden <iframe> on Desktop/Android so SPA fallbacks can never save index.html,
+    // and on iOS Safari (where hidden-iframe downloads can be ignored by WebKit) trigger an
+    // anchor click ONLY because HEAD pre-verification above already proved X-SPS-SW === '1'.
+    const envFlags = detectMultiGbDownloadEnvironment();
+    if (envFlags.isIosSafari) {
+      triggerAnchorDownload(downloadUrl, safeName, 0);
+    } else {
+      hiddenFrame = document.createElement('iframe');
+      hiddenFrame.style.display = 'none';
+      hiddenFrame.setAttribute('aria-hidden', 'true');
+      hiddenFrame.src = downloadUrl;
+      document.body.appendChild(hiddenFrame);
+    }
   });
 }
 
+export function detectMultiGbDownloadEnvironment(): {
+  isEmbeddedIframe: boolean;
+  isIosSafari: boolean;
+  supportsDirectSavePicker: boolean;
+} {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return { isEmbeddedIframe: false, isIosSafari: false, supportsDirectSavePicker: false };
+  }
+  const isEmbeddedIframe = !isTopLevelBrowserWindow();
+  const ua = navigator.userAgent || '';
+  const isIosSafari =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+  const supportsDirectSavePicker =
+    !isEmbeddedIframe &&
+    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+  return { isEmbeddedIframe, isIosSafari, supportsDirectSavePicker };
+}
+
 /**
- * Unified Native Browser Download Engine for ALL Devices (Laptop, Desktop, Tablet, Mobile)
- * & ALL File Sizes (10 KB to 8 GB+):
- *  1. Direct Zero-Proxy `blob:` URL (PRIMARY for non-OPFS outputs <= 150 MB Desktop / <= 64 MB Mobile):
+ * Unified Bulletproof Multi-Tier File Downloader for Desktop, Mobile, Safari, Firefox, iFrames
+ * & ALL File Sizes (10 KB to 10 GB+):
+ *  1. Direct Zero-Proxy `blob:` URL (PRIMARY for non-OPFS outputs <= 1.5 GB Desktop / <= 380 MB Mobile):
  *     64-byte readability probe + instant `<a href="blob:..." download>` — 100% immune to SW eviction,
  *     extension/download-manager re-fetch, and SPA `_redirects` HTML fallback.
- *  2. Native Browser Download Manager HTTP Streaming via `/download-sw.js` (PRIMARY for OPFS-backed
- *     heavy outputs like Compress/Merge/Split OR heavy non-OPFS outputs > 150 MB Desktop / > 64 MB Mobile):
- *     streams 2–4 MB chunks directly from Browser OPFS or hardened MessageChannel with `event.waitUntil`.
- *  3. Desktop >= 1.5 GB fallback: Direct-to-disk 4 MB stream via `showSaveFilePicker`.
+ *  2. Native Browser Download Manager HTTP Streaming via `/download-sw.js` (PRIMARY for > 1.5 GB Desktop
+ *     / > 380 MB Mobile): streams 2–4 MB chunks directly from Browser OPFS or pull-driven MessageChannel.
+ *  3. Desktop >= 1.5 GB automatic rescue or explicit request: Direct-to-disk 4 MB stream via `showSaveFilePicker`.
  *  4. Universal fallback: 64-byte readability probe + live `blob:` URL (10-minute TTL).
  */
 export async function saveBlobReliably(
@@ -1028,14 +1050,14 @@ export async function saveBlobReliably(
   // including disk-backed OPFS Files (which stream straight from disk with 0 JS heap copy!).
   // Because `blob:` URLs never hit HTTP or a Service Worker, they guarantee ONE instant download and are
   // 100% immune to iframe SW bypass, browser extensions, and SPA `_redirects` 1-2 KB HTML fallback files.
-  // Service Worker HTTP streaming is used on top-level windows for ultra-giant >1.5 GB Desktop / >380 MB Mobile files.
+  // Service Worker HTTP streaming is attempted for ultra-giant >1.5 GB Desktop / >380 MB Mobile files
+  // in BOTH top-level tabs and preview iframes (pre-verified via HEAD + 1.5s startGuardTimer fallback).
   const shouldUseSwStreaming =
-    isTopLevel &&
     options?.preferDirectPicker !== true &&
     totalSize > directBlobMaxBytes;
 
-  // Tier 1 (Top-level ultra-giant > 1.5 GB Desktop / > 1 GB Mobile):
-  // Native Browser Download Manager HTTP stream via `/download-sw.js` (HEAD-verified + hidden iframe)
+  // Tier 1 (Ultra-giant > 1.5 GB Desktop / > 380 MB Mobile):
+  // Native Browser Download Manager HTTP stream via `/download-sw.js` (HEAD-verified)
   if (shouldUseSwStreaming) {
     try {
       const swOutcome = await tryDownloadViaServiceWorker(rawBlob, safeName, (pct, written, total) => {
@@ -1053,15 +1075,14 @@ export async function saveBlobReliably(
       const msg = swErr instanceof Error ? swErr.message : '';
       const isHardSourceCorruption =
         /empty \(0 bytes\)|segment was cleared|segment size mismatch/i.test(msg);
-      const cannotFallbackToBlob = allOpfsSegments && totalSize >= 1.5 * 1024 * 1024 * 1024;
-      if (isHardSourceCorruption || (cannotFallbackToBlob && !isTopLevel)) {
+      if (isHardSourceCorruption) {
         throw swErr;
       }
-      // Otherwise fall through cleanly to Tier 2 (Picker for >= 1.5 GB Desktop) or Tier 3 (direct verified blob: URL)
+      // Otherwise fall through cleanly to Tier 3 (direct verified blob: URL)
     }
   }
 
-  // Tier 2 (Desktop >= 1.5 GB fallback or explicit picker request so multi-GB never hits blob: cap)
+  // Tier 2 (Only if an explicit picker was requested — never auto-popup OS Save Picker!)
   const winAny = window as unknown as {
     showSaveFilePicker?: (opts?: {
       suggestedName?: string;
@@ -1074,11 +1095,10 @@ export async function saveBlobReliably(
       }>;
     }>;
   };
-  // Never auto-open an OS "Save As" picker — always route downloads straight into the browser's
-  // native Download Manager (via direct `blob:` link or `/download-sw.js` HTTP stream) like iLovePDF.
   const shouldFallbackToPicker =
-    options?.preferDirectPicker === true &&
-    typeof winAny.showSaveFilePicker === 'function';
+    isTopLevel &&
+    typeof winAny.showSaveFilePicker === 'function' &&
+    options?.preferDirectPicker === true;
 
   if (shouldFallbackToPicker && typeof winAny.showSaveFilePicker === 'function') {
     try {
@@ -1162,6 +1182,19 @@ export async function saveBlobReliably(
       throw new Error('Output file is no longer readable from browser storage. Please click Process again.');
     }
   } catch (probeErr) {
+    if (totalSize > directBlobMaxBytes) {
+      const env = detectMultiGbDownloadEnvironment();
+      if (env.isEmbeddedIframe) {
+        throw new Error(
+          'Multi-GB downloads are blocked inside an embedded preview frame. Please open Smart PDF Studio in a full Chrome/Edge browser tab to stream-download files up to 10 GB.'
+        );
+      }
+      if (env.isIosSafari) {
+        throw new Error(
+          'iOS Safari limits single browser downloads above ~380 MB. Please split the PDF into smaller parts or use Desktop/Android Chrome for multi-GB downloads.'
+        );
+      }
+    }
     throw probeErr instanceof Error
       ? probeErr
       : new Error('Output file is no longer readable from browser storage. Please click Process again.');
@@ -1184,12 +1217,33 @@ export async function saveBlobReliably(
   return { saved: true, bytesWritten: sourceBlob.size, method: 'blob-url' };
 }
 
-// Helper: Download a Blob with filename (reliable browser download across Mobile, Tablet, Laptop & Desktop)
+// Helper: Download a Blob with filename (reliable synchronous gesture-safe browser download across Mobile, Tablet, Laptop & Desktop)
 export function downloadBlob(blob: Blob, filename: string) {
-  void saveBlobReliably(async () => blob, filename).catch(() => {
-    if (!blob || blob.size === 0) return;
+  if (!blob || blob.size === 0) return;
+  const safeName =
+    filename
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim() || 'document.pdf';
+
+  const isMobile = isMobileOrTabletUa();
+  const directBlobMaxBytes = (isMobile ? 380 : 1536) * 1024 * 1024;
+  const desc = getBlobStreamDescriptor(blob);
+
+  // Synchronous user-gesture fast path (0 awaits before <a download>.click()):
+  // Prevents iOS Safari, iPadOS Safari & Mobile Firefox from dropping the tap gesture on Smart Tools & secondary downloads.
+  if (!desc && blob.size <= directBlobMaxBytes) {
+    const expectedMime = inferDownloadMime(safeName, blob.type);
+    const typedBlob = ensureTypedZeroCopyBlob(blob, expectedMime);
+    const url = URL.createObjectURL(typedBlob);
+    triggerAnchorDownload(url, safeName, 600_000);
+    return;
+  }
+
+  void saveBlobReliably(async () => blob, safeName).catch(() => {
     const url = URL.createObjectURL(blob);
-    triggerAnchorDownload(url, filename, 600_000);
+    triggerAnchorDownload(url, safeName, 600_000);
   });
 }
 

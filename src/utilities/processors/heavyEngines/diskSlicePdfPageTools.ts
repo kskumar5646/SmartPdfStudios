@@ -10,6 +10,8 @@
  */
 
 import { registerBlobStreamDescriptor } from '../shared';
+import { PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import { registerCancelableTask } from './workerRegistry';
 import { parseOrderedPagesInput } from './pdfHeavyShared';
 import {
   bytesToLatin1,
@@ -406,11 +408,14 @@ class IncrementalPdfAppender {
 async function assembleIncrementalPdfBlob(
   file: File,
   tailBytes: Uint8Array,
-  onProgress?: (pct: number, msg: string) => void
+  onProgress?: (pct: number, msg: string) => void,
+  checkCancelled?: () => void
 ): Promise<Blob> {
+  checkCancelled?.();
   const totalBytes = file.size + tailBytes.byteLength;
   if (file.size <= 24 * 1024 * 1024) {
     const ab = await file.arrayBuffer();
+    checkCancelled?.();
     return tailBytes.byteLength > 0
       ? new Blob([ab, tailBytes as unknown as BlobPart], { type: 'application/pdf' })
       : new Blob([ab], { type: 'application/pdf' });
@@ -420,22 +425,28 @@ async function assembleIncrementalPdfBlob(
   const writer = new OpfsDiskStreamWriter({
     expectedBytes: totalBytes,
     allowZeroCopyFallback: true,
-    useSyncWorker: false,
+    useSyncWorker: true,
   });
   try {
     await writer.writeFileSlice(file, 0, file.size, (written, total) => {
+      checkCancelled?.();
       const pct = Math.min(98, 94 + Math.round((written / Math.max(1, total)) * 4));
       onProgress?.(pct, 'Finalizing self-contained PDF output...');
     });
+    checkCancelled?.();
     if (tailBytes.byteLength > 0) {
       await writer.writeBytes(tailBytes);
     }
+    checkCancelled?.();
     const finalized = await writer.finish('application/pdf');
     if (finalized && finalized.size === totalBytes) {
       return finalized;
     }
-  } catch {
+  } catch (err) {
     await writer.abort().catch(() => {});
+    if (err instanceof Error && err.message === PROCESSING_CANCELLED_TOKEN) {
+      throw err;
+    }
   }
 
   // Last-resort fallback if browser OPFS storage is unavailable/full
@@ -733,83 +744,99 @@ export async function rotatePdfPerPageDiskSlicedEngine(
     onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
-  const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
-  options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for zero-copy rotation...`);
+  let isCancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    isCancelled = true;
+  });
+  const checkCancelled = () => {
+    if (isCancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
 
-  let doc: PdfDiskDocument;
   try {
-    doc = await getOrIndexDiskDocument(file, options?.onProgress);
-  } catch (err) {
-    if (err instanceof DiskSliceEncryptedPdfError) {
-      throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+    const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
+    options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for zero-copy rotation...`);
+
+    let doc: PdfDiskDocument;
+    try {
+      doc = await getOrIndexDiskDocument(file, options?.onProgress);
+    } catch (err) {
+      if (err instanceof DiskSliceEncryptedPdfError) {
+        throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+      }
+      throw err;
     }
-    throw err;
+    checkCancelled();
+
+    const totalPages = doc.pages.length;
+    if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
+
+    const scope = options?.scope || 'all';
+    const overrides = options?.perPageOverrides;
+    const hasOverrides = Boolean(overrides && Object.values(overrides).some((v) => v % 360 !== 0));
+    const customSet =
+      !hasOverrides && scope === 'custom' && options?.customRange?.trim()
+        ? new Set(parseOrderedPagesInput(options.customRange, totalPages))
+        : null;
+
+    const appender = new IncrementalPdfAppender(doc);
+    const yieldIfNeeded = createYieldController(45);
+    let rotatedCount = 0;
+
+    for (let i = 0; i < totalPages; i++) {
+      if (i % 24 === 0) checkCancelled();
+      const pNum = i + 1;
+      const meta = doc.pages[i];
+      const pageObj = await doc.readObject(meta.objNum);
+      if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
+        continue;
+      }
+
+      const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
+      let deltaAngle = 0;
+
+      if (hasOverrides && overrides) {
+        const ov = overrides[pNum] || 0;
+        deltaAngle = ((ov % 360) + 360) % 360;
+      } else {
+        let apply = false;
+        if (scope === 'all') apply = true;
+        else if (scope === 'odd') apply = pNum % 2 === 1;
+        else if (scope === 'even') apply = pNum % 2 === 0;
+        else if (scope === 'custom') apply = customSet ? customSet.has(pNum) : true;
+        else if (scope === 'landscape') apply = geo.visW > geo.visH;
+        else if (scope === 'portrait') apply = geo.visH >= geo.visW;
+        if (apply) deltaAngle = ((angleDeg % 360) + 360) % 360;
+      }
+
+      if (deltaAngle === 0) continue;
+
+      const newRot = (((geo.rotate + deltaAngle) % 360) + 360) % 360;
+      const updatedDict = editTopLevelPdfDict(pageObj.rawBytes, new Map([['Rotate', String(newRot)]]));
+      const xr = doc.xref.get(meta.objNum);
+      const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
+      appender.writePlainObject(meta.objNum, updatedDict, pageGen);
+      rotatedCount++;
+
+      if (rotatedCount % 120 === 0 || i === totalPages - 1) {
+        options?.onProgress?.(
+          Math.min(92, 45 + Math.round(((i + 1) / totalPages) * 47)),
+          `Rotating page ${i + 1} of ${totalPages}...`
+        );
+        await yieldIfNeeded();
+        checkCancelled();
+      }
+    }
+
+    checkCancelled();
+    if (rotatedCount === 0) {
+      return await assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress, checkCancelled);
+    }
+
+    const tailBytes = appender.buildTailBytes(doc);
+    return await assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress, checkCancelled);
+  } finally {
+    unregisterCancel();
   }
-
-  const totalPages = doc.pages.length;
-  if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
-
-  const scope = options?.scope || 'all';
-  const overrides = options?.perPageOverrides;
-  const hasOverrides = Boolean(overrides && Object.values(overrides).some((v) => v % 360 !== 0));
-  const customSet =
-    !hasOverrides && scope === 'custom' && options?.customRange?.trim()
-      ? new Set(parseOrderedPagesInput(options.customRange, totalPages))
-      : null;
-
-  const appender = new IncrementalPdfAppender(doc);
-  const yieldIfNeeded = createYieldController(45);
-  let rotatedCount = 0;
-
-  for (let i = 0; i < totalPages; i++) {
-    const pNum = i + 1;
-    const meta = doc.pages[i];
-    const pageObj = await doc.readObject(meta.objNum);
-    if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
-      continue;
-    }
-
-    const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
-    let deltaAngle = 0;
-
-    if (hasOverrides && overrides) {
-      const ov = overrides[pNum] || 0;
-      deltaAngle = ((ov % 360) + 360) % 360;
-    } else {
-      let apply = false;
-      if (scope === 'all') apply = true;
-      else if (scope === 'odd') apply = pNum % 2 === 1;
-      else if (scope === 'even') apply = pNum % 2 === 0;
-      else if (scope === 'custom') apply = customSet ? customSet.has(pNum) : true;
-      else if (scope === 'landscape') apply = geo.visW > geo.visH;
-      else if (scope === 'portrait') apply = geo.visH >= geo.visW;
-      if (apply) deltaAngle = ((angleDeg % 360) + 360) % 360;
-    }
-
-    if (deltaAngle === 0) continue;
-
-    const newRot = (((geo.rotate + deltaAngle) % 360) + 360) % 360;
-    const updatedDict = editTopLevelPdfDict(pageObj.rawBytes, new Map([['Rotate', String(newRot)]]));
-    const xr = doc.xref.get(meta.objNum);
-    const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
-    appender.writePlainObject(meta.objNum, updatedDict, pageGen);
-    rotatedCount++;
-
-    if (rotatedCount % 120 === 0 || i === totalPages - 1) {
-      options?.onProgress?.(
-        Math.min(92, 45 + Math.round(((i + 1) / totalPages) * 47)),
-        `Rotating page ${i + 1} of ${totalPages}...`
-      );
-      await yieldIfNeeded();
-    }
-  }
-
-  if (rotatedCount === 0) {
-    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
-  }
-
-  const tailBytes = appender.buildTailBytes(doc);
-  return assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress);
 }
 
 // =========================================================================
@@ -854,125 +881,141 @@ export async function addPageNumbersDiskSlicedEngine(
     onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
-  const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
-  options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for zero-copy page numbering...`);
+  let isCancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    isCancelled = true;
+  });
+  const checkCancelled = () => {
+    if (isCancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
 
-  let doc: PdfDiskDocument;
   try {
-    doc = await getOrIndexDiskDocument(file, options?.onProgress);
-  } catch (err) {
-    if (err instanceof DiskSliceEncryptedPdfError) {
-      throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+    const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
+    options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for zero-copy page numbering...`);
+
+    let doc: PdfDiskDocument;
+    try {
+      doc = await getOrIndexDiskDocument(file, options?.onProgress);
+    } catch (err) {
+      if (err instanceof DiskSliceEncryptedPdfError) {
+        throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+      }
+      throw err;
     }
-    throw err;
-  }
+    checkCancelled();
 
-  const totalPages = doc.pages.length;
-  if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
+    const totalPages = doc.pages.length;
+    if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
 
-  const format = options?.format || 'page-n-of-total';
-  const fontSize = Math.max(7, Math.min(26, options?.fontSize || 10));
-  const skipFirst = Boolean(options?.skipFirstPage);
-  const marginPreset = options?.marginPreset || 'normal';
-  const rgb = parseHexToPdfRgb(options?.color || '#334155');
+    const format = options?.format || 'page-n-of-total';
+    const fontSize = Math.max(7, Math.min(26, options?.fontSize || 10));
+    const skipFirst = Boolean(options?.skipFirstPage);
+    const marginPreset = options?.marginPreset || 'normal';
+    const rgb = parseHexToPdfRgb(options?.color || '#334155');
 
-  let targetSet: Set<number> | null = null;
-  if (options?.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all') {
-    const parsed = parseOrderedPagesInput(options.pageRange, totalPages);
-    if (parsed.length > 0) targetSet = new Set(parsed);
-  }
-
-  const appender = new IncrementalPdfAppender(doc);
-  const fontKey = 'F_SPN';
-  const fontObjId = appender.allocObjId();
-  appender.writePlainObject(
-    fontObjId,
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'
-  );
-  const qPrefixId = appender.allocObjId();
-  appender.writeStreamObject(qPrefixId, '<<', ASCII_ENCODER.encode('q\n'));
-
-  const resRefCache = new Map<number, string>();
-  const yieldIfNeeded = createYieldController(45);
-  let stampedCount = 0;
-
-  for (let i = 0; i < totalPages; i++) {
-    const pageOneBased = i + 1;
-    if (skipFirst && i === 0) continue;
-    if (targetSet && !targetSet.has(pageOneBased)) continue;
-
-    const meta = doc.pages[i];
-    const pageObj = await doc.readObject(meta.objNum);
-    if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
-      continue;
+    let targetSet: Set<number> | null = null;
+    if (options?.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all') {
+      const parsed = parseOrderedPagesInput(options.pageRange, totalPages);
+      if (parsed.length > 0) targetSet = new Set(parsed);
     }
 
-    const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
-    const displayNum = startingNumber + i - (skipFirst ? 1 : 0);
-    const totalDisplay = totalPages + startingNumber - 1 - (skipFirst ? 1 : 0);
-    let label = `Page ${displayNum} of ${Math.max(displayNum, totalDisplay)}`;
-    if (format === 'n-only') label = `${displayNum}`;
-    else if (format === 'dash-n-dash') label = `- ${displayNum} -`;
-    else if (format === 'page-n') label = `Page ${displayNum}`;
-    else if (format === 'roman') label = toRomanNumeralDisk(displayNum);
-
-    const existingRefs = await resolveExistingContentsRefs(doc, pageObj.value);
-    const overlayBytes = buildPageNumberOverlayStream(
-      geo,
-      label,
-      position,
-      fontSize,
-      rgb,
-      marginPreset,
-      fontKey,
-      existingRefs.length > 0
-    );
-    const overlayObjId = appender.allocObjId();
-    appender.writeStreamObject(overlayObjId, '<<', overlayBytes);
-
-    const newContentsVal =
-      existingRefs.length === 0
-        ? `[ ${overlayObjId} 0 R ]`
-        : `[ ${qPrefixId} 0 R ${existingRefs.join(' ')} ${overlayObjId} 0 R ]`;
-
-    const newResRef = await injectFontResourceOnPage(
-      doc,
-      appender,
-      pageObj.value,
-      pageObj.rawBytes,
-      meta.inheritedRaw,
-      fontKey,
+    const appender = new IncrementalPdfAppender(doc);
+    const fontKey = 'F_SPN';
+    const fontObjId = appender.allocObjId();
+    appender.writePlainObject(
       fontObjId,
-      resRefCache
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'
     );
+    const qPrefixId = appender.allocObjId();
+    appender.writeStreamObject(qPrefixId, '<<', ASCII_ENCODER.encode('q\n'));
 
-    const updatedPageBytes = editTopLevelPdfDict(
-      pageObj.rawBytes,
-      new Map<string, string | null>([
-        ['Contents', newContentsVal],
-        ['Resources', newResRef],
-      ])
-    );
-    const xr = doc.xref.get(meta.objNum);
-    const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
-    appender.writePlainObject(meta.objNum, updatedPageBytes, pageGen);
-    stampedCount++;
+    const resRefCache = new Map<number, string>();
+    const yieldIfNeeded = createYieldController(45);
+    let stampedCount = 0;
 
-    if (stampedCount % 80 === 0 || i === totalPages - 1) {
-      options?.onProgress?.(
-        Math.min(92, 42 + Math.round(((i + 1) / totalPages) * 50)),
-        `Numbering page ${i + 1} of ${totalPages}...`
+    for (let i = 0; i < totalPages; i++) {
+      if (i % 24 === 0) checkCancelled();
+      const pageOneBased = i + 1;
+      if (skipFirst && i === 0) continue;
+      if (targetSet && !targetSet.has(pageOneBased)) continue;
+
+      const meta = doc.pages[i];
+      const pageObj = await doc.readObject(meta.objNum);
+      if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
+        continue;
+      }
+
+      const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
+      const displayNum = startingNumber + i - (skipFirst ? 1 : 0);
+      const totalDisplay = totalPages + startingNumber - 1 - (skipFirst ? 1 : 0);
+      let label = `Page ${displayNum} of ${Math.max(displayNum, totalDisplay)}`;
+      if (format === 'n-only') label = `${displayNum}`;
+      else if (format === 'dash-n-dash') label = `- ${displayNum} -`;
+      else if (format === 'page-n') label = `Page ${displayNum}`;
+      else if (format === 'roman') label = toRomanNumeralDisk(displayNum);
+
+      const existingRefs = await resolveExistingContentsRefs(doc, pageObj.value);
+      const overlayBytes = buildPageNumberOverlayStream(
+        geo,
+        label,
+        position,
+        fontSize,
+        rgb,
+        marginPreset,
+        fontKey,
+        existingRefs.length > 0
       );
-      await yieldIfNeeded();
+      const overlayObjId = appender.allocObjId();
+      appender.writeStreamObject(overlayObjId, '<<', overlayBytes);
+
+      const newContentsVal =
+        existingRefs.length === 0
+          ? `[ ${overlayObjId} 0 R ]`
+          : `[ ${qPrefixId} 0 R ${existingRefs.join(' ')} ${overlayObjId} 0 R ]`;
+
+      const newResRef = await injectFontResourceOnPage(
+        doc,
+        appender,
+        pageObj.value,
+        pageObj.rawBytes,
+        meta.inheritedRaw,
+        fontKey,
+        fontObjId,
+        resRefCache
+      );
+
+      const updatedPageBytes = editTopLevelPdfDict(
+        pageObj.rawBytes,
+        new Map<string, string | null>([
+          ['Contents', newContentsVal],
+          ['Resources', newResRef],
+        ])
+      );
+      const xr = doc.xref.get(meta.objNum);
+      const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
+      appender.writePlainObject(meta.objNum, updatedPageBytes, pageGen);
+      stampedCount++;
+
+      if (stampedCount % 80 === 0 || i === totalPages - 1) {
+        options?.onProgress?.(
+          Math.min(92, 42 + Math.round(((i + 1) / totalPages) * 50)),
+          `Numbering page ${i + 1} of ${totalPages}...`
+        );
+        await yieldIfNeeded();
+        checkCancelled();
+      }
     }
-  }
 
-  if (stampedCount === 0) {
-    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
-  }
+    checkCancelled();
+    if (stampedCount === 0) {
+      return await assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress, checkCancelled);
+    }
 
-  const tailBytes = appender.buildTailBytes(doc);
-  return assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress);
+    const tailBytes = appender.buildTailBytes(doc);
+    return await assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress, checkCancelled);
+  } finally {
+    unregisterCancel();
+  }
 }
 
 // =========================================================================
@@ -990,103 +1033,118 @@ export async function cropPdfDiskSlicedEngine(
     onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
-  const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
-  options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for lossless zero-copy cropping...`);
+  let isCancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    isCancelled = true;
+  });
+  const checkCancelled = () => {
+    if (isCancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
 
-  let doc: PdfDiskDocument;
   try {
-    doc = await getOrIndexDiskDocument(file, options?.onProgress);
-  } catch (err) {
-    if (err instanceof DiskSliceEncryptedPdfError) {
-      throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+    const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
+    options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for lossless zero-copy cropping...`);
+
+    let doc: PdfDiskDocument;
+    try {
+      doc = await getOrIndexDiskDocument(file, options?.onProgress);
+    } catch (err) {
+      if (err instanceof DiskSliceEncryptedPdfError) {
+        throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+      }
+      throw err;
     }
-    throw err;
-  }
+    checkCancelled();
 
-  const totalPages = doc.pages.length;
-  if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
+    const totalPages = doc.pages.length;
+    if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
 
-  let pctTop = Math.max(0, Math.min(47, options.top ?? 0)) / 100;
-  let pctBottom = Math.max(0, Math.min(47, options.bottom ?? 0)) / 100;
-  let pctLeft = Math.max(0, Math.min(47, options.left ?? 0)) / 100;
-  let pctRight = Math.max(0, Math.min(47, options.right ?? 0)) / 100;
+    let pctTop = Math.max(0, Math.min(47, options.top ?? 0)) / 100;
+    let pctBottom = Math.max(0, Math.min(47, options.bottom ?? 0)) / 100;
+    let pctLeft = Math.max(0, Math.min(47, options.left ?? 0)) / 100;
+    let pctRight = Math.max(0, Math.min(47, options.right ?? 0)) / 100;
 
-  // Guard against over-cropping collapsing a page to 0 width/height
-  if (pctLeft + pctRight > 0.94) {
-    const k = 0.94 / (pctLeft + pctRight);
-    pctLeft *= k;
-    pctRight *= k;
-  }
-  if (pctTop + pctBottom > 0.94) {
-    const k = 0.94 / (pctTop + pctBottom);
-    pctTop *= k;
-    pctBottom *= k;
-  }
-
-  let targetSet: Set<number> | null = null;
-  if (options.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all') {
-    const parsed = parseOrderedPagesInput(options.pageRange, totalPages);
-    if (parsed.length > 0) targetSet = new Set(parsed);
-  }
-
-  const appender = new IncrementalPdfAppender(doc);
-  const yieldIfNeeded = createYieldController(45);
-  let croppedCount = 0;
-
-  for (let i = 0; i < totalPages; i++) {
-    const pageOneBased = i + 1;
-    if (targetSet && !targetSet.has(pageOneBased)) continue;
-
-    const meta = doc.pages[i];
-    const pageObj = await doc.readObject(meta.objNum);
-    if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
-      continue;
+    if (pctLeft + pctRight > 0.94) {
+      const k = 0.94 / (pctLeft + pctRight);
+      pctLeft *= k;
+      pctRight *= k;
+    }
+    if (pctTop + pctBottom > 0.94) {
+      const k = 0.94 / (pctTop + pctBottom);
+      pctTop *= k;
+      pctBottom *= k;
     }
 
-    const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
-    const vx1 = geo.visW * pctLeft;
-    const vx2 = Math.max(vx1 + 20, geo.visW * (1 - pctRight));
-    const vy1 = geo.visH * pctBottom;
-    const vy2 = Math.max(vy1 + 20, geo.visH * (1 - pctTop));
+    let targetSet: Set<number> | null = null;
+    if (options.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all') {
+      const parsed = parseOrderedPagesInput(options.pageRange, totalPages);
+      if (parsed.length > 0) targetSet = new Set(parsed);
+    }
 
-    const [ux1, uy1] = mapVisualPointToUser(geo, vx1, vy1);
-    const [ux2, uy2] = mapVisualPointToUser(geo, vx2, vy2);
-    const xMin = Math.min(ux1, ux2);
-    const yMin = Math.min(uy1, uy2);
-    const xMax = Math.max(ux1, ux2);
-    const yMax = Math.max(uy1, uy2);
+    const appender = new IncrementalPdfAppender(doc);
+    const yieldIfNeeded = createYieldController(45);
+    let croppedCount = 0;
 
-    const boxStr = `[ ${fmtNum(xMin)} ${fmtNum(yMin)} ${fmtNum(xMax)} ${fmtNum(yMax)} ]`;
-    const updatedPageBytes = editTopLevelPdfDict(
-      pageObj.rawBytes,
-      new Map<string, string | null>([
-        ['CropBox', boxStr],
-        ['MediaBox', boxStr],
-        ['TrimBox', null],
-        ['BleedBox', null],
-        ['ArtBox', null],
-      ])
-    );
-    const xr = doc.xref.get(meta.objNum);
-    const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
-    appender.writePlainObject(meta.objNum, updatedPageBytes, pageGen);
-    croppedCount++;
+    for (let i = 0; i < totalPages; i++) {
+      if (i % 24 === 0) checkCancelled();
+      const pageOneBased = i + 1;
+      if (targetSet && !targetSet.has(pageOneBased)) continue;
 
-    if (croppedCount % 120 === 0 || i === totalPages - 1) {
-      options?.onProgress?.(
-        Math.min(92, 42 + Math.round(((i + 1) / totalPages) * 50)),
-        `Cropping page ${i + 1} of ${totalPages}...`
+      const meta = doc.pages[i];
+      const pageObj = await doc.readObject(meta.objNum);
+      if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
+        continue;
+      }
+
+      const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
+      const vx1 = geo.visW * pctLeft;
+      const vx2 = Math.max(vx1 + 20, geo.visW * (1 - pctRight));
+      const vy1 = geo.visH * pctBottom;
+      const vy2 = Math.max(vy1 + 20, geo.visH * (1 - pctTop));
+
+      const [ux1, uy1] = mapVisualPointToUser(geo, vx1, vy1);
+      const [ux2, uy2] = mapVisualPointToUser(geo, vx2, vy2);
+      const xMin = Math.min(ux1, ux2);
+      const yMin = Math.min(uy1, uy2);
+      const xMax = Math.max(ux1, ux2);
+      const yMax = Math.max(uy1, uy2);
+
+      const boxStr = `[ ${fmtNum(xMin)} ${fmtNum(yMin)} ${fmtNum(xMax)} ${fmtNum(yMax)} ]`;
+      const updatedPageBytes = editTopLevelPdfDict(
+        pageObj.rawBytes,
+        new Map<string, string | null>([
+          ['CropBox', boxStr],
+          ['MediaBox', boxStr],
+          ['TrimBox', null],
+          ['BleedBox', null],
+          ['ArtBox', null],
+        ])
       );
-      await yieldIfNeeded();
+      const xr = doc.xref.get(meta.objNum);
+      const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
+      appender.writePlainObject(meta.objNum, updatedPageBytes, pageGen);
+      croppedCount++;
+
+      if (croppedCount % 120 === 0 || i === totalPages - 1) {
+        options?.onProgress?.(
+          Math.min(92, 42 + Math.round(((i + 1) / totalPages) * 50)),
+          `Cropping page ${i + 1} of ${totalPages}...`
+        );
+        await yieldIfNeeded();
+        checkCancelled();
+      }
     }
-  }
 
-  if (croppedCount === 0) {
-    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
-  }
+    checkCancelled();
+    if (croppedCount === 0) {
+      return await assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress, checkCancelled);
+    }
 
-  const tailBytes = appender.buildTailBytes(doc);
-  return assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress);
+    const tailBytes = appender.buildTailBytes(doc);
+    return await assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress, checkCancelled);
+  } finally {
+    unregisterCancel();
+  }
 }
 
 // =========================================================================
@@ -1113,155 +1171,169 @@ export async function resizePdfDiskSlicedEngine(
     onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
-  const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
-  options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for zero-copy page resizing...`);
+  let isCancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    isCancelled = true;
+  });
+  const checkCancelled = () => {
+    if (isCancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
 
-  let doc: PdfDiskDocument;
   try {
-    doc = await getOrIndexDiskDocument(file, options?.onProgress);
-  } catch (err) {
-    if (err instanceof DiskSliceEncryptedPdfError) {
-      throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+    const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
+    options?.onProgress?.(10, `Indexing ${fileMb} MB PDF for zero-copy page resizing...`);
+
+    let doc: PdfDiskDocument;
+    try {
+      doc = await getOrIndexDiskDocument(file, options?.onProgress);
+    } catch (err) {
+      if (err instanceof DiskSliceEncryptedPdfError) {
+        throw new Error('This heavy PDF is password-encrypted. Please unlock it first with Unlock PDF.');
+      }
+      throw err;
     }
-    throw err;
+    checkCancelled();
+
+    const totalPages = doc.pages.length;
+    if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
+
+    const [baseW, baseH] = RESIZE_DIMENSIONS[sizeName] || RESIZE_DIMENSIONS.A4;
+    const orientation = options?.orientation || 'auto';
+    const scaleMode = options?.scaleMode || 'fit';
+    const marginPt = Math.max(0, Math.min(144, options?.marginPt ?? 0));
+
+    let targetSet: Set<number> | null = null;
+    if (options?.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all') {
+      const parsed = parseOrderedPagesInput(options.pageRange, totalPages);
+      if (parsed.length > 0) targetSet = new Set(parsed);
+    }
+
+    const appender = new IncrementalPdfAppender(doc);
+    const qSuffixId = appender.allocObjId();
+    appender.writeStreamObject(qSuffixId, '<<', ASCII_ENCODER.encode('\nQ\n'));
+
+    const yieldIfNeeded = createYieldController(45);
+    let resizedCount = 0;
+
+    for (let i = 0; i < totalPages; i++) {
+      if (i % 24 === 0) checkCancelled();
+      const pageOneBased = i + 1;
+      if (targetSet && !targetSet.has(pageOneBased)) continue;
+
+      const meta = doc.pages[i];
+      const pageObj = await doc.readObject(meta.objNum);
+      if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
+        continue;
+      }
+
+      const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
+      const isSrcLandscape = geo.visW > geo.visH;
+      const useLandscape =
+        orientation === 'landscape' || (orientation === 'auto' && isSrcLandscape);
+
+      const targetW = useLandscape ? Math.max(baseW, baseH) : Math.min(baseW, baseH);
+      const targetH = useLandscape ? Math.min(baseW, baseH) : Math.max(baseW, baseH);
+
+      const availW = Math.max(10, targetW - marginPt * 2);
+      const availH = Math.max(10, targetH - marginPt * 2);
+
+      let s: number;
+      if (scaleMode === 'fill') {
+        s = Math.max(availW / geo.visW, availH / geo.visH);
+      } else if (scaleMode === 'center') {
+        s = Math.min(1, availW / geo.visW, availH / geo.visH);
+      } else {
+        s = Math.min(availW / geo.visW, availH / geo.visH);
+      }
+
+      const drawW = geo.visW * s;
+      const drawH = geo.visH * s;
+      const dx = (targetW - drawW) / 2;
+      const dy = (targetH - drawH) / 2;
+
+      let a = s;
+      let b = 0;
+      let c = 0;
+      let d = s;
+      let e = dx - s * geo.x;
+      let f = dy - s * geo.y;
+
+      if (geo.rotate === 90) {
+        a = 0;
+        b = -s;
+        c = s;
+        d = 0;
+        e = dx - s * geo.y;
+        f = dy + s * (geo.x + geo.width);
+      } else if (geo.rotate === 180) {
+        a = -s;
+        b = 0;
+        c = 0;
+        d = -s;
+        e = dx + s * (geo.x + geo.width);
+        f = dy + s * (geo.y + geo.height);
+      } else if (geo.rotate === 270) {
+        a = 0;
+        b = s;
+        c = -s;
+        d = 0;
+        e = dx + s * (geo.y + geo.height);
+        f = dy - s * geo.x;
+      }
+
+      const existingRefs = await resolveExistingContentsRefs(doc, pageObj.value);
+      const clipX = scaleMode === 'fill' && marginPt > 0 ? marginPt : 0;
+      const clipY = scaleMode === 'fill' && marginPt > 0 ? marginPt : 0;
+      const clipW = scaleMode === 'fill' && marginPt > 0 ? availW : targetW;
+      const clipH = scaleMode === 'fill' && marginPt > 0 ? availH : targetH;
+
+      const prefixStr =
+        `q\n` +
+        `${fmtNum(clipX)} ${fmtNum(clipY)} ${fmtNum(clipW)} ${fmtNum(clipH)} re W n\n` +
+        `${fmtNum(a)} ${fmtNum(b)} ${fmtNum(c)} ${fmtNum(d)} ${fmtNum(e)} ${fmtNum(f)} cm\n` +
+        `${fmtNum(geo.x)} ${fmtNum(geo.y)} ${fmtNum(geo.width)} ${fmtNum(geo.height)} re W n\n`;
+
+      const updates = new Map<string, string | null>([
+        ['MediaBox', `[ 0 0 ${fmtNum(targetW)} ${fmtNum(targetH)} ]`],
+        ['CropBox', null],
+        ['TrimBox', null],
+        ['BleedBox', null],
+        ['ArtBox', null],
+        ['Rotate', '0'],
+      ]);
+
+      if (existingRefs.length > 0) {
+        const prefixObjId = appender.allocObjId();
+        appender.writeStreamObject(prefixObjId, '<<', ASCII_ENCODER.encode(prefixStr));
+        updates.set('Contents', `[ ${prefixObjId} 0 R ${existingRefs.join(' ')} ${qSuffixId} 0 R ]`);
+      }
+
+      const updatedPageBytes = editTopLevelPdfDict(pageObj.rawBytes, updates);
+      const xr = doc.xref.get(meta.objNum);
+      const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
+      appender.writePlainObject(meta.objNum, updatedPageBytes, pageGen);
+      resizedCount++;
+
+      if (resizedCount % 100 === 0 || i === totalPages - 1) {
+        options?.onProgress?.(
+          Math.min(92, 42 + Math.round(((i + 1) / totalPages) * 50)),
+          `Resizing page ${i + 1} of ${totalPages} to ${sizeName}...`
+        );
+        await yieldIfNeeded();
+        checkCancelled();
+      }
+    }
+
+    checkCancelled();
+    if (resizedCount === 0) {
+      return await assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress, checkCancelled);
+    }
+
+    const tailBytes = appender.buildTailBytes(doc);
+    return await assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress, checkCancelled);
+  } finally {
+    unregisterCancel();
   }
-
-  const totalPages = doc.pages.length;
-  if (totalPages === 0) throw new Error('Could not find any pages in this PDF.');
-
-  const [baseW, baseH] = RESIZE_DIMENSIONS[sizeName] || RESIZE_DIMENSIONS.A4;
-  const orientation = options?.orientation || 'auto';
-  const scaleMode = options?.scaleMode || 'fit';
-  const marginPt = Math.max(0, Math.min(144, options?.marginPt ?? 0));
-
-  let targetSet: Set<number> | null = null;
-  if (options?.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all') {
-    const parsed = parseOrderedPagesInput(options.pageRange, totalPages);
-    if (parsed.length > 0) targetSet = new Set(parsed);
-  }
-
-  const appender = new IncrementalPdfAppender(doc);
-  const qSuffixId = appender.allocObjId();
-  appender.writeStreamObject(qSuffixId, '<<', ASCII_ENCODER.encode('\nQ\n'));
-
-  const yieldIfNeeded = createYieldController(45);
-  let resizedCount = 0;
-
-  for (let i = 0; i < totalPages; i++) {
-    const pageOneBased = i + 1;
-    if (targetSet && !targetSet.has(pageOneBased)) continue;
-
-    const meta = doc.pages[i];
-    const pageObj = await doc.readObject(meta.objNum);
-    if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
-      continue;
-    }
-
-    const geo = await resolvePageGeometry(doc, pageObj.value, meta.inheritedRaw);
-    const isSrcLandscape = geo.visW > geo.visH;
-    const useLandscape =
-      orientation === 'landscape' || (orientation === 'auto' && isSrcLandscape);
-
-    const targetW = useLandscape ? Math.max(baseW, baseH) : Math.min(baseW, baseH);
-    const targetH = useLandscape ? Math.min(baseW, baseH) : Math.max(baseW, baseH);
-
-    const availW = Math.max(10, targetW - marginPt * 2);
-    const availH = Math.max(10, targetH - marginPt * 2);
-
-    let s: number;
-    if (scaleMode === 'fill') {
-      // Proportional cover-fill (never stretches or distorts text/photos)
-      s = Math.max(availW / geo.visW, availH / geo.visH);
-    } else if (scaleMode === 'center') {
-      s = Math.min(1, availW / geo.visW, availH / geo.visH);
-    } else {
-      s = Math.min(availW / geo.visW, availH / geo.visH);
-    }
-
-    const drawW = geo.visW * s;
-    const drawH = geo.visH * s;
-    const dx = (targetW - drawW) / 2;
-    const dy = (targetH - drawH) / 2;
-
-    // Exact inverse CTM mapping source user-space (CropBox + /Rotate) -> target visual page
-    let a = s;
-    let b = 0;
-    let c = 0;
-    let d = s;
-    let e = dx - s * geo.x;
-    let f = dy - s * geo.y;
-
-    if (geo.rotate === 90) {
-      a = 0;
-      b = -s;
-      c = s;
-      d = 0;
-      e = dx - s * geo.y;
-      f = dy + s * (geo.x + geo.width);
-    } else if (geo.rotate === 180) {
-      a = -s;
-      b = 0;
-      c = 0;
-      d = -s;
-      e = dx + s * (geo.x + geo.width);
-      f = dy + s * (geo.y + geo.height);
-    } else if (geo.rotate === 270) {
-      a = 0;
-      b = s;
-      c = -s;
-      d = 0;
-      e = dx + s * (geo.y + geo.height);
-      f = dy - s * geo.x;
-    }
-
-    const existingRefs = await resolveExistingContentsRefs(doc, pageObj.value);
-    const clipX = scaleMode === 'fill' && marginPt > 0 ? marginPt : 0;
-    const clipY = scaleMode === 'fill' && marginPt > 0 ? marginPt : 0;
-    const clipW = scaleMode === 'fill' && marginPt > 0 ? availW : targetW;
-    const clipH = scaleMode === 'fill' && marginPt > 0 ? availH : targetH;
-
-    const prefixStr =
-      `q\n` +
-      `${fmtNum(clipX)} ${fmtNum(clipY)} ${fmtNum(clipW)} ${fmtNum(clipH)} re W n\n` +
-      `${fmtNum(a)} ${fmtNum(b)} ${fmtNum(c)} ${fmtNum(d)} ${fmtNum(e)} ${fmtNum(f)} cm\n` +
-      `${fmtNum(geo.x)} ${fmtNum(geo.y)} ${fmtNum(geo.width)} ${fmtNum(geo.height)} re W n\n`;
-
-    const updates = new Map<string, string | null>([
-      ['MediaBox', `[ 0 0 ${fmtNum(targetW)} ${fmtNum(targetH)} ]`],
-      ['CropBox', null],
-      ['TrimBox', null],
-      ['BleedBox', null],
-      ['ArtBox', null],
-      ['Rotate', '0'],
-    ]);
-
-    if (existingRefs.length > 0) {
-      const prefixObjId = appender.allocObjId();
-      appender.writeStreamObject(prefixObjId, '<<', ASCII_ENCODER.encode(prefixStr));
-      updates.set('Contents', `[ ${prefixObjId} 0 R ${existingRefs.join(' ')} ${qSuffixId} 0 R ]`);
-    }
-
-    const updatedPageBytes = editTopLevelPdfDict(pageObj.rawBytes, updates);
-    const xr = doc.xref.get(meta.objNum);
-    const pageGen = xr && xr.type === 1 ? xr.field2 : 0;
-    appender.writePlainObject(meta.objNum, updatedPageBytes, pageGen);
-    resizedCount++;
-
-    if (resizedCount % 100 === 0 || i === totalPages - 1) {
-      options?.onProgress?.(
-        Math.min(92, 42 + Math.round(((i + 1) / totalPages) * 50)),
-        `Resizing page ${i + 1} of ${totalPages} to ${sizeName}...`
-      );
-      await yieldIfNeeded();
-    }
-  }
-
-  if (resizedCount === 0) {
-    return assembleIncrementalPdfBlob(file, new Uint8Array(0), options?.onProgress);
-  }
-
-  const tailBytes = appender.buildTailBytes(doc);
-  return assembleIncrementalPdfBlob(file, tailBytes, options?.onProgress);
 }
 
 // =========================================================================
@@ -1282,6 +1354,15 @@ export async function organizePdfDiskSlicedEngine(
     onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
+  let cancelled = false;
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+
+  try {
   const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
   options?.onProgress?.(8, `Indexing ${fileMb} MB PDF for fast streaming...`);
 
@@ -1296,6 +1377,7 @@ export async function organizePdfDiskSlicedEngine(
     }
     throw err;
   }
+  checkCancelled();
 
   const totalSourcePages = doc.pages.length;
   if (totalSourcePages === 0) throw new Error('Could not find any pages in this PDF.');
@@ -1351,6 +1433,7 @@ export async function organizePdfDiskSlicedEngine(
   const BFS_BATCH = 64;
 
   while (qHead < bfsQueue.length) {
+    checkCancelled();
     const batchEnd = Math.min(bfsQueue.length, qHead + BFS_BATCH);
     const batchIds = bfsQueue.slice(qHead, batchEnd);
     qHead = batchEnd;
@@ -1554,6 +1637,7 @@ export async function organizePdfDiskSlicedEngine(
     let emitted = 0;
 
     for (let i = 0; i < dependencyEmitOrder.length; i++) {
+      if (i % 32 === 0) checkCancelled();
       const { oldNum, newId } = dependencyEmitOrder[i];
       const parsed = parsedCache.get(oldNum);
       // Keep plain font dicts briefly if needed by addPageNumbers; drop heavy streams right after emit
@@ -1776,6 +1860,7 @@ export async function organizePdfDiskSlicedEngine(
 
       emitted++;
       if (emitted % 100 === 0 || stepIdx === totalOutPages - 1) {
+        checkCancelled();
         options?.onProgress?.(
           Math.min(95, 50 + Math.round((emitted / Math.max(1, totalToEmit)) * 45)),
           `Building organized page ${stepIdx + 1} of ${totalOutPages}...`
@@ -1784,6 +1869,7 @@ export async function organizePdfDiskSlicedEngine(
       }
     }
 
+    checkCancelled();
     // Write XRef table (use PDF 1.5 XRef Stream if file exceeds 9 GB, otherwise classic XRef)
     const xrefOffset = writer.byteCursor;
     const totalSize = nextObjId;
@@ -1841,5 +1927,8 @@ export async function organizePdfDiskSlicedEngine(
     throw err;
   } finally {
     parsedCache.clear();
+  }
+  } finally {
+    unregisterCancel();
   }
 }

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback, lazy, Suspense } from 'react';
 import { ToolDefinition, ProcessingState, SupportedLanguage } from '../types';
 import { ToolIcon } from '../icons/ToolIcons';
 import { TranslationDictionary } from '../translations';
@@ -9,6 +9,8 @@ import { isToolCompatibleWithOutput } from '../tools/toolSearchHelper';
 import { BeforeAfterPreview } from './BeforeAfterPreview';
 import { ProcessingProgressCard } from './ProcessingProgressCard';
 import { FolderImagePickerModal } from './FolderImagePickerModal';
+
+const OrganizePdfWorkspace = lazy(() => import('./OrganizePdfWorkspace'));
 import {
   buildLargeFileErrorGuidance,
   buildUniqueZipEntryName,
@@ -20,7 +22,8 @@ import { ToolNextStepsPanel } from './workspace/ToolNextStepsPanel';
 import { ToolResultInspectors } from './workspace/ToolResultInspectors';
 import { ToolHowToGuideCard } from './workspace/ToolHowToGuideCard';
 import { cancelAllPdfProcessingWorkers } from '../utilities/pdfWorkerClient';
-import { isProcessingCancelledError } from '../utilities/qpdfWasmEngine';
+import { isProcessingCancelledError, PROCESSING_CANCELLED_TOKEN } from '../utilities/qpdfWasmEngine';
+import { registerCancelableTask } from '../utilities/processors/heavyEngines/workerRegistry';
 import {
   compressImageFile,
   compressImageToTargetSize,
@@ -39,6 +42,7 @@ import {
   pdfToWordUltraScale,
   generateQrCodeCanvas,
   generateQrCodeOutput,
+  generateQrCodePdf,
   generateBarcodeCanvas,
   generateBarcodeOutput,
   generateInvoicePdf,
@@ -58,7 +62,6 @@ import {
   PdfInfoResult,
   buildPdfExcelWorkbook,
   pdfToPowerPointSlides,
-  extractPdfContentAdvanced,
   OcrLanguageCode,
   OcrPreprocessMode,
   OcrLayoutMode,
@@ -94,6 +97,7 @@ import {
   fillPdfFormFields,
   prepareSignatureRequestPdf,
   repairPdfDocument,
+  renderSinglePdfReaderPage,
   upscaleImageFile,
   removeImageBackground,
   generateMemeImage,
@@ -128,6 +132,7 @@ import {
   createChainedFileFromBlob,
   createTrackedBlobUrl,
   dataUrlToBlob,
+  detectMultiGbDownloadEnvironment,
   getPdfJs,
   getTrackedBlobByUrl,
   openPdfJsDocumentFromFile,
@@ -244,7 +249,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
   // Settings: Quality, Target Size & Format
   const [quality, setQuality] = useState<number>(0.8);
-  const [compressionMode, setCompressionMode] = useState<'quality' | 'target-size'>('quality');
+  const [compressionMode, setCompressionMode] = useState<'quality' | 'target-size'>('target-size');
   const [targetSizeKb, setTargetSizeKb] = useState<number>(50);
   const [targetSizeInput, setTargetSizeInput] = useState<string>('50');
   const [imgSharpenBoost, setImgSharpenBoost] = useState<boolean>(true);
@@ -315,7 +320,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [splitEqualParts, setSplitEqualParts] = useState<number>(2);
   const [splitTargetSizeMb, setSplitTargetSizeMb] = useState<number>(100);
   const [splitSafetyMode, setSplitSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
-  const [splitDirectSavePref, setSplitDirectSavePref] = useState<boolean | null>(null);
   const [splitPassword, setSplitPassword] = useState<string>('');
   const [showSplitPassword, setShowSplitPassword] = useState<boolean>(false);
   const [splitReverseOrder, setSplitReverseOrder] = useState<boolean>(false);
@@ -340,7 +344,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [imgToPdfSortMode, setImgToPdfSortMode] = useState<'as-selected' | 'natural-asc' | 'natural-desc'>('as-selected');
   const [imgToPdfQualityMode, setImgToPdfQualityMode] = useState<'lossless' | 'high' | 'compact'>('lossless');
   const [imgToPdfSafetyMode, setImgToPdfSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
-  const [imgToPdfDirectSavePref, setImgToPdfDirectSavePref] = useState<boolean | null>(null);
   const [imgToPdfOutputFilename, setImgToPdfOutputFilename] = useState<string>('');
   const [visibleFileListLimit, setVisibleFileListLimit] = useState<number>(40);
   const [folderScanStatus, setFolderScanStatus] = useState<string>('');
@@ -432,7 +435,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [compressFastLargeFileSafe, setCompressFastLargeFileSafe] = useState<boolean>(true);
   const [compressByPart, setCompressByPart] = useState<boolean>(false);
   const [compressUltraScaleDirect, setCompressUltraScaleDirect] = useState<boolean>(false);
-  const [compressDirectDiskSavePref, setCompressDirectDiskSavePref] = useState<boolean | null>(null);
   const [compressOutputFilename, setCompressOutputFilename] = useState<string>('');
   const [compressInputPassword, setCompressInputPassword] = useState<string>('');
   const [compressShowPassword, setCompressShowPassword] = useState<boolean>(false);
@@ -475,7 +477,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [mergeCompressOutput, setMergeCompressOutput] = useState<boolean>(true);
   const [mergeFileRanges, setMergeFileRanges] = useState<string[]>([]);
   const [mergeSafetyMode, setMergeSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
-  const [mergeDirectSavePref, setMergeDirectSavePref] = useState<boolean | null>(null);
   const [mergePassword, setMergePassword] = useState<string>('');
   const [showMergePassword, setShowMergePassword] = useState<boolean>(false);
 
@@ -512,8 +513,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [wordPageRange, setWordPageRange] = useState<string>('all');
   const [wordSafetyMode, setWordSafetyMode] = useState<'auto' | 'cool' | 'balanced' | 'turbo'>('auto');
   const [wordSplitMode, setWordSplitMode] = useState<'single' | 'auto-250mb' | 'pages-250' | 'pages-500' | 'pages-1000'>('single');
-  const [wordDirectSavePref, setWordDirectSavePref] = useState<boolean | null>(null);
   const [wordAutoOcr, setWordAutoOcr] = useState<boolean>(false);
+  const [wordOutputFilename, setWordOutputFilename] = useState<string>('');
+  const [pdfToImgOutputFilename, setPdfToImgOutputFilename] = useState<string>('');
+  const [ocrOutputFilename, setOcrOutputFilename] = useState<string>('');
+  const [pptOutputFilename, setPptOutputFilename] = useState<string>('');
+  const [pdfConverterOutputFilename, setPdfConverterOutputFilename] = useState<string>('');
   const [excelPdfOrientation, setExcelPdfOrientation] = useState<'landscape' | 'portrait' | 'auto'>('landscape');
   const [excelPdfPaperSize, setExcelPdfPaperSize] = useState<'a4' | 'letter' | 'legal' | 'a3'>('a4');
   const [excelPdfFontScale, setExcelPdfFontScale] = useState<'compact' | 'normal' | 'large'>('normal');
@@ -580,6 +585,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [organizeAddPageNumbers, setOrganizeAddPageNumbers] = useState<boolean>(false);
   const [organizeOutputFilename, setOrganizeOutputFilename] = useState<string>('');
   const [organizeThumbnails, setOrganizeThumbnails] = useState<Record<number, string>>({});
+  const [thumbOrientationMap, setThumbOrientationMap] = useState<Record<number, 'landscape' | 'portrait'>>({});
   const [organizeLoadingThumbs, setOrganizeLoadingThumbs] = useState<boolean>(false);
   const [duplicatePageNumber, setDuplicatePageNumber] = useState<number>(1);
   const [duplicateScope, setDuplicateScope] = useState<'custom' | 'all' | 'first' | 'last' | 'odd' | 'even'>('custom');
@@ -627,9 +633,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
   const [docTitleInput, setDocTitleInput] = useState<string>('');
   const [docOrientation, setDocOrientation] = useState<'portrait' | 'landscape'>('portrait');
+  const [docPaperSize, setDocPaperSize] = useState<'a4' | 'letter' | 'legal' | 'a3'>('a4');
   const [docShowPageNumbers, setDocShowPageNumbers] = useState<boolean>(true);
   const [htmlShowLivePreview, setHtmlShowLivePreview] = useState<boolean>(true);
   const [docOutputFilename, setDocOutputFilename] = useState<string>('');
+  const [batchConvertOutputMode, setBatchConvertOutputMode] = useState<'combine' | 'zip'>('combine');
+  const [imgToPdfRotations, setImgToPdfRotations] = useState<number[]>([]);
   const [docAutoDetectHeadings, setDocAutoDetectHeadings] = useState<boolean>(true);
   const [docHeadingStyle, setDocHeadingStyle] = useState<'dark-bold' | 'underline' | 'accent-bar'>('dark-bold');
   const [docHeadingColor, setDocHeadingColor] = useState<string>('#091326');
@@ -653,11 +662,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [invoiceDocType, setInvoiceDocType] = useState<'INVOICE' | 'TAX INVOICE' | 'PROFORMA' | 'RECEIPT'>('INVOICE');
   const [invoiceAccentColor, setInvoiceAccentColor] = useState<string>('#0284c7');
   const [invoiceCompanyAddress, setInvoiceCompanyAddress] = useState<string>('100 Business Parkway, Suite 400');
-  const [invoiceCompanyEmail, setInvoiceCompanyEmail] = useState<string>('billing@studiodigital.com');
+  const [invoiceCompanyEmail, setInvoiceCompanyEmail] = useState<string>('billing@example.com');
   const [invoiceCompanyPhone, setInvoiceCompanyPhone] = useState<string>('+1 (555) 204-8890');
   const [invoiceCompanyTaxId, setInvoiceCompanyTaxId] = useState<string>('GST/TAX-2026-991');
   const [invoiceClientAddress, setInvoiceClientAddress] = useState<string>('450 Corporate Plaza');
-  const [invoiceClientEmail, setInvoiceClientEmail] = useState<string>('accounts@acme.com');
+  const [invoiceClientEmail, setInvoiceClientEmail] = useState<string>('accounts@example.com');
   const [invoiceDueDate, setInvoiceDueDate] = useState<string>('2026-11-15');
   const [invoicePaymentTerms, setInvoicePaymentTerms] = useState<string>('Payment due within 15 days via wire transfer or credit card.');
   const [invoiceDiscountPct, setInvoiceDiscountPct] = useState<number>(0);
@@ -670,8 +679,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
   const [invoiceData, setInvoiceData] = useState({
     invoiceNumber: 'INV-2026-001',
-    companyName: 'Studio Digital Ltd',
-    clientName: 'Acme Corporation',
+    companyName: 'Your Company Name',
+    clientName: 'Client Organization',
     date: '2026-10-25',
     taxRate: 10,
     items: [
@@ -704,27 +713,27 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   };
 
   const [resumeLocation, setResumeLocation] = useState<string>('San Francisco, CA');
-  const [resumeLinkedin, setResumeLinkedin] = useState<string>('linkedin.com/in/alexmorgan');
-  const [resumePortfolio, setResumePortfolio] = useState<string>('github.com/alexmorgan');
+  const [resumeLinkedin, setResumeLinkedin] = useState<string>('linkedin.com/in/your-profile');
+  const [resumePortfolio, setResumePortfolio] = useState<string>('github.com/your-profile');
   const [resumeThemeColor, setResumeThemeColor] = useState<string>('#0284c7');
   const [resumeTemplate, setResumeTemplate] = useState<'modern' | 'classic' | 'minimal' | 'sidebar'>('modern');
   const [resumeFontSize, setResumeFontSize] = useState<number>(9.5);
-  const [resumeProjects, setResumeProjects] = useState<string>('Client-Side PDF Studio — Built a 100% browser-native document processing engine serving 50K+ monthly users.');
-  const [resumeCertifications, setResumeCertifications] = useState<string>('AWS Certified Solutions Architect, Google Mobile Web Specialist');
+  const [resumeProjects, setResumeProjects] = useState<string>('Browser Document Utility — Built a client-side PDF & image processing workspace.');
+  const [resumeCertifications, setResumeCertifications] = useState<string>('Cloud Architecture Professional, Web Performance Specialist');
   const [resumeLanguages, setResumeLanguages] = useState<string>('English (Native), Hindi (Fluent)');
   const [resumePhotoUrl, setResumePhotoUrl] = useState<string>('');
   const [resumeIncludeDeclaration, setResumeIncludeDeclaration] = useState<boolean>(false);
   const [resumeOutputFilename, setResumeOutputFilename] = useState<string>('');
 
   const [resumeData, setResumeData] = useState({
-    fullName: 'Alex Morgan',
+    fullName: 'Your Full Name',
     jobTitle: 'Senior Software Engineer',
-    email: 'alex.morgan@example.com',
+    email: 'name@example.com',
     phone: '+1 (555) 019-2834',
     summary: 'Senior software architect with over 8 years of experience designing high-throughput client-side document processing systems, web tools, and browser privacy platforms.',
     skills: 'TypeScript, React, Node.js, WebAssembly, Security Architecture, UI/UX Systems',
-    experience: 'Principal Frontend Engineer — CloudStudio (2022 - Present)\n• Designed real-time client-side PDF manipulation architecture\n• Improved user throughput by 300%',
-    education: 'B.S. in Computer Science — State University of Technology (2018 - 2022)',
+    experience: 'Principal Frontend Engineer — Sample Tech Studio (2022 - Present)\n• Designed real-time client-side PDF manipulation architecture\n• Improved user throughput by 300%',
+    education: 'B.S. in Computer Science — Sample Institute of Technology (2018 - 2022)',
   });
 
   const [certStyle, setCertStyle] = useState<
@@ -781,7 +790,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [certOutputFilename, setCertOutputFilename] = useState<string>('');
 
   const [certData, setCertData] = useState({
-    recipientName: 'Jordan Lee',
+    recipientName: 'Recipient Name',
     title: 'CERTIFICATE OF ACHIEVEMENT',
     reason: 'For outstanding commitment, continuous technical excellence, and dedication to privacy-first web standards.',
     date: 'October 25, 2026',
@@ -795,12 +804,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [letterRefNumber, setLetterRefNumber] = useState<string>('REF-2026/BIZ-042');
   const [letterSalutation, setLetterSalutation] = useState<string>('Dear Sir / Madam,');
   const [letterClosingLabel, setLetterClosingLabel] = useState<string>('Sincerely,');
-  const [letterSignerTitle, setLetterSignerTitle] = useState<string>('Acme Innovations Inc.');
+  const [letterSignerTitle, setLetterSignerTitle] = useState<string>('Sample Organization Ltd.');
   const [letterLogoUrl, setLetterLogoUrl] = useState<string>('');
   const [letterIncludeSignLine, setLetterIncludeSignLine] = useState<boolean>(true);
   const [letterOutputFilename, setLetterOutputFilename] = useState<string>('');
   const [letterData, setLetterData] = useState({
-    sender: 'Acme Innovations Inc.\n100 Tech Blvd, Suite 400\nSan Francisco, CA',
+    sender: 'Sample Organization Ltd.\n100 Tech Blvd, Suite 400\nNew Delhi, India',
     recipient: 'Global Operations Group\nAttention: Legal Dept\nNew York, NY',
     date: 'October 25, 2026',
     subject: 'Mutual Partnership & Privacy Agreement',
@@ -811,7 +820,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [posterBgStyle, setPosterBgStyle] = useState<'navy' | 'light' | 'crimson' | 'emerald'>('navy');
   const [posterOrientation, setPosterOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [posterCtaText, setPosterCtaText] = useState<string>('REGISTER NOW • ADMISSION OPEN');
-  const [posterContact, setPosterContact] = useState<string>('events@studiodigital.com  |  +1 (555) 012-9000');
+  const [posterContact, setPosterContact] = useState<string>('events@example.com  |  +1 (555) 012-9000');
   const [posterBannerUrl, setPosterBannerUrl] = useState<string>('');
   const [posterIncludeQr, setPosterIncludeQr] = useState<boolean>(true);
   const [posterQrUrl, setPosterQrUrl] = useState<string>('https://example.com/register');
@@ -1113,37 +1122,73 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     };
   }, [tool.id, initialFiles]);
 
-  // Smart Certificate Design Upload Analyzer
-  const handleCertificateDesignImageUpload = (file: File) => {
+  // Safe form image data URL loader with 0-byte and size guards
+  const readSafeFormImageDataUrl = (file: File, onLoaded: (dataUrl: string) => void, maxMb = 15) => {
+    if (file.size === 0) {
+      setProcessingState({
+        status: 'error',
+        progress: 0,
+        stageMessage: 'Image rejected',
+        errorMessage: 'Selected image file is empty (0 bytes). Please choose a valid image.',
+      });
+      return;
+    }
+    if (file.size > maxMb * 1024 * 1024) {
+      setProcessingState({
+        status: 'error',
+        progress: 0,
+        stageMessage: 'Image too large',
+        errorMessage: `Selected image is ${(file.size / (1024 * 1024)).toFixed(1)} MB (max ${maxMb} MB for form logos/photos). Please pick a smaller image.`,
+      });
+      return;
+    }
     const reader = new FileReader();
-    reader.onload = async () => {
+    reader.onload = () => {
       const dataUrl = String(reader.result || '');
-      if (!dataUrl) return;
-      setCertDesignImageUrl(dataUrl);
-      try {
-        const analysis = await analyzeCertificateDesignImage(dataUrl);
-        setCertDesignAnalysis(analysis);
-        setCertStyle('custom');
-        setCertCustomBorderColor(analysis.primaryColor);
-        setCertAccentColor(analysis.accentColor);
-        setCertTextColor(analysis.suggestedTextColor);
-        setCertOrientation(analysis.suggestedOrientation);
-        setCertBgStyle(analysis.isDark ? 'slate-dark' : 'ivory');
-        if (analysis.hasBorderFrame) {
-          setCertBorderPattern('none');
-          setCertContentPadding('wide');
-          setCertDesignVeilOpacity(0.32);
-        } else {
-          setCertBorderPattern('royal-corners');
-          setCertContentPadding('normal');
-          setCertDesignVeilOpacity(0.45);
-        }
-        setCertDesignImageMode('template-overlay');
-      } catch {
-        // Fallback if analysis fails
-      }
+      if (dataUrl) onLoaded(dataUrl);
+    };
+    reader.onerror = () => {
+      setProcessingState({
+        status: 'error',
+        progress: 0,
+        stageMessage: 'Image load failed',
+        errorMessage: 'Could not read the selected image file. Please try another photo.',
+      });
     };
     reader.readAsDataURL(file);
+  };
+
+  // Smart Certificate Design Upload Analyzer
+  const handleCertificateDesignImageUpload = (file: File) => {
+    readSafeFormImageDataUrl(
+      file,
+      async (dataUrl) => {
+        setCertDesignImageUrl(dataUrl);
+        try {
+          const analysis = await analyzeCertificateDesignImage(dataUrl);
+          setCertDesignAnalysis(analysis);
+          setCertStyle('custom');
+          setCertCustomBorderColor(analysis.primaryColor);
+          setCertAccentColor(analysis.accentColor);
+          setCertTextColor(analysis.suggestedTextColor);
+          setCertOrientation(analysis.suggestedOrientation);
+          setCertBgStyle(analysis.isDark ? 'slate-dark' : 'ivory');
+          if (analysis.hasBorderFrame) {
+            setCertBorderPattern('none');
+            setCertContentPadding('wide');
+            setCertDesignVeilOpacity(0.32);
+          } else {
+            setCertBorderPattern('royal-corners');
+            setCertContentPadding('normal');
+            setCertDesignVeilOpacity(0.45);
+          }
+          setCertDesignImageMode('template-overlay');
+        } catch {
+          // Fallback if analysis fails
+        }
+      },
+      20
+    );
   };
 
   // Live Certificate WYSIWYG Preview Updater
@@ -1224,13 +1269,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     certUseCursiveSignatures,
   ]);
 
-  // Live QR Code Preview Updater
+  // Live QR Code Preview Updater (debounced + explicit canvas memory release)
   useEffect(() => {
     if (tool.id !== 'qr-code-maker' && tool.id !== 'qr-code-to-pdf') return;
     let cancelled = false;
-    (async () => {
+    const timer = window.setTimeout(async () => {
+      let c: HTMLCanvasElement | null = null;
       try {
-        const c = await generateQrCodeCanvas(qrText, {
+        c = await generateQrCodeCanvas(qrText, {
           size: 220,
           margin: qrMargin,
           errorCorrectionLevel: qrErrorLevel,
@@ -1241,20 +1287,27 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         if (!cancelled) setQrLivePreviewUrl(c.toDataURL('image/png'));
       } catch {
         if (!cancelled) setQrLivePreviewUrl('');
+      } finally {
+        if (c) {
+          c.width = 0;
+          c.height = 0;
+        }
       }
-    })();
+    }, 120);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [tool.id, qrText, qrMargin, qrErrorLevel, qrDarkColor, qrLightColor, qrModuleStyle]);
 
-  // Live Barcode Preview Updater
+  // Live Barcode Preview Updater (debounced + explicit canvas memory release)
   useEffect(() => {
     if (tool.id !== 'barcode-maker') return;
     let cancelled = false;
-    (async () => {
+    const timer = window.setTimeout(async () => {
+      let c: HTMLCanvasElement | null = null;
       try {
-        const c = await generateBarcodeCanvas(barcodeText, {
+        c = await generateBarcodeCanvas(barcodeText, {
           format: barcodeFormat,
           barWidth: barcodeBarWidth,
           barHeight: barcodeBarHeight,
@@ -1271,10 +1324,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           setBarcodeLivePreviewUrl('');
           setBarcodeLiveError((e as Error)?.message || 'Invalid barcode input');
         }
+      } finally {
+        if (c) {
+          c.width = 0;
+          c.height = 0;
+        }
       }
-    })();
+    }, 120);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [
     tool.id,
@@ -1295,11 +1354,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     img.onload = () => {
       if (cancelled || !colorCanvasRef.current) return;
       const canvas = colorCanvasRef.current;
-      const maxW = 540;
-      const scale = Math.min(1, maxW / img.width);
-      canvas.width = Math.max(120, Math.round(img.width * scale));
-      canvas.height = Math.max(90, Math.round(img.height * scale));
-      const ctx = canvas.getContext('2d');
+      const maxDim = 540;
+      const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+      canvas.width = Math.max(120, Math.round((img.width || 1) * scale));
+      canvas.height = Math.max(90, Math.round((img.height || 1) * scale));
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -1330,7 +1389,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     const thumbTools = [
       'split-pdf',
       'remove-pages',
-      'organize-pdf',
       'duplicate-pages',
       'rotate-pdf',
       'crop-pdf',
@@ -1339,8 +1397,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       'pdf-annotation',
       'redact-pdf',
     ];
+    if (tool.id === 'organize-pdf') {
+      // Handled exclusively by the isolated lazy-loaded OrganizePdfWorkspace (supports 50,000+ pages & 2 GB+)
+      return;
+    }
     if (!thumbTools.includes(tool.id) || files.length === 0) {
       setOrganizeThumbnails({});
+      setThumbOrientationMap({});
       setOrganizePlan([]);
       setRotatePerPageAngles({});
       return;
@@ -1353,8 +1416,17 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     // Defer starting PDF inspection until after Chrome finishes painting the file list & advisory banner
     const startTimer = window.setTimeout(() => {
       if (cancelled) return;
-      const thumbLimit =
-        targetFile.size > 60 * 1024 * 1024
+      const isMobileOrLowRamThumb =
+        typeof navigator !== 'undefined' &&
+        (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ||
+          (((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8) <= 4));
+      const thumbLimit = isMobileOrLowRamThumb
+        ? targetFile.size > 15 * 1024 * 1024
+          ? 0
+          : targetFile.size > 8 * 1024 * 1024
+            ? 4
+            : 8
+        : targetFile.size > 60 * 1024 * 1024
           ? 0
           : targetFile.size > 25 * 1024 * 1024
             ? 6
@@ -1370,6 +1442,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         .then(({ totalPages, thumbnails }) => {
           if (cancelled) return;
           setDetectedPageCounts((prev) => ({ ...prev, [targetFile.name]: totalPages }));
+          setThumbOrientationMap({});
           setOrganizeThumbnails(thumbnails);
           if (totalPages <= 300) {
             setOrganizePlan(
@@ -1406,29 +1479,90 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     };
   }, [files, tool.id]);
 
-  // Helper to toggle a single page number in/out of a range string (used by clickable thumbnail grids)
-  const togglePageInSelectionString = (currentStr: string, pageNum: number, totalPages: number): string => {
-    const existing = currentStr.trim()
-      ? parsePageRangeList(currentStr, totalPages)
-      : [];
-    const set = new Set(existing);
-    if (set.has(pageNum)) set.delete(pageNum);
-    else set.add(pageNum);
-    const sorted = Array.from(set).sort((a, b) => a - b);
-    // Compact consecutive numbers into crisp ranges (e.g. 1, 2, 3, 5 -> "1-3, 5")
-    const parts: string[] = [];
-    let i = 0;
-    while (i < sorted.length) {
-      const start = sorted[i];
-      let end = start;
-      while (i + 1 < sorted.length && sorted[i + 1] === end + 1) {
-        i++;
-        end = sorted[i];
+  // O(tokens log tokens) interval helpers so 1,000,000-page PDFs NEVER allocate giant arrays on keystroke or tap!
+  const parseRangeIntervalsFast = (rawStr: string, totalPages: number): Array<[number, number]> => {
+    const trimmed = rawStr.trim();
+    if (!trimmed || totalPages <= 0) return [];
+    if (/^all$/i.test(trimmed)) return [[1, totalPages]];
+    const rawIntervals: Array<[number, number]> = [];
+    for (const part of trimmed.split(/[,;]+/)) {
+      const tok = part.trim();
+      if (!tok) continue;
+      if (/^all$/i.test(tok)) {
+        rawIntervals.push([1, totalPages]);
+      } else if (tok.includes('-')) {
+        const [aRaw, bRaw] = tok.split('-');
+        const a = aRaw.trim() === '' ? 1 : parseInt(aRaw.trim(), 10);
+        const b = bRaw.trim() === '' || /^(end|last|z)$/i.test(bRaw.trim()) ? totalPages : parseInt(bRaw.trim(), 10);
+        if (Number.isFinite(a) && Number.isFinite(b)) {
+          const lo = Math.max(1, Math.min(totalPages, Math.min(a, b)));
+          const hi = Math.max(1, Math.min(totalPages, Math.max(a, b)));
+          if (lo <= hi) rawIntervals.push([lo, hi]);
+        }
+      } else {
+        const n = parseInt(tok, 10);
+        if (Number.isFinite(n) && n >= 1 && n <= totalPages) {
+          rawIntervals.push([n, n]);
+        }
       }
-      parts.push(end > start ? `${start}-${end}` : `${start}`);
-      i++;
     }
-    return parts.join(', ');
+    if (rawIntervals.length <= 1) return rawIntervals;
+    rawIntervals.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const merged: Array<[number, number]> = [rawIntervals[0]];
+    for (let i = 1; i < rawIntervals.length; i++) {
+      const prev = merged[merged.length - 1];
+      const cur = rawIntervals[i];
+      if (cur[0] <= prev[1] + 1) {
+        if (cur[1] > prev[1]) prev[1] = cur[1];
+      } else {
+        merged.push([cur[0], cur[1]]);
+      }
+    }
+    return merged;
+  };
+
+  const formatIntervalsCompact = (intervals: Array<[number, number]>): string =>
+    intervals.map(([lo, hi]) => (hi > lo ? `${lo}-${hi}` : `${lo}`)).join(', ');
+
+  const isPageInSelectionStringFast = (currentStr: string, pageNum: number, totalPages: number): boolean => {
+    const intervals = parseRangeIntervalsFast(currentStr, totalPages);
+    for (let i = 0; i < intervals.length; i++) {
+      if (pageNum >= intervals[i][0] && pageNum <= intervals[i][1]) return true;
+    }
+    return false;
+  };
+
+  // Helper to toggle a single page number in/out of a range string in O(tokens) time (0 large array allocations!)
+  const togglePageInSelectionString = (currentStr: string, pageNum: number, totalPages: number): string => {
+    if (pageNum < 1 || pageNum > totalPages) return currentStr;
+    const intervals = parseRangeIntervalsFast(currentStr, totalPages);
+    const next: Array<[number, number]> = [];
+    let found = false;
+    for (let i = 0; i < intervals.length; i++) {
+      const [lo, hi] = intervals[i];
+      if (pageNum >= lo && pageNum <= hi) {
+        found = true;
+        if (lo < pageNum) next.push([lo, pageNum - 1]);
+        if (pageNum < hi) next.push([pageNum + 1, hi]);
+      } else {
+        next.push([lo, hi]);
+      }
+    }
+    if (!found) {
+      next.push([pageNum, pageNum]);
+      next.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+      const merged: Array<[number, number]> = [];
+      for (let i = 0; i < next.length; i++) {
+        const prev = merged[merged.length - 1];
+        if (prev && next[i][0] <= prev[1] + 1) {
+          if (next[i][1] > prev[1]) prev[1] = next[i][1];
+        } else {
+          merged.push([next[i][0], next[i][1]]);
+        }
+      }
+      return formatIntervalsCompact(merged);
+    }
+    return formatIntervalsCompact(next);
   };
 
   // Helper: Render target page (default page 1) of a generated PDF Blob for instant workspace preview.
@@ -1440,7 +1574,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const isMobilePreview =
-        typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+        typeof navigator !== 'undefined' &&
+        (/Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent || '') ||
+          (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1));
       const maxPreviewBytes = (isMobilePreview ? 20 : 35) * 1024 * 1024;
       if (!pdfBlob || pdfBlob.size === 0 || pdfBlob.size > maxPreviewBytes) {
         return undefined;
@@ -1485,11 +1621,51 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [readerActivePage, setReaderActivePage] = useState<number>(1);
   const [readerZoom, setReaderZoom] = useState<number>(100);
 
+  // Lazy On-Demand Page Renderer for PDF Reader (renders active page on flip & bounds RAM on mobile/tablet!)
+  useEffect(() => {
+    if (tool.id !== 'pdf-reader' || !files[0] || readerPages.length === 0) return;
+    const targetIdx = readerActivePage - 1;
+    const activeEntry = readerPages[targetIdx];
+    if (!activeEntry || activeEntry.imageUrl) return;
+
+    let cancelled = false;
+    const isMobReader =
+      typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+    const maxCachedPages = isMobReader ? 12 : 36;
+
+    renderSinglePdfReaderPage(files[0], readerActivePage, isMobReader ? 1.1 : 1.35)
+      .then((dataUrl) => {
+        if (cancelled) return;
+        setReaderPages((prev) => {
+          if (!prev[targetIdx] || prev[targetIdx].imageUrl) return prev;
+          const next = prev.map((pg, idx) => (idx === targetIdx ? { ...pg, imageUrl: dataUrl } : pg));
+          // Evict farthest cached page images if cache exceeds device-safe budget
+          const cachedIndices = next
+            .map((pg, idx) => (pg.imageUrl ? idx : -1))
+            .filter((idx) => idx >= 0 && idx !== targetIdx);
+          if (cachedIndices.length >= maxCachedPages) {
+            cachedIndices.sort((a, b) => Math.abs(b - targetIdx) - Math.abs(a - targetIdx));
+            const evictCount = cachedIndices.length - maxCachedPages + 1;
+            for (let k = 0; k < evictCount; k++) {
+              const evIdx = cachedIndices[k];
+              next[evIdx] = { ...next[evIdx], imageUrl: undefined };
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tool.id, readerActivePage, readerPages, files]);
+
   const [detectedFormFields, setDetectedFormFields] = useState<string[]>([]);
   const [detailedFormFields, setDetailedFormFields] = useState<DetailedPdfFormField[]>([]);
   const [formFieldValues, setFormFieldValues] = useState<Record<string, string>>({});
-  const [formApplicantName, setFormApplicantName] = useState<string>('Jordan Lee');
-  const [formApplicantEmail, setFormApplicantEmail] = useState<string>('jordan@example.com');
+  const [formApplicantName, setFormApplicantName] = useState<string>('Applicant Name');
+  const [formApplicantEmail, setFormApplicantEmail] = useState<string>('applicant@example.com');
   const [formFillDate, setFormFillDate] = useState<string>(new Date().toISOString().slice(0, 10));
   const [formNotes, setFormNotes] = useState<string>('Verified & completed in browser');
   const [formFlatten, setFormFlatten] = useState<boolean>(false);
@@ -1542,10 +1718,26 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [removeBgMode, setRemoveBgMode] = useState<'corners' | 'white' | 'black' | 'green' | 'custom'>('corners');
   const [removeBgTolerance, setRemoveBgTolerance] = useState<number>(36);
   const [removeBgAlgorithm, setRemoveBgAlgorithm] = useState<'ai-subject' | 'flood-fill' | 'global'>('ai-subject');
-  const [removeBgQuality, setRemoveBgQuality] = useState<'fast' | 'hd'>('hd');
+  const [removeBgQuality, setRemoveBgQuality] = useState<'fast' | 'hd'>(() => {
+    if (typeof navigator !== 'undefined') {
+      const ua = navigator.userAgent || '';
+      if (
+        /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ||
+        (typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1)
+      ) {
+        return 'fast';
+      }
+    }
+    return 'hd';
+  });
   const [removeBgCustomHex, setRemoveBgCustomHex] = useState<string>('#ffffff');
   const [removeBgFeather, setRemoveBgFeather] = useState<number>(0);
   const [removeBgReplacement, setRemoveBgReplacement] = useState<string>('transparent');
+  const [removeBgFallbackUsed, setRemoveBgFallbackUsed] = useState<boolean>(false);
+  const removeBgOverrideRef = useRef<{
+    algorithm?: 'ai-subject' | 'flood-fill' | 'global';
+    quality?: 'fast' | 'hd';
+  } | null>(null);
 
   const [memeTopText, setMemeTopText] = useState<string>('WHEN YOUR PDF COMPRESSES');
   const [memeBottomText, setMemeBottomText] = useState<string>('TO 50 KB IN 1 SECOND');
@@ -1698,7 +1890,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             // silent fallback
           }
         }
-        if (tool.id === 'pdf-form-filler' && f.size <= 80 * 1024 * 1024) {
+        if (tool.id === 'pdf-form-filler' && f.size <= 100 * 1024 * 1024) {
           try {
             const detailed = await inspectPdfFormFieldsDetailed(f);
             setDetailedFormFields(detailed);
@@ -1727,8 +1919,51 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     }
   };
 
+  const BATCH_CONVERT_TO_PDF_IDS = new Set([
+    'word-to-pdf',
+    'excel-to-pdf',
+    'powerpoint-to-pdf',
+    'odt-to-pdf',
+    'ods-to-pdf',
+    'odp-to-pdf',
+    'rtf-to-pdf',
+    'hwp-to-pdf',
+    'epub-to-pdf',
+    'csv-to-pdf',
+    'pages-to-pdf',
+  ]);
+
+  const BATCH_CONVERT_FROM_PDF_IDS = new Set([
+    'pdf-to-word',
+    'pdf-to-jpg',
+    'pdf-to-png',
+    'pdf-to-excel',
+    'pdf-to-powerpoint',
+    'ocr-pdf',
+    'pdf-converter',
+  ]);
+
+  const OPEN_MOBILE_PICKER_IDS = new Set([
+    'jpg-to-pdf',
+    'word-to-pdf',
+    'excel-to-pdf',
+    'powerpoint-to-pdf',
+    'text-to-pdf',
+    'html-to-pdf',
+    'html-to-image',
+    'odt-to-pdf',
+    'ods-to-pdf',
+    'odp-to-pdf',
+    'rtf-to-pdf',
+    'hwp-to-pdf',
+    'epub-to-pdf',
+    'pages-to-pdf',
+    'csv-to-pdf',
+    'zip-to-pdf',
+  ]);
+
   const isSupportedImageName = (name: string): boolean =>
-    /\.(jpe?g|jfif|png|webp|gif|bmp|avif|svg|ico)$/i.test(name);
+    /\.(jpe?g|jfif|png|webp|gif|bmp|avif|svg|ico|heic|heif)$/i.test(name);
 
   const isSupportedImageForPdf = (file: File): boolean => {
     const t = (file.type || '').toLowerCase();
@@ -1743,11 +1978,18 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       tool.inputType === 'multiple-pdf' ||
       tool.inputType === 'multiple-images' ||
       tool.id === 'compare-pdfs' ||
-      tool.id === 'scan-to-pdf'
+      tool.id === 'scan-to-pdf' ||
+      BATCH_CONVERT_TO_PDF_IDS.has(tool.id) ||
+      BATCH_CONVERT_FROM_PDF_IDS.has(tool.id)
     ) {
       setFiles((prev) => (prev.length === 0 ? selected : prev.concat(selected)));
       if (tool.id === 'merge-pdf') {
         setMergeFileRanges((prev) => [...prev, ...selected.map(() => 'all')]);
+      }
+      if (tool.id === 'jpg-to-pdf') {
+        setImgToPdfRotations((prev) =>
+          prev.length === 0 ? selected.map(() => 0) : prev.concat(selected.map(() => 0))
+        );
       }
       if (fromFolder && tool.id === 'jpg-to-pdf') {
         setImgToPdfSortMode('natural-asc');
@@ -1766,13 +2008,27 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setProcessingState({ status: 'idle', progress: 0, stageMessage: '' });
   };
 
-  // File Input Handler (filters JPG/JPEG/PNG/WebP/BMP/GIF when jpg-to-pdf bypasses Android's 100-file Photo Picker)
+  // File Input Handler (validates non-empty & supported file types across Mobile/Desktop)
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
       const raw = Array.from(e.target.files);
       e.target.value = '';
+      const nonEmpty = raw.filter((f) => f.size > 0);
+      if (nonEmpty.length === 0) {
+        const sampleName = raw[0]?.name || 'file';
+        setProcessingState({
+          status: 'error',
+          progress: 0,
+          stageMessage: '',
+          errorMessage:
+            currentLang === 'hi'
+              ? `चुनी गई फ़ाइल (${sampleName}) खाली (0 KB) या खराब है। कृपया कोई वैध फ़ाइल चुनें।`
+              : `The selected file (${sampleName}) is empty (0 KB) or unreadable. Please choose a valid file.`,
+        });
+        return;
+      }
       if (tool.id === 'jpg-to-pdf') {
-        const imgs = raw.filter(isSupportedImageForPdf);
+        const imgs = nonEmpty.filter(isSupportedImageForPdf);
         if (imgs.length === 0) {
           setProcessingState({
             status: 'error',
@@ -1788,7 +2044,22 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         appendSelectedFilesFast(imgs, false);
         return;
       }
-      appendSelectedFilesFast(raw, false);
+      const acceptCfg = getFileAcceptConfig();
+      const validFiles = nonEmpty.filter((f) => isFileMatchingAccept(f, acceptCfg.accept));
+      if (validFiles.length === 0) {
+        const sampleName = nonEmpty[0]?.name || 'file';
+        setProcessingState({
+          status: 'error',
+          progress: 0,
+          stageMessage: '',
+          errorMessage:
+            currentLang === 'hi'
+              ? `यह फ़ाइल (${sampleName}) इस टूल के लिए समर्थित नहीं है। कृपया सही फॉर्मेट की फ़ाइल चुनें (${acceptCfg.subtitle}).`
+              : `Unsupported file type (${sampleName}) for ${tool.name}. Please select a matching format (${acceptCfg.subtitle}).`,
+        });
+        return;
+      }
+      appendSelectedFilesFast(validFiles, false);
     }
   };
 
@@ -2075,9 +2346,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const rawDropped = Array.from(e.dataTransfer.files);
-      const acceptRule = getFileAcceptConfig().accept;
-      const dropped = rawDropped.filter((f) => isFileMatchingAccept(f, acceptRule));
-      if (dropped.length === 0) {
+      const nonEmptyDropped = rawDropped.filter((f) => f.size > 0);
+      if (nonEmptyDropped.length === 0) {
         const sampleName = rawDropped[0]?.name || 'file';
         setProcessingState({
           status: 'error',
@@ -2085,8 +2355,23 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           stageMessage: '',
           errorMessage:
             currentLang === 'hi'
-              ? `यह फ़ाइल (${sampleName}) इस टूल के लिए समर्थित नहीं है। कृपया सही फॉर्मेट की फ़ाइल चुनें (${getFileAcceptConfig().subtitle}).`
-              : `Unsupported file type (${sampleName}) for ${tool.name}. Please select a matching format (${getFileAcceptConfig().subtitle}).`,
+              ? `ड्रॉप की गई फ़ाइल (${sampleName}) खाली (0 KB) या खराब है। कृपया कोई वैध फ़ाइल चुनें।`
+              : `The dropped file (${sampleName}) is empty (0 KB) or unreadable. Please choose a valid file.`,
+        });
+        return;
+      }
+      const acceptCfg = getFileAcceptConfig();
+      const dropped = nonEmptyDropped.filter((f) => isFileMatchingAccept(f, acceptCfg.accept));
+      if (dropped.length === 0) {
+        const sampleName = nonEmptyDropped[0]?.name || 'file';
+        setProcessingState({
+          status: 'error',
+          progress: 0,
+          stageMessage: '',
+          errorMessage:
+            currentLang === 'hi'
+              ? `यह फ़ाइल (${sampleName}) इस टूल के लिए समर्थित नहीं है। कृपया सही फॉर्मेट की फ़ाइल चुनें (${acceptCfg.subtitle}).`
+              : `Unsupported file type (${sampleName}) for ${tool.name}. Please select a matching format (${acceptCfg.subtitle}).`,
         });
         return;
       }
@@ -2097,6 +2382,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const removeFile = (index: number) => {
     setFiles((prev) => prev.filter((_, i) => i !== index));
     setMergeFileRanges((prev) => prev.filter((_, i) => i !== index));
+    if (tool.id === 'jpg-to-pdf') {
+      setImgToPdfRotations((prev) => prev.filter((_, i) => i !== index));
+    }
   };
 
   const moveFileInList = (fromIdx: number, toIdx: number) => {
@@ -2113,6 +2401,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       padded.splice(toIdx, 0, moved);
       return padded;
     });
+    if (tool.id === 'jpg-to-pdf') {
+      setImgToPdfRotations((prev) => {
+        const padded = files.map((_, i) => prev[i] ?? 0);
+        const [moved] = padded.splice(fromIdx, 1);
+        padded.splice(toIdx, 0, moved);
+        return padded;
+      });
+      setImgToPdfSortMode('as-selected');
+    }
   };
 
   const sortFilesInList = (order: 'asc' | 'desc' | 'reverse') => {
@@ -2185,7 +2482,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         oldStream.getTracks().forEach((track) => track.stop());
       }
       const facing = overrideFacing || scanCameraFacing;
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing } });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        });
+      } catch {
+        // Fallback for desktop/laptop webcams that reject facingMode or resolution constraints
+        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      }
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
@@ -2199,22 +2504,59 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   };
 
   const captureCameraSnapshot = () => {
-    if (!videoRef.current) return;
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return;
     const canvas = document.createElement('canvas');
-    canvas.width = videoRef.current.videoWidth || 1280;
-    canvas.height = videoRef.current.videoHeight || 960;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-    canvas.toBlob((blob) => {
+    const finalizeFile = (blob: Blob | null) => {
+      canvas.width = 0;
+      canvas.height = 0;
       if (blob) {
         const file = new File([blob], `scan_${Date.now()}.jpg`, { type: 'image/jpeg' });
         setFiles((prev) => [...prev, file]);
       }
-    }, 'image/jpeg', 0.92);
+    };
 
-    stopCamera();
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) {
+            finalizeFile(blob);
+          } else {
+            try {
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+              const bin = atob(dataUrl.split(',')[1] || '');
+              const arr = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+              finalizeFile(new Blob([arr], { type: 'image/jpeg' }));
+            } catch {
+              finalizeFile(null);
+            }
+          }
+        },
+        'image/jpeg',
+        0.92
+      );
+    } else {
+      try {
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        const bin = atob(dataUrl.split(',')[1] || '');
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        finalizeFile(new Blob([arr], { type: 'image/jpeg' }));
+      } catch {
+        finalizeFile(null);
+      }
+    }
   };
 
   // Run Process Action
@@ -2225,203 +2567,19 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     const syncStampPadDataUrl =
       hasStampedPad && stampCanvasRef.current ? stampCanvasRef.current.toDataURL('image/png') : undefined;
 
-    // Optional Direct-to-Disk Save Picker (OFF by default — Process First, Download After like iLovePDF/Smallpdf).
-    // Only opens before processing if the user explicitly opts in via the Direct-to-Disk toggle.
-    let pickedDirectFileHandle: FileSystemFileHandle | undefined;
-    const canShowDirectSavePicker =
-      typeof window !== 'undefined' &&
-      window.self === window.top &&
-      typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
-    const shouldPromptDirectSave =
-      (tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') &&
-      files.length === 1 &&
-      (compressByPart || compressUltraScaleDirect) &&
-      canShowDirectSavePicker &&
-      compressDirectDiskSavePref === true;
-
-    if (shouldPromptDirectSave) {
-      const cleanOutName = compressOutputFilename.trim().replace(/\.pdf$/i, '');
-      const baseName = files[0].name.replace(/\.pdf$/i, '');
-      const suggestedName = `${cleanOutName || `compressed_${baseName}`}.pdf`;
-      try {
-        const picker = (window as unknown as {
-          showSaveFilePicker: (opts?: {
-            suggestedName?: string;
-            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-          }) => Promise<FileSystemFileHandle>;
-        }).showSaveFilePicker;
-        pickedDirectFileHandle = await picker({
-          suggestedName,
-          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
-        });
-      } catch (pickerErr) {
-        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
-          return;
-        }
-        pickedDirectFileHandle = undefined;
-      }
-    }
-
-    // Direct-to-Disk / Direct-to-Folder Save Picker for Ultra-Scale Split PDF (Desktop Chrome/Edge):
-    // Must execute BEFORE any `await` so Chrome preserves transient user-gesture activation!
-    let pickedSplitFileHandle: FileSystemFileHandle | undefined;
-    let pickedSplitDirectoryHandle: FileSystemDirectoryHandle | undefined;
-    const canShowDirectDirPicker =
-      typeof window !== 'undefined' &&
-      window.self === window.top &&
-      typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
-    const isSplitSingleFile = splitMode === 'range';
-    const shouldPromptSplitDirect =
-      tool.id === 'split-pdf' &&
-      files.length === 1 &&
-      splitDirectSavePref === true;
-
-    if (shouldPromptSplitDirect && isSplitSingleFile && canShowDirectSavePicker) {
-      const base = files[0].name.replace(/\.pdf$/i, '');
-      const cleanPrefix = (splitFileNamePrefix || 'split').trim() || 'split';
-      const customSplitName = splitOutputFilename.trim().replace(/\.(zip|pdf)$/i, '');
-      const suggestedName = `${customSplitName || `${cleanPrefix}_${base}`}.pdf`;
-      try {
-        const picker = (window as unknown as {
-          showSaveFilePicker: (opts?: {
-            suggestedName?: string;
-            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-          }) => Promise<FileSystemFileHandle>;
-        }).showSaveFilePicker;
-        pickedSplitFileHandle = await picker({
-          suggestedName,
-          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
-        });
-      } catch (pickerErr) {
-        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
-          return;
-        }
-        pickedSplitFileHandle = undefined;
-      }
-    } else if (shouldPromptSplitDirect && !isSplitSingleFile && canShowDirectDirPicker) {
-      try {
-        const dirPicker = (window as unknown as {
-          showDirectoryPicker: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
-        }).showDirectoryPicker;
-        pickedSplitDirectoryHandle = await dirPicker({ mode: 'readwrite' });
-      } catch (pickerErr) {
-        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
-          return;
-        }
-        pickedSplitDirectoryHandle = undefined;
-      }
-    }
-
-    // Direct-to-Disk Save Picker for Ultra-Scale Merge PDF (Desktop Chrome/Edge, 0 MB OPFS quota for 10 GB+!):
-    let pickedMergeFileHandle: FileSystemFileHandle | undefined;
-    const totalMergeInputBytes = tool.id === 'merge-pdf' ? files.reduce((acc, f) => acc + f.size, 0) : 0;
-    const mergeSupportsUltraDirect =
-      mergeMode !== 'interleave' &&
-      mergePageSizeMode === 'original' &&
-      !mergeAddDividerPages &&
-      !mergeAddPageNumbers &&
-      !mergeAddTocPage;
-    const shouldPromptMergeDirect =
-      tool.id === 'merge-pdf' &&
-      files.length >= 2 &&
-      mergeSupportsUltraDirect &&
-      canShowDirectSavePicker &&
-      mergeDirectSavePref === true;
-
-    if (shouldPromptMergeDirect) {
-      const suggestedMergeName =
-        (mergeOutputFilename.trim() || 'merged_documents').replace(/\.pdf$/i, '') + '.pdf';
-      try {
-        const picker = (window as unknown as {
-          showSaveFilePicker: (opts?: {
-            suggestedName?: string;
-            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-          }) => Promise<FileSystemFileHandle>;
-        }).showSaveFilePicker;
-        pickedMergeFileHandle = await picker({
-          suggestedName: suggestedMergeName,
-          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
-        });
-      } catch (pickerErr) {
-        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
-          return;
-        }
-        pickedMergeFileHandle = undefined;
-      }
-    }
-
-    // Direct-to-Disk Save Picker for Ultra-Scale JPG to PDF (40,000+ images & 10 GB+ with 0 MB OPFS quota!):
-    let pickedImgToPdfFileHandle: FileSystemFileHandle | undefined;
+    // Clean iLovePDF-style Browser Download workflow (Process First, Instant Browser Download After — never opens pre-process OS Save-As dialogs).
+    const pickedDirectFileHandle = undefined as FileSystemFileHandle | undefined;
+    const pickedSplitFileHandle = undefined as FileSystemFileHandle | undefined;
+    const pickedSplitDirectoryHandle = undefined as FileSystemDirectoryHandle | undefined;
+    const pickedMergeFileHandle = undefined as FileSystemFileHandle | undefined;
+    const pickedImgToPdfFileHandle = undefined as FileSystemFileHandle | undefined;
+    const pickedWordFileHandle = undefined as FileSystemFileHandle | undefined;
+    const pickedPdfToImgFileHandle = undefined as FileSystemFileHandle | undefined;
+    const pickedOcrFileHandle = undefined as FileSystemFileHandle | undefined;
     const totalImgInputBytes =
       tool.id === 'jpg-to-pdf' || tool.id === 'scan-to-pdf'
         ? files.reduce((acc, f) => acc + f.size, 0)
         : 0;
-    const shouldPromptImgToPdfDirect =
-      tool.id === 'jpg-to-pdf' &&
-      files.length > 0 &&
-      canShowDirectSavePicker &&
-      imgToPdfDirectSavePref === true;
-
-    if (shouldPromptImgToPdfDirect) {
-      const suggestedImgPdfName =
-        (imgToPdfOutputFilename.trim() || 'images_document').replace(/\.pdf$/i, '') + '.pdf';
-      try {
-        const picker = (window as unknown as {
-          showSaveFilePicker: (opts?: {
-            suggestedName?: string;
-            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-          }) => Promise<FileSystemFileHandle>;
-        }).showSaveFilePicker;
-        pickedImgToPdfFileHandle = await picker({
-          suggestedName: suggestedImgPdfName,
-          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
-        });
-      } catch (pickerErr) {
-        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
-          return;
-        }
-        pickedImgToPdfFileHandle = undefined;
-      }
-    }
-
-    // Direct-to-Disk Save Picker for Ultra-Scale Turbo PDF to Word (10 GB+ Ready, 0 MB OPFS quota!):
-    let pickedWordFileHandle: FileSystemFileHandle | undefined;
-    const pdfToWordSizeBytes = tool.id === 'pdf-to-word' && files[0] ? files[0].size : 0;
-    const shouldPromptWordDirect =
-      tool.id === 'pdf-to-word' &&
-      files.length > 0 &&
-      canShowDirectSavePicker &&
-      wordDirectSavePref === true;
-
-    if (shouldPromptWordDirect) {
-      const wordBase = files[0].name.replace(/\.[^/.]+$/, '');
-      const expectsZip = wordOutputFormat === 'docx' && wordSplitMode !== 'single';
-      const ext = expectsZip ? 'zip' : wordOutputFormat;
-      const acceptMap: Record<string, string[]> = expectsZip
-        ? { 'application/zip': ['.zip'] }
-        : wordOutputFormat === 'docx'
-          ? { 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'] }
-          : wordOutputFormat === 'rtf'
-            ? { 'application/rtf': ['.rtf'] }
-            : { 'application/msword': ['.doc'] };
-      try {
-        const picker = (window as unknown as {
-          showSaveFilePicker: (opts?: {
-            suggestedName?: string;
-            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-          }) => Promise<FileSystemFileHandle>;
-        }).showSaveFilePicker;
-        pickedWordFileHandle = await picker({
-          suggestedName: expectsZip ? `${wordBase}_word_parts.zip` : `${wordBase}.${ext}`,
-          types: [{ description: expectsZip ? 'Word Parts Archive (ZIP)' : `Word Document (.${ext.toUpperCase()})`, accept: acceptMap }],
-        });
-      } catch (pickerErr) {
-        if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
-          return;
-        }
-        pickedWordFileHandle = undefined;
-      }
-    }
 
     // Immediately free any previous large output Blob from browser memory before starting a new job
     if (processingState.resultUrl?.startsWith('blob:')) {
@@ -2435,11 +2593,25 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       }
     }
 
+    setRemoveBgFallbackUsed(false);
     setProcessingState({
       status: 'processing',
       progress: 12,
       stageMessage: 'Preparing files and allocating browser memory...',
     });
+
+    // Keep device screen awake during long conversions on mobile/tablet/desktop
+    let wakeLockSentinel: { release: () => Promise<void> } | null = null;
+    try {
+      const nav = navigator as unknown as {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+      };
+      if (nav?.wakeLock && typeof nav.wakeLock.request === 'function') {
+        wakeLockSentinel = await nav.wakeLock.request('screen');
+      }
+    } catch {
+      // Wake Lock not supported or denied (e.g. iframe / background tab)
+    }
 
     try {
       // Clear stale OPFS temp outputs from earlier completed runs BEFORE starting a new job
@@ -2506,6 +2678,130 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const cleanOrig = origName.replace(/\.[^/.]+$/, '');
         return `${cleanCustom || `${prefix}_${cleanOrig}`}.${ext}`;
       };
+      let batchCancelledFlag = false;
+      const checkBatchCancelled = () => {
+        if (batchCancelledFlag) throw new Error(PROCESSING_CANCELLED_TOKEN);
+      };
+      const unregisterBatchCancel = registerCancelableTask(() => {
+        batchCancelledFlag = true;
+      });
+
+      const packageBatchOutputsToZip = async (
+        items: Array<{ blob: Blob; fileName: string }>,
+        fallbackZipBase: string,
+        customOutBase?: string
+      ): Promise<{ blob: Blob; fileName: string }> => {
+        checkBatchCancelled();
+        setProcessingState((prev) => ({
+          ...prev,
+          progress: Math.max(prev.progress, 94),
+          stageMessage: `Packaging ${items.length} converted files into ZIP archive...`,
+        }));
+        const expectedBytes = items.reduce((acc, it) => acc + it.blob.size, 0);
+        const { OpfsStreamingZipBuilder } = await import(
+          '../utilities/processors/heavyEngines/opfsDiskStreamWriter'
+        );
+        const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: Math.max(1024 * 1024, expectedBytes) });
+        const used = new Set<string>();
+        try {
+          for (const item of items) {
+            checkBatchCancelled();
+            const safeName = buildUniqueZipEntryName(item.fileName, used);
+            await zipBuilder.addFile(safeName, item.blob);
+          }
+          const zipBlob = await zipBuilder.finish('application/zip');
+          const cleanCustom = (customOutBase || '').trim().replace(/\.zip$/i, '');
+          return {
+            blob: zipBlob,
+            fileName: `${cleanCustom || fallbackZipBase}.zip`,
+          };
+        } catch (err) {
+          await zipBuilder.abort().catch(() => {});
+          throw err;
+        }
+      };
+
+      const sanitizeHtmlPreviewText = (rawHtml: string): string => {
+        const stripped = rawHtml.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[embedded-page-image]');
+        if (stripped.length <= 60_000) return stripped;
+        return `${stripped.slice(0, 60_000)}\n\n<!-- Preview truncated at 60 KB for smooth performance. Download the .HTML file for the complete page with all embedded visuals. -->`;
+      };
+
+      try {
+      const finalizeBatchConvertedPdfs = async (
+        converted: Array<{ blob: Blob; baseName: string }>,
+        customOutBase: string,
+        mode: 'combine' | 'zip'
+      ): Promise<{ blob: Blob; fileName: string; isZip: boolean }> => {
+        checkBatchCancelled();
+        const cleanCustom = customOutBase.trim().replace(/\.(pdf|zip)$/i, '');
+        if (converted.length === 1) {
+          return {
+            blob: converted[0].blob,
+            fileName: `${cleanCustom || converted[0].baseName}.pdf`,
+            isZip: false,
+          };
+        }
+        if (mode === 'zip') {
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, 92),
+            stageMessage: `Packaging ${converted.length} converted PDFs into ZIP archive...`,
+          }));
+          const expectedBytes = converted.reduce((acc, it) => acc + it.blob.size, 0);
+          const { OpfsStreamingZipBuilder, disposeOpfsBlobNow } = await import(
+            '../utilities/processors/heavyEngines/opfsDiskStreamWriter'
+          );
+          const zipBuilder = new OpfsStreamingZipBuilder({
+            expectedBytes: Math.max(1024 * 1024, expectedBytes),
+          });
+          const used = new Set<string>();
+          try {
+            for (const item of converted) {
+              checkBatchCancelled();
+              let candidate = `${item.baseName}.pdf`;
+              let suffix = 2;
+              while (used.has(candidate.toLowerCase())) {
+                candidate = `${item.baseName}_${suffix++}.pdf`;
+              }
+              used.add(candidate.toLowerCase());
+              await zipBuilder.addFile(candidate, item.blob);
+              await disposeOpfsBlobNow(item.blob);
+            }
+            const zipBlob = await zipBuilder.finish('application/zip');
+            return {
+              blob: zipBlob,
+              fileName: `${cleanCustom || `${converted[0].baseName}_converted_pdfs`}.zip`,
+              isZip: true,
+            };
+          } catch (zipErr) {
+            await zipBuilder.abort().catch(() => {});
+            throw zipErr;
+          }
+        }
+        setProcessingState((prev) => ({
+          ...prev,
+          progress: Math.max(prev.progress, 90),
+          stageMessage: `Combining ${converted.length} converted PDFs into one document...`,
+        }));
+        const entries = converted.map((item, idx) => ({
+          file: new File([item.blob], `${item.baseName || `doc_${idx + 1}`}.pdf`, { type: 'application/pdf' }),
+          pageRange: 'all',
+        }));
+        const merged = await mergePdfAdvanced(entries, {
+          onProgress: (pct, msg) =>
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: Math.max(prev.progress, Math.min(99, 90 + Math.round(pct * 0.09))),
+              stageMessage: msg,
+            })),
+        });
+        return {
+          blob: merged.blob ?? uint8ArrayToBlob(merged.bytes),
+          fileName: `${cleanCustom || `${converted[0].baseName}_combined`}.pdf`,
+          isZip: false,
+        };
+      };
 
       // 1. Image Compressor / Compress Image (Single with Live Preview + Multi-Image Batch ZIP)
       if (tool.id === 'image-compressor') {
@@ -2518,7 +2814,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
           if (compressionMode === 'target-size') {
             const parsedKb = parseInt(targetSizeInput, 10);
-            const safeTargetKb = Math.max(10, Number.isFinite(parsedKb) ? parsedKb : targetSizeKb);
+            const safeTargetKb = Math.max(4, Number.isFinite(parsedKb) ? parsedKb : targetSizeKb);
             setTargetSizeKb(safeTargetKb);
             setTargetSizeInput(String(safeTargetKb));
             setProcessingState((prev) => ({
@@ -2530,7 +2826,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             const result = await compressImageToTargetSize(originalFile, safeTargetKb, imageFormat, maxDim, imgMatteColor, {
               sharpenBoost: imgSharpenBoost,
               clarityPriority: imgClarityPriority,
-              autoSharpFormat: true,
+              autoSharpFormat: imageFormat !== 'image/jpeg',
               contentProfile: imgContentProfile,
               strictSafetyMargin: true,
             });
@@ -2557,6 +2853,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const result = await compressImageFile(originalFile, quality, imageFormat, maxDim, imgMatteColor, {
             sharpenBoost: imgSharpenBoost,
             contentProfile: imgContentProfile,
+            signatureClean: imgContentProfile === 'document',
           });
           const url = createTrackedBlobUrl(result.blob);
           const ext = fmtExt(imageFormat);
@@ -2581,7 +2878,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         let totalOriginalSize = 0;
 
         const parsedKb = parseInt(targetSizeInput, 10);
-        const safeTargetKb = Math.max(10, Number.isFinite(parsedKb) ? parsedKb : targetSizeKb);
+        const safeTargetKb = Math.max(4, Number.isFinite(parsedKb) ? parsedKb : targetSizeKb);
         if (compressionMode === 'target-size') {
           setTargetSizeKb(safeTargetKb);
           setTargetSizeInput(String(safeTargetKb));
@@ -2592,7 +2889,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             const res = await compressImageToTargetSize(orig, safeTargetKb, imageFormat, maxDim, imgMatteColor, {
               sharpenBoost: imgSharpenBoost,
               clarityPriority: imgClarityPriority,
-              autoSharpFormat: true,
+              autoSharpFormat: imageFormat !== 'image/jpeg',
               contentProfile: imgContentProfile,
               strictSafetyMargin: true,
             });
@@ -2603,6 +2900,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const res = await compressImageFile(orig, quality, imageFormat, maxDim, imgMatteColor, {
             sharpenBoost: imgSharpenBoost,
             contentProfile: imgContentProfile,
+            signatureClean: imgContentProfile === 'document',
           });
           const ext = fmtExt(imageFormat);
           const entryName = buildUniqueZipEntryName(buildOutImgName('compressed', orig.name, ext), usedZipNames);
@@ -2615,6 +2913,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: batchInputBytes });
           try {
             for (let i = 0; i < files.length; i++) {
+              checkBatchCancelled();
               const orig = files[i];
               totalOriginalSize += orig.size;
               const pct = Math.max(5, Math.round((i / files.length) * 88));
@@ -2624,7 +2923,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 stageMessage: `[${i + 1}/${files.length}] Compressing ${orig.name}...`,
               }));
               await new Promise((r) => setTimeout(r, 0));
+              checkBatchCancelled();
               const { entryName, blob } = await compressSingleBatchImage(orig);
+              checkBatchCancelled();
               await zipBuilder.addFile(entryName, blob);
             }
             setProcessingState((prev) => ({
@@ -2641,6 +2942,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const { default: JSZip } = await import('jszip');
           const zip = new JSZip();
           for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
             const orig = files[i];
             totalOriginalSize += orig.size;
             const pct = Math.max(5, Math.round((i / files.length) * 88));
@@ -2650,7 +2952,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               stageMessage: `[${i + 1}/${files.length}] Compressing ${orig.name}...`,
             }));
             await new Promise((r) => setTimeout(r, 0));
+            checkBatchCancelled();
             const { entryName, blob } = await compressSingleBatchImage(orig);
+            checkBatchCancelled();
             zip.file(entryName, blob);
           }
           setProcessingState((prev) => ({
@@ -2674,51 +2978,230 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 2. Resize Image
+      // 2. Resize Image (Single with Live Preview + Multi-Image Batch ZIP)
       if (tool.id === 'resize-image') {
-        if (files.length === 0) throw new Error('Please select an image file.');
-        setProcessingState((prev) => ({ ...prev, progress: 60, stageMessage: 'Scaling image pixels...' }));
-        const result = await resizeImageFile(files[0], imageResizeWidth, imageResizeHeight, imageFormat, imgExportQuality, {
-          fitMode: imageResizeFitMode,
-          bgColor: imageResizeBgColor,
-          smoothing: imageResizeSmoothing,
-        });
-        const url = createTrackedBlobUrl(result.blob);
+        if (files.length === 0) throw new Error('Please select at least one image file.');
         const ext = fmtExt(imageFormat);
 
+        if (files.length === 1) {
+          setProcessingState((prev) => ({ ...prev, progress: 60, stageMessage: 'Scaling image pixels...' }));
+          const result = await resizeImageFile(files[0], imageResizeWidth, imageResizeHeight, imageFormat, imgExportQuality, {
+            fitMode: imageResizeFitMode,
+            bgColor: imageResizeBgColor,
+            smoothing: imageResizeSmoothing,
+          });
+          const url = createTrackedBlobUrl(result.blob);
+
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Resized to ${result.width}×${result.height}px (${imageResizeFitMode} mode)!`,
+            resultUrl: url,
+            resultFileName: buildOutImgName(`resized_${result.width}x${result.height}`, files[0].name, ext),
+            originalSize: files[0].size,
+            resultSize: result.blob.size,
+            previewUrl: url,
+          });
+          return;
+        }
+
+        const batchInputBytes = files.reduce((acc, f) => acc + f.size, 0);
+        const useStreamingZip = batchInputBytes >= 15 * 1024 * 1024 || files.length >= 12;
+        const usedZipNames = new Set<string>();
+        let totalOriginalSize = 0;
+
+        const resizeSingleBatchImage = async (orig: File): Promise<{ entryName: string; blob: Blob }> => {
+          const res = await resizeImageFile(orig, imageResizeWidth, imageResizeHeight, imageFormat, imgExportQuality, {
+            fitMode: imageResizeFitMode,
+            bgColor: imageResizeBgColor,
+            smoothing: imageResizeSmoothing,
+          });
+          const entryName = buildUniqueZipEntryName(
+            buildOutImgName(`resized_${res.width}x${res.height}`, orig.name, ext),
+            usedZipNames
+          );
+          return { entryName, blob: res.blob };
+        };
+
+        let zipBlob: Blob;
+        if (useStreamingZip) {
+          const { OpfsStreamingZipBuilder } = await import('../utilities/processors/heavyEngines/opfsDiskStreamWriter');
+          const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: batchInputBytes });
+          try {
+            for (let i = 0; i < files.length; i++) {
+              checkBatchCancelled();
+              const orig = files[i];
+              totalOriginalSize += orig.size;
+              const pct = Math.max(5, Math.round((i / files.length) * 88));
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: pct,
+                stageMessage: `[${i + 1}/${files.length}] Resizing ${orig.name}...`,
+              }));
+              await new Promise((r) => setTimeout(r, 0));
+              checkBatchCancelled();
+              const { entryName, blob } = await resizeSingleBatchImage(orig);
+              checkBatchCancelled();
+              await zipBuilder.addFile(entryName, blob);
+            }
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: 94,
+              stageMessage: `Finalizing ${files.length} resized images ZIP archive...`,
+            }));
+            zipBlob = await zipBuilder.finish('application/zip');
+          } catch (err) {
+            await zipBuilder.abort().catch(() => {});
+            throw err;
+          }
+        } else {
+          const { default: JSZip } = await import('jszip');
+          const zip = new JSZip();
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const orig = files[i];
+            totalOriginalSize += orig.size;
+            const pct = Math.max(5, Math.round((i / files.length) * 88));
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: pct,
+              stageMessage: `[${i + 1}/${files.length}] Resizing ${orig.name}...`,
+            }));
+            await new Promise((r) => setTimeout(r, 0));
+            checkBatchCancelled();
+            const { entryName, blob } = await resizeSingleBatchImage(orig);
+            checkBatchCancelled();
+            zip.file(entryName, blob);
+          }
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: 94,
+            stageMessage: `Packaging ${files.length} resized images into ZIP archive...`,
+          }));
+          zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+        }
+
+        const url = createTrackedBlobUrl(zipBlob);
+        const customBase = imageOutputFilename.trim().replace(/\.zip$/i, '');
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: `Resized to ${result.width}×${result.height}px (${imageResizeFitMode} mode)!`,
+          stageMessage: `Resized ${files.length} images (${imageResizeWidth}×${imageResizeHeight}px, ${imageResizeFitMode}) into a single ZIP archive!`,
           resultUrl: url,
-          resultFileName: buildOutImgName(`resized_${result.width}x${result.height}`, files[0].name, ext),
-          originalSize: files[0].size,
-          resultSize: result.blob.size,
-          previewUrl: url,
+          resultFileName: `${customBase || `resized_images_${files.length}_files`}.zip`,
+          originalSize: totalOriginalSize,
+          resultSize: zipBlob.size,
         });
         return;
       }
 
-      // 3. Convert Image
+      // 3. Convert Image (Single with Live Preview + Multi-Image Batch ZIP)
       if (tool.id === 'convert-image') {
-        if (files.length === 0) throw new Error('Please select an image file.');
+        if (files.length === 0) throw new Error('Please select at least one image file.');
         const ext = fmtExt(imageFormat);
-        setProcessingState((prev) => ({ ...prev, progress: 60, stageMessage: `Converting image to ${ext.toUpperCase()}...` }));
         const maxDim = imgMaxDimension > 0 ? imgMaxDimension : undefined;
-        const result = await compressImageFile(files[0], imgExportQuality, imageFormat, maxDim, imgMatteColor, {
-          sharpenBoost: imgSharpenBoost,
-        });
-        const url = createTrackedBlobUrl(result.blob);
 
+        if (files.length === 1) {
+          setProcessingState((prev) => ({ ...prev, progress: 60, stageMessage: `Converting image to ${ext.toUpperCase()}...` }));
+          const result = await compressImageFile(files[0], imgExportQuality, imageFormat, maxDim, imgMatteColor, {
+            sharpenBoost: imgSharpenBoost,
+          });
+          const url = createTrackedBlobUrl(result.blob);
+
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Converted to ${ext.toUpperCase()} (${result.width}×${result.height}px)!`,
+            resultUrl: url,
+            resultFileName: buildOutImgName('converted', files[0].name, ext),
+            originalSize: files[0].size,
+            resultSize: result.blob.size,
+            previewUrl: url,
+          });
+          return;
+        }
+
+        const batchInputBytes = files.reduce((acc, f) => acc + f.size, 0);
+        const useStreamingZip = batchInputBytes >= 15 * 1024 * 1024 || files.length >= 12;
+        const usedZipNames = new Set<string>();
+        let totalOriginalSize = 0;
+
+        const convertSingleBatchImage = async (orig: File): Promise<{ entryName: string; blob: Blob }> => {
+          const res = await compressImageFile(orig, imgExportQuality, imageFormat, maxDim, imgMatteColor, {
+            sharpenBoost: imgSharpenBoost,
+          });
+          const entryName = buildUniqueZipEntryName(buildOutImgName('converted', orig.name, ext), usedZipNames);
+          return { entryName, blob: res.blob };
+        };
+
+        let zipBlob: Blob;
+        if (useStreamingZip) {
+          const { OpfsStreamingZipBuilder } = await import('../utilities/processors/heavyEngines/opfsDiskStreamWriter');
+          const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: batchInputBytes });
+          try {
+            for (let i = 0; i < files.length; i++) {
+              checkBatchCancelled();
+              const orig = files[i];
+              totalOriginalSize += orig.size;
+              const pct = Math.max(5, Math.round((i / files.length) * 88));
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: pct,
+                stageMessage: `[${i + 1}/${files.length}] Converting ${orig.name} to ${ext.toUpperCase()}...`,
+              }));
+              await new Promise((r) => setTimeout(r, 0));
+              checkBatchCancelled();
+              const { entryName, blob } = await convertSingleBatchImage(orig);
+              checkBatchCancelled();
+              await zipBuilder.addFile(entryName, blob);
+            }
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: 94,
+              stageMessage: `Finalizing ${files.length} converted ${ext.toUpperCase()} images ZIP archive...`,
+            }));
+            zipBlob = await zipBuilder.finish('application/zip');
+          } catch (err) {
+            await zipBuilder.abort().catch(() => {});
+            throw err;
+          }
+        } else {
+          const { default: JSZip } = await import('jszip');
+          const zip = new JSZip();
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const orig = files[i];
+            totalOriginalSize += orig.size;
+            const pct = Math.max(5, Math.round((i / files.length) * 88));
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: pct,
+              stageMessage: `[${i + 1}/${files.length}] Converting ${orig.name} to ${ext.toUpperCase()}...`,
+            }));
+            await new Promise((r) => setTimeout(r, 0));
+            checkBatchCancelled();
+            const { entryName, blob } = await convertSingleBatchImage(orig);
+            checkBatchCancelled();
+            zip.file(entryName, blob);
+          }
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: 94,
+            stageMessage: `Packaging ${files.length} converted ${ext.toUpperCase()} images into ZIP archive...`,
+          }));
+          zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+        }
+
+        const url = createTrackedBlobUrl(zipBlob);
+        const customBase = imageOutputFilename.trim().replace(/\.zip$/i, '');
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: `Converted to ${ext.toUpperCase()} (${result.width}×${result.height}px)!`,
+          stageMessage: `Converted ${files.length} images to ${ext.toUpperCase()} in a single ZIP archive!`,
           resultUrl: url,
-          resultFileName: buildOutImgName('converted', files[0].name, ext),
-          originalSize: files[0].size,
-          resultSize: result.blob.size,
-          previewUrl: url,
+          resultFileName: `${customBase || `converted_${ext}_${files.length}_files`}.zip`,
+          originalSize: totalOriginalSize,
+          resultSize: zipBlob.size,
         });
         return;
       }
@@ -2859,10 +3342,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
           const blob = res.blob || uint8ArrayToBlob(res.bytes);
           const url = createTrackedBlobUrl(blob);
-          // Zero-Preview Guard: skip heavy PDF.js thumbnail decode for direct-saved or >= 100 MB giant outputs
+          // Zero-Preview Guard: skip heavy PDF.js thumbnail decode for direct-saved or >= 35 MB outputs
           const skipHeavyPreview =
-            Boolean(res.savedDirectlyToDisk) ||
-            ((compressByPart || compressUltraScaleDirect) && blob.size >= 100 * 1024 * 1024);
+            Boolean(res.savedDirectlyToDisk) || blob.size >= 35 * 1024 * 1024;
           const previewUrl = skipHeavyPreview ? undefined : await generatePdfThumbnailPreview(blob);
           const cleanOutName = compressOutputFilename.trim().replace(/\.pdf$/i, '');
           const baseName = files[0].name.replace(/\.pdf$/i, '');
@@ -2916,6 +3398,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: batchInputBytes });
           try {
             for (let i = 0; i < files.length; i++) {
+              checkBatchCancelled();
               const f = files[i];
               totalOriginalSize += f.size;
               await new Promise((r) => setTimeout(r, 0));
@@ -2944,6 +3427,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   }));
                 },
               });
+              checkBatchCancelled();
               totalPagesProcessed += res.processedPages;
               const entryBlob = res.blob || uint8ArrayToBlob(res.bytes);
               await zipBuilder.addFile(buildUniqueZipEntryName(`compressed_${f.name}`, usedZipNames), entryBlob);
@@ -2963,6 +3447,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const { default: JSZip } = await import('jszip');
           const zip = new JSZip();
           for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
             const f = files[i];
             totalOriginalSize += f.size;
             await new Promise((r) => setTimeout(r, 0));
@@ -3092,15 +3577,89 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           ? `${removeOutputFilename.trim().replace(/\.pdf$/i, '')}.pdf`
           : `cleaned_${files[0].name}`;
 
-        if (files[0].size >= 35 * 1024 * 1024) {
-          const [{ getOrIndexDiskDocument, rebuildPagesDiskSlicedEngine }, { parseOrderedPagesInput }] = await Promise.all([
+        const knownRemovePageCount = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 35 * 1024 * 1024 || knownRemovePageCount >= 400) {
+          const [
+            { countPdfPagesUltraFast },
+            { countPdfPagesDiskSliced },
+            { runFastOrganizePdfEngine },
+            { parseOrderedPagesInput },
+          ] = await Promise.all([
+            import('../utilities/processors/heavyEngines/ultraScaleSplitEngine'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
+            import('../utilities/processors/heavyEngines/organizePdfFastEngine'),
             import('../utilities/processors/heavyEngines/pdfHeavyShared'),
           ]);
-          const doc = await getOrIndexDiskDocument(files[0], (pct, msg) =>
-            setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, Math.min(25, pct)), stageMessage: msg }))
-          );
-          const total = doc.pages.length;
+          checkBatchCancelled();
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: 10,
+            stageMessage: removeMode === 'blank' ? 'Scanning pages for blank sheets...' : 'Counting PDF pages...',
+          }));
+          let total = await countPdfPagesUltraFast(files[0]).catch(() => 0);
+          if (total <= 0) total = await countPdfPagesDiskSliced(files[0]).catch(() => 0);
+          if (total <= 0) throw new Error('Could not determine page count for this PDF.');
+          checkBatchCancelled();
+
+          // Ultra-Scale >250k pages O(tokens) compact path for custom/keep-only (0 million-element RAM spike!)
+          if (total > 250_000 && (removeMode === 'custom' || removeMode === 'keep-only')) {
+            const raw = (pagesToRemoveInput || '').trim();
+            if (!raw) {
+              throw new Error(
+                removeMode === 'keep-only'
+                  ? 'Enter the page numbers or ranges you want to keep.'
+                  : 'Enter page numbers or ranges to delete (e.g. 2, 4-5).'
+              );
+            }
+            const parsedIntervals = parseRangeIntervalsFast(raw, total);
+            if (parsedIntervals.length === 0) {
+              throw new Error(`No valid page numbers found (PDF has ${total.toLocaleString()} page${total > 1 ? 's' : ''}).`);
+            }
+            let keepIntervals: Array<[number, number]>;
+            let removedCount = 0;
+            let remainingCount = 0;
+            if (removeMode === 'keep-only') {
+              keepIntervals = parsedIntervals;
+              for (const [lo, hi] of keepIntervals) remainingCount += hi - lo + 1;
+              removedCount = total - remainingCount;
+            } else {
+              keepIntervals = [];
+              let cursor = 1;
+              for (const [lo, hi] of parsedIntervals) {
+                if (cursor < lo) keepIntervals.push([cursor, lo - 1]);
+                removedCount += hi - lo + 1;
+                cursor = hi + 1;
+              }
+              if (cursor <= total) keepIntervals.push([cursor, total]);
+              remainingCount = total - removedCount;
+            }
+            if (remainingCount <= 0 || keepIntervals.length === 0) {
+              throw new Error('Cannot remove all pages — at least 1 page must remain.');
+            }
+            const compactKeepStr = formatIntervalsCompact(keepIntervals);
+            const blob = await runFastOrganizePdfEngine(files[0], [], {
+              compactMode: 'custom',
+              customOrderInput: compactKeepStr,
+              onProgress: (pct, msg) =>
+                setProcessingState((prev) => ({
+                  ...prev,
+                  progress: Math.max(prev.progress, Math.min(98, pct)),
+                  stageMessage: msg,
+                })),
+            });
+            const url = createTrackedBlobUrl(blob);
+            setProcessingState({
+              status: 'success',
+              progress: 100,
+              stageMessage: `Removed ${removedCount.toLocaleString()} page${removedCount === 1 ? '' : 's'} • ${remainingCount.toLocaleString()} page${remainingCount === 1 ? '' : 's'} remaining!`,
+              resultUrl: url,
+              resultFileName: customName,
+              originalSize: files[0].size,
+              resultSize: blob.size,
+            });
+            return;
+          }
+
           const allPages = Array.from({ length: total }, (_, i) => i + 1);
           let toRemoveSet: Set<number>;
           if (removeMode === 'odd') {
@@ -3121,7 +3680,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             if (!raw) throw new Error('Enter the page numbers or ranges you want to keep.');
             const keepList = parseOrderedPagesInput(raw, total);
             if (keepList.length === 0) {
-              throw new Error(`No valid page numbers found (PDF has ${total} page${total > 1 ? 's' : ''}).`);
+              throw new Error(`No valid page numbers found (PDF has ${total.toLocaleString()} page${total > 1 ? 's' : ''}).`);
             }
             const keepSet = new Set(keepList);
             toRemoveSet = new Set(allPages.filter((p) => !keepSet.has(p)));
@@ -3130,23 +3689,31 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             if (!raw) throw new Error('Enter page numbers or ranges to delete (e.g. 2, 4-5).');
             const removeList = parseOrderedPagesInput(raw, total);
             if (removeList.length === 0) {
-              throw new Error(`No valid page numbers found (PDF has ${total} page${total > 1 ? 's' : ''}).`);
+              throw new Error(`No valid page numbers found (PDF has ${total.toLocaleString()} page${total > 1 ? 's' : ''}).`);
             }
             toRemoveSet = new Set(removeList);
           }
+          checkBatchCancelled();
+
           const remainingPages = allPages.filter((p) => !toRemoveSet.has(p));
           if (remainingPages.length === 0) {
             throw new Error('Cannot remove all pages — at least 1 page must remain.');
           }
-          const blob = await rebuildPagesDiskSlicedEngine(files[0], remainingPages, (pct, msg) =>
-            setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, Math.min(98, 55 + Math.round(pct * 0.43))), stageMessage: msg }))
-          );
+          const diskPlan = remainingPages.map((p) => ({ sourcePage: p as number | 'blank', rotation: 0 }));
+          const blob = await runFastOrganizePdfEngine(files[0], diskPlan, {
+            onProgress: (pct, msg) =>
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(98, removeMode === 'blank' ? 58 + Math.round(pct * 0.4) : pct)),
+                stageMessage: msg,
+              })),
+          });
           const url = createTrackedBlobUrl(blob);
           const removedList = Array.from(toRemoveSet).sort((a, b) => a - b);
           setProcessingState({
             status: 'success',
             progress: 100,
-            stageMessage: `Removed ${removedList.length} page${removedList.length > 1 ? 's' : ''} (${removedList.slice(0, 8).join(', ')}${removedList.length > 8 ? '...' : ''}) • ${remainingPages.length} page${remainingPages.length > 1 ? 's' : ''} remaining!`,
+            stageMessage: `Removed ${removedList.length.toLocaleString()} page${removedList.length > 1 ? 's' : ''} (${removedList.slice(0, 8).join(', ')}${removedList.length > 8 ? '...' : ''}) • ${remainingPages.length.toLocaleString()} page${remainingPages.length > 1 ? 's' : ''} remaining!`,
             resultUrl: url,
             resultFileName: customName,
             originalSize: files[0].size,
@@ -3186,65 +3753,84 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 9. Organize PDF (Visual Page Manager: Reorder, Per-Page Rotate, Duplicate, Insert Blank, Delete)
       if (tool.id === 'organize-pdf') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
-        setProcessingState((prev) => ({ ...prev, progress: 20, stageMessage: 'Applying page order, rotations & layout...' }));
+        setProcessingState((prev) => ({ ...prev, progress: 6, stageMessage: 'Applying page order, rotations & layout...' }));
 
         const customName = organizeOutputFilename.trim()
           ? `${organizeOutputFilename.trim().replace(/\.pdf$/i, '')}.pdf`
           : `organized_${files[0].name}`;
 
-        if (files[0].size >= 35 * 1024 * 1024) {
-          const [{ getOrIndexDiskDocument }, { organizePdfDiskSlicedEngine }] = await Promise.all([
-            import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
-            import('../utilities/processors/heavyEngines/diskSlicePdfPageTools'),
-          ]);
-          const doc = await getOrIndexDiskDocument(files[0], (pct, msg) =>
-            setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, Math.min(25, pct)), stageMessage: msg }))
-          );
-          const totalPagesDetected = doc.pages.length;
-          let diskPlan: Array<{ sourcePage: number | 'blank'; rotation: number }> = organizePlan.map((it) => ({
-            sourcePage: it.sourcePage,
-            rotation: it.rotation || 0,
-          }));
-
-          if (diskPlan.length === 0) {
-            if (reorderOrder === 'reverse') {
-              diskPlan = Array.from({ length: totalPagesDetected }, (_, i) => ({
-                sourcePage: totalPagesDetected - i,
-                rotation: 0,
-              }));
-            } else {
-              const parsedSteps: Array<{ sourcePage: number | 'blank'; rotation: number }> = [];
-              customOrderInput.split(',').forEach((rawTok) => {
-                const tok = rawTok.trim();
-                if (!tok) return;
-                if (tok.toUpperCase() === 'B') {
-                  parsedSteps.push({ sourcePage: 'blank', rotation: 0 });
-                } else if (tok.includes('-')) {
-                  const [aRaw, bRaw] = tok.split('-');
-                  const a = parseInt(aRaw.trim(), 10);
-                  const b = parseInt(bRaw.trim(), 10);
-                  if (Number.isFinite(a) && Number.isFinite(b) && a >= 1 && b >= 1) {
-                    const step = a <= b ? 1 : -1;
-                    for (let p = a; step > 0 ? p <= b : p >= b; p += step) {
-                      if (p <= totalPagesDetected) parsedSteps.push({ sourcePage: p, rotation: 0 });
-                    }
-                  }
-                } else {
-                  const n = parseInt(tok, 10);
-                  if (Number.isFinite(n) && n >= 1 && n <= totalPagesDetected) {
-                    parsedSteps.push({ sourcePage: n, rotation: 0 });
-                  }
-                }
-              });
-              diskPlan =
-                parsedSteps.length > 0
-                  ? parsedSteps
-                  : Array.from({ length: totalPagesDetected }, (_, i) => ({ sourcePage: i + 1, rotation: 0 }));
+        const knownPageCount = detectedPageCounts[files[0].name] || organizePlan.length || 0;
+        // Detect if the user edited the sequence text input directly without clicking "Apply Sequence"
+        const compactPlanStr = (() => {
+          const n = organizePlan.length;
+          if (n === 0) return '';
+          const toks: string[] = [];
+          let i = 0;
+          while (i < n) {
+            const cur = organizePlan[i].sourcePage;
+            if (cur === 'blank') {
+              toks.push('B');
+              i++;
+              continue;
             }
+            if (i + 1 < n && organizePlan[i + 1].sourcePage === cur + 1) {
+              let end = cur + 1;
+              let j = i + 2;
+              while (j < n && organizePlan[j].sourcePage === end + 1) {
+                end++;
+                j++;
+              }
+              if (end - cur >= 2) toks.push(`${cur}-${end}`);
+              else toks.push(String(cur), String(end));
+              i = j;
+              continue;
+            }
+            if (i + 1 < n && organizePlan[i + 1].sourcePage === cur - 1) {
+              let end = cur - 1;
+              let j = i + 2;
+              while (j < n && organizePlan[j].sourcePage === end - 1) {
+                end--;
+                j++;
+              }
+              if (cur - end >= 2) toks.push(`${cur}-${end}`);
+              else toks.push(String(cur), String(end));
+              i = j;
+              continue;
+            }
+            toks.push(String(cur));
+            i++;
+            if (toks.length >= 240 && i < n) return '';
           }
+          return toks.join(', ');
+        })();
+        const trimmedCustomSeq = customOrderInput.trim();
+        const hasUnappliedSequenceEdit =
+          Boolean(trimmedCustomSeq) &&
+          !trimmedCustomSeq.includes('...') &&
+          compactPlanStr !== '' &&
+          trimmedCustomSeq.replace(/\s+/g, '') !== compactPlanStr.replace(/\s+/g, '');
 
-          const blob = await organizePdfDiskSlicedEngine(files[0], diskPlan, {
+        if (files[0].size >= 35 * 1024 * 1024 || knownPageCount >= 400 || organizePlan.length >= 400) {
+          const { runFastOrganizePdfEngine } = await import(
+            '../utilities/processors/heavyEngines/organizePdfFastEngine'
+          );
+          const diskPlan: Array<{ sourcePage: number | 'blank'; rotation: number }> = hasUnappliedSequenceEdit
+            ? []
+            : organizePlan.map((it) => ({
+                sourcePage: it.sourcePage,
+                rotation: it.rotation || 0,
+              }));
+          let finalOutPages = diskPlan.length;
+
+          // True 1,000,000-page / 10 GB lazy-tree path: pass compact recipe directly without
+          // eagerly materializing a 1,000,000-element JS array in the UI!
+          const blob = await runFastOrganizePdfEngine(files[0], diskPlan, {
             addPageNumbers: organizeAddPageNumbers,
+            compactMode: !hasUnappliedSequenceEdit && reorderOrder === 'reverse' ? 'reverse' : 'custom',
+            customOrderInput,
+            onStats: ({ outputPages }) => {
+              finalOutPages = outputPages;
+            },
             onProgress: (pct, msg) =>
               setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
           });
@@ -3252,7 +3838,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           setProcessingState({
             status: 'success',
             progress: 100,
-            stageMessage: `Organized PDF built cleanly with ${diskPlan.length} total page${diskPlan.length > 1 ? 's' : ''}!`,
+            stageMessage: `Organized PDF built cleanly with ${Math.max(1, finalOutPages).toLocaleString()} total page${finalOutPages === 1 ? '' : 's'}!`,
             resultUrl: url,
             resultFileName: customName,
             originalSize: files[0].size,
@@ -3262,13 +3848,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         }
 
         const totalPagesDetected = detectedPageCounts[files[0].name] || 1;
-        let activePlan: OrganizePageStep[] = organizePlan.map((item) => ({
-          sourcePage: item.sourcePage,
-          rotation: item.rotation,
-        }));
+        let activePlan: OrganizePageStep[] = hasUnappliedSequenceEdit
+          ? []
+          : organizePlan.map((item) => ({
+              sourcePage: item.sourcePage,
+              rotation: item.rotation,
+            }));
 
         if (activePlan.length === 0) {
-          if (reorderOrder === 'reverse') {
+          if (!hasUnappliedSequenceEdit && reorderOrder === 'reverse') {
             activePlan = Array.from({ length: totalPagesDetected }, (_, i) => ({
               sourcePage: totalPagesDetected - i,
               rotation: 0,
@@ -3329,16 +3917,105 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           ? `${duplicateOutputFilename.trim().replace(/\.pdf$/i, '')}.pdf`
           : `duplicated_${files[0].name}`;
 
-        if (files[0].size >= 35 * 1024 * 1024) {
-          const { getOrIndexDiskDocument, rebuildPagesDiskSlicedEngine } = await import(
-            '../utilities/processors/heavyEngines/diskSlicePdfSplitter'
-          );
-          const doc = await getOrIndexDiskDocument(files[0], (pct, msg) =>
-            setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg }))
-          );
-          const total = doc.pages.length;
-          const allPages = Array.from({ length: total }, (_, i) => i + 1);
+        const knownDupPageCount = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 35 * 1024 * 1024 || knownDupPageCount >= 400) {
+          const [
+            { countPdfPagesUltraFast },
+            { countPdfPagesDiskSliced },
+            { runFastOrganizePdfEngine },
+          ] = await Promise.all([
+            import('../utilities/processors/heavyEngines/ultraScaleSplitEngine'),
+            import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
+            import('../utilities/processors/heavyEngines/organizePdfFastEngine'),
+          ]);
+          checkBatchCancelled();
+          setProcessingState((prev) => ({ ...prev, progress: 10, stageMessage: 'Counting PDF pages...' }));
+          let total = await countPdfPagesUltraFast(files[0]).catch(() => 0);
+          if (total <= 0) total = await countPdfPagesDiskSliced(files[0]).catch(() => 0);
+          if (total <= 0) throw new Error('Could not determine page count for this PDF.');
+          checkBatchCancelled();
+
           const copies = Math.max(2, Math.min(20, Math.round(duplicateCopies || 2)));
+
+          // Ultra-Scale >250k pages O(tokens) compact path (prevents multi-million JS array OOM on mobile!)
+          if (
+            total > 250_000 &&
+            (duplicatePlacement === 'repeat-deck' ||
+              duplicateScope === 'all' ||
+              duplicateScope === 'first' ||
+              duplicateScope === 'last' ||
+              duplicateScope === 'custom')
+          ) {
+            let compactSeq = '';
+            let outPageTotal = 0;
+            if (duplicatePlacement === 'repeat-deck') {
+              compactSeq = Array.from({ length: copies }, () => `1-${total}`).join(', ');
+              outPageTotal = total * copies;
+            } else {
+              const targetIntervals: Array<[number, number]> =
+                duplicateScope === 'all'
+                  ? [[1, total]]
+                  : duplicateScope === 'first'
+                  ? [[1, 1]]
+                  : duplicateScope === 'last'
+                  ? [[total, total]]
+                  : parseRangeIntervalsFast(duplicatePagesInput || String(duplicatePageNumber), total);
+              if (targetIntervals.length === 0) {
+                throw new Error(`No valid pages selected to duplicate (PDF has ${total.toLocaleString()} pages).`);
+              }
+              const targetCount = targetIntervals.reduce((acc, [lo, hi]) => acc + (hi - lo + 1), 0);
+              if (duplicatePlacement === 'append-end') {
+                const targetStr = formatIntervalsCompact(targetIntervals);
+                compactSeq = [`1-${total}`, ...Array.from({ length: copies - 1 }, () => targetStr)].join(', ');
+                outPageTotal = total + targetCount * (copies - 1);
+              } else if (duplicatePlacement === 'reverse-end') {
+                const revStr = targetIntervals
+                  .slice()
+                  .reverse()
+                  .map(([lo, hi]) => (hi > lo ? `${hi}-${lo}` : `${lo}`))
+                  .join(', ');
+                compactSeq = [`1-${total}`, ...Array.from({ length: copies - 1 }, () => revStr)].join(', ');
+                outPageTotal = total + targetCount * (copies - 1);
+              } else {
+                // adjacent placement for compact intervals: split [1..total] cleanly at each targeted interval
+                if (targetIntervals.length <= 500 && targetCount <= 250_000) {
+                  const parts: string[] = [];
+                  let cursor = 1;
+                  for (const [lo, hi] of targetIntervals) {
+                    if (cursor < lo) parts.push(cursor === lo - 1 ? `${cursor}` : `${cursor}-${lo - 1}`);
+                    for (let p = lo; p <= hi; p++) {
+                      for (let c = 0; c < copies; c++) parts.push(`${p}`);
+                    }
+                    cursor = hi + 1;
+                  }
+                  if (cursor <= total) parts.push(cursor === total ? `${cursor}` : `${cursor}-${total}`);
+                  compactSeq = parts.join(', ');
+                  outPageTotal = total + targetCount * (copies - 1);
+                }
+              }
+            }
+            if (compactSeq) {
+              const blob = await runFastOrganizePdfEngine(files[0], [], {
+                compactMode: 'custom',
+                customOrderInput: compactSeq,
+                onProgress: (pct, msg) =>
+                  setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+              });
+              const url = createTrackedBlobUrl(blob);
+              setProcessingState({
+                status: 'success',
+                progress: 100,
+                stageMessage: `Duplicated ${total.toLocaleString()} → ${outPageTotal.toLocaleString()} pages (${copies}x copies, ${duplicatePlacement})!`,
+                resultUrl: url,
+                resultFileName: customName,
+                originalSize: files[0].size,
+                resultSize: blob.size,
+              });
+              return;
+            }
+          }
+
+          const allPages = Array.from({ length: total }, (_, i) => i + 1);
           let targetSet: Set<number>;
           if (duplicateScope === 'all') {
             targetSet = new Set(allPages);
@@ -3354,29 +4031,45 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             targetSet = new Set(parsePageRangeList(duplicatePagesInput || String(duplicatePageNumber), total));
           }
 
+          if (duplicatePlacement !== 'repeat-deck' && targetSet.size === 0) {
+            throw new Error(`No valid pages selected to duplicate (PDF has ${total.toLocaleString()} pages).`);
+          }
+
           const finalOrder: number[] = [];
-          if (duplicatePlacement === 'adjacent') {
+          if (duplicatePlacement === 'repeat-deck') {
+            for (let c = 0; c < copies; c++) {
+              for (let i = 0; i < allPages.length; i++) finalOrder.push(allPages[i]);
+            }
+          } else if (duplicatePlacement === 'adjacent') {
             for (const p of allPages) {
               const count = targetSet.has(p) ? copies : 1;
               for (let c = 0; c < count; c++) finalOrder.push(p);
             }
           } else if (duplicatePlacement === 'append-end') {
-            finalOrder.push(...allPages);
+            for (let i = 0; i < allPages.length; i++) finalOrder.push(allPages[i]);
             const targetOrdered = allPages.filter((p) => targetSet.has(p));
-            for (let c = 1; c < copies; c++) finalOrder.push(...targetOrdered);
+            for (let c = 1; c < copies; c++) {
+              for (let i = 0; i < targetOrdered.length; i++) finalOrder.push(targetOrdered[i]);
+            }
           } else {
-            const targetOrdered = allPages.filter((p) => targetSet.has(p));
-            for (let c = 0; c < copies; c++) finalOrder.push(...targetOrdered);
+            // reverse-end: keep original full PDF, then append targeted pages in reverse order (copies - 1) times
+            for (let i = 0; i < allPages.length; i++) finalOrder.push(allPages[i]);
+            const reversedTarget = allPages.filter((p) => targetSet.has(p)).reverse();
+            for (let c = 1; c < copies; c++) {
+              for (let i = 0; i < reversedTarget.length; i++) finalOrder.push(reversedTarget[i]);
+            }
           }
 
-          const blob = await rebuildPagesDiskSlicedEngine(files[0], finalOrder, (pct, msg) =>
-            setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg }))
-          );
+          const diskPlan = finalOrder.map((p) => ({ sourcePage: p as number | 'blank', rotation: 0 }));
+          const blob = await runFastOrganizePdfEngine(files[0], diskPlan, {
+            onProgress: (pct, msg) =>
+              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+          });
           const url = createTrackedBlobUrl(blob);
           setProcessingState({
             status: 'success',
             progress: 100,
-            stageMessage: `Duplicated ${total} → ${finalOrder.length} pages (${copies}x copies, ${duplicatePlacement})!`,
+            stageMessage: `Duplicated ${total.toLocaleString()} → ${finalOrder.length.toLocaleString()} pages (${copies}x copies, ${duplicatePlacement})!`,
             resultUrl: url,
             resultFileName: customName,
             originalSize: files[0].size,
@@ -3425,7 +4118,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           : `rotated_${files[0].name}`;
 
         const hasPerPageOverrides = Object.values(rotatePerPageAngles).some((v) => v % 360 !== 0);
-        if (files[0].size >= 35 * 1024 * 1024) {
+        const detectedPages = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 35 * 1024 * 1024 || detectedPages >= 400) {
           const { rotatePdfPerPageDiskSlicedEngine } = await import(
             '../utilities/processors/heavyEngines/diskSlicePdfPageTools'
           );
@@ -3452,9 +4146,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         }
 
         const totalDetected = Math.max(
-          detectedPageCounts[files[0].name] || 0,
+          detectedPages,
           Object.keys(organizeThumbnails).length,
-          10000
+          100000
         );
         let rangeToApply: 'all' | 'odd' | 'even' | 'landscape' | 'portrait' | number[] = 'all';
         if (rotationPageScope === 'odd') rangeToApply = 'odd';
@@ -3474,7 +4168,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         );
         const blob = uint8ArrayToBlob(rotatedBytes);
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
 
         setProcessingState({
           status: 'success',
@@ -3497,7 +4191,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         if (watermarkType === 'image' && !watermarkLogoFile) {
           throw new Error('Please upload a watermark logo/stamp image (PNG or JPG).');
         }
-        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Stamping watermark across PDF pages...' }));
+        setProcessingState((prev) => ({ ...prev, progress: 6, stageMessage: 'Stamping watermark across PDF pages...' }));
         const blob = await watermarkPdfFile(files[0], watermarkText, {
           type: watermarkType,
           logoFile: watermarkLogoFile,
@@ -3524,7 +4218,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           },
         });
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = watermarkOutputFilename.trim()
           ? (watermarkOutputFilename.trim().toLowerCase().endsWith('.pdf') ? watermarkOutputFilename.trim() : `${watermarkOutputFilename.trim()}.pdf`)
           : `watermarked_${files[0].name}`;
@@ -3549,7 +4243,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           ? (pageNumberOutputFilename.trim().toLowerCase().endsWith('.pdf') ? pageNumberOutputFilename.trim() : `${pageNumberOutputFilename.trim()}.pdf`)
           : `numbered_${files[0].name}`;
 
-        if (files[0].size >= 35 * 1024 * 1024) {
+        const detectedPages = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 35 * 1024 * 1024 || detectedPages >= 400) {
           setProcessingState((prev) => ({ ...prev, progress: 12, stageMessage: 'Stamping page numbers via zero-copy disk update...' }));
           const { addPageNumbersDiskSlicedEngine } = await import(
             '../utilities/processors/heavyEngines/diskSlicePdfPageTools'
@@ -3588,7 +4283,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         });
         const blob = uint8ArrayToBlob(numberedBytes);
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
 
         setProcessingState({
           status: 'success',
@@ -3623,7 +4318,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           pageRange: hfPageRange,
         };
         let blob: Blob;
-        if (files[0].size >= 60 * 1024 * 1024) {
+        const detectedPages = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 60 * 1024 * 1024 || detectedPages >= 400) {
           const [{ headerFooterDiskSlicedEngine }, { DiskSliceEncryptedPdfError }] = await Promise.all([
             import('../utilities/processors/heavyEngines/diskSliceMediumPdfTools'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
@@ -3647,7 +4343,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           blob = uint8ArrayToBlob(hfBytes);
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = hfOutputFilename.trim()
           ? (hfOutputFilename.trim().toLowerCase().endsWith('.pdf') ? hfOutputFilename.trim() : `${hfOutputFilename.trim()}.pdf`)
           : `header_footer_${files[0].name}`;
@@ -3687,7 +4383,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           ? (cropOutputFilename.trim().toLowerCase().endsWith('.pdf') ? cropOutputFilename.trim() : `${cropOutputFilename.trim()}.pdf`)
           : `cropped_${files[0].name}`;
 
-        if (files[0].size >= 35 * 1024 * 1024) {
+        const detectedCropPages = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 35 * 1024 * 1024 || detectedCropPages >= 400) {
           setProcessingState((prev) => ({ ...prev, progress: 12, stageMessage: 'Cropping PDF margins via zero-copy disk update...' }));
           const { cropPdfDiskSlicedEngine } = await import(
             '../utilities/processors/heavyEngines/diskSlicePdfPageTools'
@@ -3714,7 +4411,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const croppedBytes = await cropPdfFile(files[0], cropConfig);
         const blob = uint8ArrayToBlob(croppedBytes);
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
 
         setProcessingState({
           status: 'success',
@@ -3736,7 +4433,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           ? (resizeOutputFilename.trim().toLowerCase().endsWith('.pdf') ? resizeOutputFilename.trim() : `${resizeOutputFilename.trim()}.pdf`)
           : `resized_${targetPageSize}_${files[0].name}`;
 
-        if (files[0].size >= 35 * 1024 * 1024) {
+        const detectedResizePages = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 35 * 1024 * 1024 || detectedResizePages >= 400) {
           setProcessingState((prev) => ({ ...prev, progress: 12, stageMessage: `Resizing PDF pages to ${targetPageSize} via zero-copy disk update...` }));
           const { resizePdfDiskSlicedEngine } = await import(
             '../utilities/processors/heavyEngines/diskSlicePdfPageTools'
@@ -3771,7 +4469,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         });
         const blob = uint8ArrayToBlob(resizedBytes);
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
 
         setProcessingState({
           status: 'success',
@@ -3813,6 +4511,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   ? 0.82
                   : 0.96,
             sortMode: tool.id === 'jpg-to-pdf' ? imgToPdfSortMode : 'as-selected',
+            rotations:
+              tool.id === 'jpg-to-pdf' && imgToPdfRotations.some((deg) => ((deg % 360) + 360) % 360 !== 0)
+                ? imgToPdfRotations
+                : undefined,
             safetyMode: tool.id === 'jpg-to-pdf' ? imgToPdfSafetyMode : 'auto',
             directFileHandle: pickedImgToPdfFileHandle,
             onProgress: (pct, msg) => {
@@ -3892,18 +4594,112 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 17. PDF to JPG & PDF to PNG (Real image download + multi-page gallery!)
+      // 17. PDF to JPG & PDF to PNG (All Pages Streaming ZIP, Direct-to-Disk, & Multi-PDF Batch!)
       if (tool.id === 'pdf-to-jpg' || tool.id === 'pdf-to-png') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
         setRenderedGalleryPages([]);
         const fmt = tool.id === 'pdf-to-png' ? 'image/png' : 'image/jpeg';
         const ext = tool.id === 'pdf-to-png' ? 'png' : 'jpg';
         const scaleFactor = imageResolutionDpi === 'ultra' ? 3.0 : imageResolutionDpi === 'high' ? 2.0 : 1.0;
+        const cleanCustomBase = pdfToImgOutputFilename.trim().replace(/\.(zip|jpg|jpeg|png)$/i, '');
+
+        if (files.length > 1) {
+          const batchItems: Array<{ blob: Blob; fileName: string }> = [];
+          let totalInputBytes = 0;
+          let totalPagesCount = 0;
+          let firstPreviewUrl: string | undefined;
+          const previewGallery: Array<{ pageNumber: number; dataUrl: string; fileName: string }> = [];
+
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const f = files[i];
+            totalInputBytes += f.size;
+            const fBase = f.name.replace(/\.[^/.]+$/, '');
+            const basePct = Math.round((i / files.length) * 88);
+            const spanPct = Math.max(6, Math.round(88 / files.length));
+            const prefix = `[${i + 1}/${files.length}] ${f.name}: `;
+
+            let targetIndices: number[] | undefined = undefined;
+            if (imageExportRange && imageExportRange.trim() && imageExportRange.trim().toLowerCase() !== 'all') {
+              targetIndices = parsePageRangeList(imageExportRange, detectedPageCounts[f.name] || 100000);
+            }
+            if (imageExportScope === 'first-page') {
+              targetIndices = [targetIndices && targetIndices.length > 0 ? targetIndices[0] : 1];
+            }
+
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: Math.max(prev.progress, basePct + 3),
+              stageMessage: `${prefix}Rendering PDF pages to ${ext.toUpperCase()}...`,
+            }));
+
+            const allImages = await convertPdfToAllImages(f, fmt, {
+              scale: scaleFactor,
+              quality: imageExportQuality,
+              pageIndices: targetIndices,
+              transparentBg: tool.id === 'pdf-to-png' && imageTransparentBg,
+              maxPreviewPages: previewGallery.length < 16 ? 4 : 0,
+              onProgress: (pct, msg) => {
+                setProcessingState((prev) => ({
+                  ...prev,
+                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
+                  stageMessage: `${prefix}${msg}`,
+                }));
+              },
+            });
+
+            totalPagesCount += allImages.totalRenderedPages;
+            if (!firstPreviewUrl && allImages.pages[0]?.dataUrl) {
+              firstPreviewUrl = allImages.pages[0].dataUrl;
+            }
+            for (const p of allImages.pages) {
+              if (previewGallery.length < 16) {
+                previewGallery.push({
+                  pageNumber: p.pageNumber,
+                  dataUrl: p.dataUrl,
+                  fileName: `${fBase}_page_${p.pageNumber}.${ext}`,
+                });
+              }
+            }
+            const singlePageOut = imageExportScope === 'first-page' || allImages.totalRenderedPages <= 1;
+            if (singlePageOut && allImages.pages[0]?.blob) {
+              batchItems.push({
+                blob: allImages.pages[0].blob,
+                fileName: `${fBase}_page_${allImages.pages[0].pageNumber}.${ext}`,
+              });
+            } else {
+              batchItems.push({
+                blob: allImages.zipBlob,
+                fileName: `${fBase}_pages_${ext}.zip`,
+              });
+            }
+          }
+
+          setRenderedGalleryPages(previewGallery);
+          const zipped = await packageBatchOutputsToZip(
+            batchItems,
+            `${files[0].name.replace(/\.[^/.]+$/, '')}_batch_${ext}_images`,
+            cleanCustomBase
+          );
+          const url = createTrackedBlobUrl(zipped.blob);
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Converted ${files.length} PDFs (${totalPagesCount.toLocaleString()} pages) to ${ext.toUpperCase()} ZIP package!`,
+            resultUrl: url,
+            resultFileName: zipped.fileName,
+            previewUrl: firstPreviewUrl,
+            originalSize: totalInputBytes,
+            resultSize: zipped.blob.size,
+          });
+          return;
+        }
+
         const base = files[0].name.replace(/\.[^/.]+$/, '');
 
         let targetIndices: number[] | undefined = undefined;
         if (imageExportRange && imageExportRange.trim() && imageExportRange.trim().toLowerCase() !== 'all') {
-          const totalHint = detectedPageCounts[files[0].name] || 500;
+          const totalHint = detectedPageCounts[files[0].name] || 100000;
           targetIndices = parsePageRangeList(imageExportRange, totalHint);
         }
 
@@ -3913,7 +4709,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
         setProcessingState((prev) => ({
           ...prev,
-          progress: 15,
+          progress: 6,
           stageMessage: `Rendering PDF pages to crisp ${ext.toUpperCase()} images...`,
         }));
 
@@ -3922,6 +4718,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           quality: imageExportQuality,
           pageIndices: targetIndices,
           transparentBg: tool.id === 'pdf-to-png' && imageTransparentBg,
+          maxPreviewPages: 16,
+          directFileHandle: pickedPdfToImgFileHandle,
           onProgress: (pct, msg) => {
             setProcessingState((prev) => ({
               ...prev,
@@ -3931,38 +4729,41 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           },
         });
 
-        // For heavy PDFs (>120 MB), cap live React gallery previews to 16 pages so DOM stays fast while ZIP holds all pages
-        const gallerySlice = files[0].size > 120 * 1024 * 1024 ? allImages.pages.slice(0, 16) : allImages.pages;
         setRenderedGalleryPages(
-          gallerySlice.map((p) => ({
+          allImages.pages.slice(0, 16).map((p) => ({
             pageNumber: p.pageNumber,
             dataUrl: p.dataUrl,
-            fileName: `${base}_page_${p.pageNumber}.${ext}`,
+            fileName: `${cleanCustomBase || base}_page_${p.pageNumber}.${ext}`,
           }))
         );
 
-        const isZipMode = imageExportScope === 'all-zip' && allImages.pages.length > 1;
-        const mainBlob = isZipMode ? allImages.zipBlob : (allImages.pages[0]?.blob || allImages.zipBlob);
+        const wantsSingleImage = !(imageExportScope === 'all-zip' && allImages.totalRenderedPages > 1);
+        const hasSingleImageBlob = wantsSingleImage && Boolean(allImages.pages[0]?.blob);
+        const isZipMode = !hasSingleImageBlob;
+        const mainBlob = hasSingleImageBlob ? allImages.pages[0].blob : allImages.zipBlob;
         const url = createTrackedBlobUrl(mainBlob);
+        const finalFileName = isZipMode
+          ? `${cleanCustomBase || `${base}_all_pages_${ext}`}.zip`
+          : `${cleanCustomBase || `${base}_page_${allImages.pages[0]?.pageNumber || 1}`}.${ext}`;
+        const directNote = '';
 
         setProcessingState({
           status: 'success',
           progress: 100,
           stageMessage: isZipMode
-            ? `Successfully converted ${allImages.pages.length} pages to ${ext.toUpperCase()} (ZIP package + individual page downloads ready)!`
+            ? `${directNote}Successfully converted all ${allImages.totalRenderedPages.toLocaleString()} pages to ${ext.toUpperCase()} (ZIP archive${allImages.pages.length > 0 ? ` + first ${allImages.pages.length} live previews` : ''} ready)!`
             : `PDF page ${allImages.pages[0]?.pageNumber || 1} converted to ${ext.toUpperCase()} image successfully!`,
           resultUrl: url,
-          resultFileName: isZipMode
-            ? `${base}_all_pages_${ext}.zip`
-            : `${base}_page_${allImages.pages[0]?.pageNumber || 1}.${ext}`,
+          resultFileName: finalFileName,
           previewUrl: allImages.pages[0]?.dataUrl,
           originalSize: files[0].size,
           resultSize: mainBlob.size,
+          savedDirectlyToDisk: Boolean(allImages.savedDirectlyToDisk),
         });
         return;
       }
 
-      // 18. OCR PDF & Image OCR
+      // 18. OCR PDF & Image OCR (OPFS Streaming Searchable PDF + Direct-to-Disk + Multi-PDF Batch)
       if (tool.id === 'ocr-pdf' || tool.id === 'image-ocr') {
         if (files.length === 0) throw new Error('Please select a file.');
         setOcrStats(null);
@@ -3970,7 +4771,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const base = files[0].name.replace(/\.[^/.]+$/, '');
         setProcessingState((prev) => ({
           ...prev,
-          progress: 25,
+          progress: 10,
           stageMessage:
             tool.id === 'ocr-pdf'
               ? `Extracting text & structure (${ocrOutputFormat.toUpperCase()}) from PDF pages...`
@@ -4007,7 +4808,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             resultUrl: url,
             resultFileName: `${customBase || `${base}_ocr`}.${res.fileNameExt}`,
             extractedText: res.text,
-            previewUrl: uploadedImageUrl || undefined,
+            previewUrl: undefined,
             originalSize: files[0].size,
             resultSize: res.blob.size,
           });
@@ -4017,6 +4818,83 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const { runStreamingLineByLineOcrPdf } = await import(
           '../utilities/processors/heavyEngines/ocrPdfStreamEngine'
         );
+        const outSuffix = ocrOutputFormat === 'searchable-pdf' ? 'searchable_ocr' : 'ocr_lines';
+        const cleanOcrCustom = ocrOutputFilename.trim().replace(/\.(txt|md|json|pdf|zip)$/i, '');
+
+        if (files.length > 1) {
+          const batchItems: Array<{ blob: Blob; fileName: string }> = [];
+          let totalInputBytes = 0;
+          let totalPagesSum = 0;
+          let scannedSum = 0;
+          let ocrRecSum = 0;
+          let wordsSum = 0;
+          let linesSum = 0;
+          let combinedPreview = '';
+
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const f = files[i];
+            totalInputBytes += f.size;
+            const fBase = f.name.replace(/\.[^/.]+$/, '');
+            const basePct = Math.round((i / files.length) * 88);
+            const spanPct = Math.max(6, Math.round(88 / files.length));
+            const prefix = `[${i + 1}/${files.length}] ${f.name}: `;
+            const extracted = await runStreamingLineByLineOcrPdf(f, {
+              format: ocrOutputFormat,
+              includePageHeaders: ocrIncludePageHeaders,
+              mergeBrokenLines: ocrPdfMergeLines,
+              pageRange: ocrPageRange,
+              language: ocrPdfLang,
+              forceOcr: ocrForceImageOcr,
+              preprocess: ocrPdfPreprocess,
+              layoutMode: ocrPdfLayoutMode,
+              onProgress: (pct, msg) => {
+                setProcessingState((prev) => ({
+                  ...prev,
+                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
+                  stageMessage: `${prefix}${msg}`,
+                }));
+              },
+            });
+            totalPagesSum += extracted.totalPages;
+            scannedSum += extracted.scannedPages;
+            ocrRecSum += extracted.ocrPagesRecognized;
+            wordsSum += extracted.wordCount;
+            linesSum += extracted.lineCount;
+            if (combinedPreview.length < 40_000) {
+              combinedPreview += `${i > 0 ? '\n\n' : ''}=== ${f.name} ===\n${extracted.previewText.slice(0, 8_000)}`;
+            }
+            batchItems.push({
+              blob: extracted.blob,
+              fileName: `${fBase}_${outSuffix}.${extracted.fileNameExt}`,
+            });
+          }
+
+          setOcrStats({
+            totalPages: totalPagesSum,
+            scannedPages: scannedSum,
+            ocrPagesRecognized: ocrRecSum,
+            wordCount: wordsSum,
+          });
+          const zipped = await packageBatchOutputsToZip(
+            batchItems,
+            `${base}_batch_${outSuffix}`,
+            cleanOcrCustom
+          );
+          const url = createTrackedBlobUrl(zipped.blob);
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Batch OCR completed on ${files.length} PDFs (${totalPagesSum.toLocaleString()} pages, ${linesSum.toLocaleString()} lines, ${wordsSum.toLocaleString()} words) — ZIP ready!`,
+            resultUrl: url,
+            resultFileName: zipped.fileName,
+            extractedText: combinedPreview,
+            originalSize: totalInputBytes,
+            resultSize: zipped.blob.size,
+          });
+          return;
+        }
+
         const extracted = await runStreamingLineByLineOcrPdf(files[0], {
           format: ocrOutputFormat,
           includePageHeaders: ocrIncludePageHeaders,
@@ -4026,6 +4904,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           forceOcr: ocrForceImageOcr,
           preprocess: ocrPdfPreprocess,
           layoutMode: ocrPdfLayoutMode,
+          directFileHandle: pickedOcrFileHandle,
           onProgress: (pct, msg) => {
             setProcessingState((prev) => ({
               ...prev,
@@ -4045,37 +4924,131 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         let previewUrl: string | undefined;
         try {
           if (extracted.fileNameExt === 'pdf') {
-            previewUrl = await generatePdfThumbnailPreview(extracted.blob);
-          } else {
+            if (!extracted.savedDirectlyToDisk && extracted.blob.size <= 50 * 1024 * 1024) {
+              previewUrl = await generatePdfThumbnailPreview(extracted.blob);
+            }
+          } else if (files[0].size <= 50 * 1024 * 1024) {
             previewUrl = await generatePdfThumbnailPreview(files[0], 1);
           }
         } catch {
           previewUrl = undefined;
         }
 
-        const outSuffix = ocrOutputFormat === 'searchable-pdf' ? 'searchable_ocr' : 'ocr_lines';
+        const outFileName =
+          pickedOcrFileHandle?.name ||
+          `${cleanOcrCustom || `${base}_${outSuffix}`}.${extracted.fileNameExt}`;
+        const directNote = extracted.savedDirectlyToDisk ? `Saved directly to disk (${outFileName}) — ` : '';
         const url = createTrackedBlobUrl(extracted.blob);
         setProcessingState({
           status: 'success',
           progress: 100,
           stageMessage:
             extracted.ocrPagesRecognized > 0
-              ? `Line-by-line OCR extracted ${extracted.lineCount.toLocaleString()} lines (${extracted.wordCount.toLocaleString()} words) across ${extracted.totalPages} page(s)${extracted.averageConfidence !== null ? ` • ${extracted.averageConfidence}% avg confidence` : ''}!`
-              : `Extracted ${extracted.lineCount.toLocaleString()} lines (${extracted.wordCount.toLocaleString()} words) across ${extracted.totalPages} page(s) as .${extracted.fileNameExt.toUpperCase()}!`,
+              ? `${directNote}Line-by-line OCR extracted ${extracted.lineCount.toLocaleString()} lines (${extracted.wordCount.toLocaleString()} words) across ${extracted.totalPages} page(s)${extracted.averageConfidence !== null ? ` • ${extracted.averageConfidence}% avg confidence` : ''}!`
+              : `${directNote}Extracted ${extracted.lineCount.toLocaleString()} lines (${extracted.wordCount.toLocaleString()} words) across ${extracted.totalPages} page(s) as .${extracted.fileNameExt.toUpperCase()}!`,
           resultUrl: url,
-          resultFileName: `${base}_${outSuffix}.${extracted.fileNameExt}`,
+          resultFileName: outFileName,
           previewUrl,
           extractedText: extracted.previewText,
           originalSize: files[0].size,
           resultSize: extracted.blob.size,
+          savedDirectlyToDisk: Boolean(extracted.savedDirectlyToDisk),
         });
         return;
       }
 
-      // 19. PDF to Word (Genuine OOXML .DOCX, .RTF, or .DOC — Turbo 10 GB+ Streaming Engine)
+      // 19. PDF to Word (Genuine OOXML .DOCX, .RTF, or .DOC — Turbo 10 GB+ Direct-to-Disk + Multi-PDF Batch)
       if (tool.id === 'pdf-to-word') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
         const base = files[0].name.replace(/\.[^/.]+$/, '');
+        const cleanWordCustom = wordOutputFilename.trim().replace(/\.(docx|doc|rtf|zip)$/i, '');
+
+        if (files.length > 1) {
+          const batchItems: Array<{ blob: Blob; fileName: string }> = [];
+          let totalInputBytes = 0;
+          let totalPagesSum = 0;
+
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const f = files[i];
+            totalInputBytes += f.size;
+            const fBase = f.name.replace(/\.[^/.]+$/, '');
+            const basePct = Math.round((i / files.length) * 88);
+            const spanPct = Math.max(6, Math.round(88 / files.length));
+            const prefix = `[${i + 1}/${files.length}] ${f.name}: `;
+            const useUltra =
+              !wordAutoOcr ||
+              wordConversionMode === 'exact-visual' ||
+              f.size >= 40 * 1024 * 1024 ||
+              wordSplitMode !== 'single';
+
+            if (useUltra) {
+              const res = await pdfToWordUltraScale(f, {
+                format: wordOutputFormat,
+                mode: wordConversionMode,
+                fontFamily: wordFontFamily,
+                fontSize: wordFontSize,
+                lineSpacing: wordLineSpacing,
+                pageBreaks: wordPageBreaks,
+                pageRange: wordPageRange,
+                safetyMode: wordSafetyMode,
+                splitMode: wordSplitMode,
+                onProgress: (pct, msg) => {
+                  setProcessingState((prev) => ({
+                    ...prev,
+                    progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
+                    stageMessage: `${prefix}${msg}`,
+                  }));
+                },
+              });
+              totalPagesSum += res.totalPagesConverted;
+              batchItems.push({
+                blob: res.blob,
+                fileName: res.isZipArchive ? `${fBase}_word_parts.zip` : `${fBase}.${wordOutputFormat}`,
+              });
+            } else {
+              const wordBlob = await pdfToWordDocx(f, {
+                format: wordOutputFormat,
+                mode: wordConversionMode,
+                fontFamily: wordFontFamily,
+                fontSize: wordFontSize,
+                lineSpacing: wordLineSpacing,
+                pageBreaks: wordPageBreaks,
+                pageRange: wordPageRange,
+                language: ocrPdfLang,
+                onProgress: (pct, msg) => {
+                  setProcessingState((prev) => ({
+                    ...prev,
+                    progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
+                    stageMessage: `${prefix}${msg}`,
+                  }));
+                },
+              });
+              batchItems.push({
+                blob: wordBlob,
+                fileName: `${fBase}.${wordOutputFormat}`,
+              });
+            }
+          }
+
+          const zipped = await packageBatchOutputsToZip(
+            batchItems,
+            `${base}_batch_word_${wordOutputFormat}`,
+            cleanWordCustom
+          );
+          const url = createTrackedBlobUrl(zipped.blob);
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Converted ${files.length} PDFs${totalPagesSum > 0 ? ` (${totalPagesSum.toLocaleString()} pages)` : ''} to Word (.${wordOutputFormat.toUpperCase()}) ZIP package!`,
+            resultUrl: url,
+            resultFileName: zipped.fileName,
+            originalSize: totalInputBytes,
+            resultSize: zipped.blob.size,
+          });
+          return;
+        }
+
         const useUltraTurboWord =
           !wordAutoOcr ||
           wordConversionMode === 'exact-visual' ||
@@ -4117,7 +5090,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
           const outFileName =
             pickedWordFileHandle?.name ||
-            (ultraWordRes.isZipArchive ? `${base}_word_parts.zip` : `${base}.${wordOutputFormat}`);
+            (ultraWordRes.isZipArchive
+              ? `${cleanWordCustom || `${base}_word_parts`}.zip`
+              : `${cleanWordCustom || base}.${wordOutputFormat}`);
           const directNote = ultraWordRes.savedDirectlyToDisk
             ? `Saved directly to disk (${outFileName}) — `
             : '';
@@ -4142,8 +5117,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
         setProcessingState((prev) => ({
           ...prev,
-          progress: 15,
-          stageMessage: `Converting PDF structure & tables into Word (.${wordOutputFormat.toUpperCase()})...`,
+          progress: 6,
+          stageMessage: `Converting PDF structure & scanned OCR into Word (.${wordOutputFormat.toUpperCase()})...`,
         }));
         const wordBlob = await pdfToWordDocx(files[0], {
           format: wordOutputFormat,
@@ -4173,7 +5148,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           progress: 100,
           stageMessage: `Converted to Microsoft Word (.${wordOutputFormat.toUpperCase()}) with ${wordConversionMode} mode!`,
           resultUrl: url,
-          resultFileName: `${base}.${wordOutputFormat}`,
+          resultFileName: `${cleanWordCustom || base}.${wordOutputFormat}`,
           previewUrl,
           originalSize: files[0].size,
           resultSize: wordBlob.size,
@@ -4181,14 +5156,76 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 20. PDF to Excel / CSV (.xlsx or .csv with coordinate column detection + live table preview)
+      // 20. PDF to Excel / CSV / TSV / JSON (Single with live table preview + Multi-PDF Batch ZIP)
       if (tool.id === 'pdf-to-excel') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
         setExcelPreviewRows([]);
         const base = files[0].name.replace(/\.[^/.]+$/, '');
+        const customExcelName = excelOutputFilename.trim().replace(/\.(xlsx|csv|tsv|json|zip)$/i, '');
+
+        if (files.length > 1) {
+          const batchItems: Array<{ blob: Blob; fileName: string }> = [];
+          let totalInputBytes = 0;
+          let firstPreview: (string | number)[][] = [];
+
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const f = files[i];
+            totalInputBytes += f.size;
+            const fBase = f.name.replace(/\.[^/.]+$/, '');
+            const basePct = Math.round((i / files.length) * 88);
+            const spanPct = Math.max(6, Math.round(88 / files.length));
+            const prefix = `[${i + 1}/${files.length}] ${f.name}: `;
+            const excelRes = await buildPdfExcelWorkbook(f, {
+              delimiterMode: excelDelimiter,
+              includeStats: excelStats,
+              sheetName: excelSheetName,
+              outputFormat: excelFormat,
+              sheetMode: excelSheetMode,
+              pageRange: excelPageRange,
+              language: ocrPdfLang,
+              ocrMode: excelOcrMode,
+              parseNumbers: excelParseNumbers,
+              skipBlankRows: excelSkipBlankRows,
+              includePageDividers: excelIncludePageDividers,
+              onProgress: (pct, msg) =>
+                setProcessingState((prev) => ({
+                  ...prev,
+                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
+                  stageMessage: `${prefix}${msg}`,
+                })),
+            });
+            if (firstPreview.length === 0 && excelRes.previewRows.length > 0) {
+              firstPreview = excelRes.previewRows;
+            }
+            batchItems.push({
+              blob: excelRes.blob,
+              fileName: `${fBase}.${excelFormat}`,
+            });
+          }
+
+          setExcelPreviewRows(firstPreview);
+          const zipped = await packageBatchOutputsToZip(
+            batchItems,
+            `${base}_batch_${excelFormat}`,
+            customExcelName
+          );
+          const url = createTrackedBlobUrl(zipped.blob);
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Extracted tables from ${files.length} PDFs into ${excelFormat.toUpperCase()} ZIP package!`,
+            resultUrl: url,
+            resultFileName: zipped.fileName,
+            originalSize: totalInputBytes,
+            resultSize: zipped.blob.size,
+          });
+          return;
+        }
+
         setProcessingState((prev) => ({
           ...prev,
-          progress: 10,
+          progress: 6,
           stageMessage: `Detecting columns & extracting tables to ${excelFormat.toUpperCase()}...`,
         }));
         const excelRes = await buildPdfExcelWorkbook(files[0], {
@@ -4212,7 +5249,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         });
         setExcelPreviewRows(excelRes.previewRows);
         const url = createTrackedBlobUrl(excelRes.blob);
-        const customExcelName = excelOutputFilename.trim().replace(/\.(xlsx|csv|tsv|json)$/i, '');
 
         setProcessingState({
           status: 'success',
@@ -4226,13 +5262,66 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 21. PDF to PowerPoint (.pptx presentation)
+      // 21. PDF to PowerPoint (.pptx presentation — Hindi/Multi-Lang OCR + Multi-PDF Batch ZIP)
       if (tool.id === 'pdf-to-powerpoint') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
         const base = files[0].name.replace(/\.[^/.]+$/, '');
+        const cleanPptCustom = pptOutputFilename.trim().replace(/\.(pptx|zip)$/i, '');
+
+        if (files.length > 1) {
+          const batchItems: Array<{ blob: Blob; fileName: string }> = [];
+          let totalInputBytes = 0;
+
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const f = files[i];
+            totalInputBytes += f.size;
+            const fBase = f.name.replace(/\.[^/.]+$/, '');
+            const basePct = Math.round((i / files.length) * 88);
+            const spanPct = Math.max(6, Math.round(88 / files.length));
+            const prefix = `[${i + 1}/${files.length}] ${f.name}: `;
+            const pptBlob = await pdfToPowerPointSlides(f, {
+              theme: pptTheme,
+              ratio: pptSlideRatio,
+              title: pptTitle || fBase,
+              author: pptAuthor,
+              bulletDensity: pptBulletDensity,
+              conversionMode: pptConversionMode,
+              pageRange: pptPageRange,
+              includeCoverSlide: pptIncludeCover,
+              language: ocrPdfLang,
+              onProgress: (pct, msg) => {
+                setProcessingState((prev) => ({
+                  ...prev,
+                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
+                  stageMessage: `${prefix}${msg}`,
+                }));
+              },
+            });
+            batchItems.push({ blob: pptBlob, fileName: `${fBase}.pptx` });
+          }
+
+          const zipped = await packageBatchOutputsToZip(
+            batchItems,
+            `${base}_batch_presentations`,
+            cleanPptCustom
+          );
+          const url = createTrackedBlobUrl(zipped.blob);
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Converted ${files.length} PDFs into PowerPoint (.pptx) ZIP package!`,
+            resultUrl: url,
+            resultFileName: zipped.fileName,
+            originalSize: totalInputBytes,
+            resultSize: zipped.blob.size,
+          });
+          return;
+        }
+
         setProcessingState((prev) => ({
           ...prev,
-          progress: 15,
+          progress: 6,
           stageMessage: `Converting PDF pages into PowerPoint (.pptx, ${pptConversionMode})...`,
         }));
         const pptBlob = await pdfToPowerPointSlides(files[0], {
@@ -4244,6 +5333,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           conversionMode: pptConversionMode,
           pageRange: pptPageRange,
           includeCoverSlide: pptIncludeCover,
+          language: ocrPdfLang,
           onProgress: (pct, msg) => {
             setProcessingState((prev) => ({
               ...prev,
@@ -4253,14 +5343,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           },
         });
         const url = createTrackedBlobUrl(pptBlob);
-        const previewUrl = await generatePdfThumbnailPreview(files[0], 1);
+        const previewUrl =
+          files[0].size <= 50 * 1024 * 1024 ? await generatePdfThumbnailPreview(files[0], 1) : undefined;
 
         setProcessingState({
           status: 'success',
           progress: 100,
           stageMessage: `Converted into PowerPoint (.pptx, ${pptSlideRatio === '16x9' ? '16:9' : '4:3'} ${pptTheme} theme) successfully!`,
           resultUrl: url,
-          resultFileName: `${base}.pptx`,
+          resultFileName: `${cleanPptCustom || base}.pptx`,
           previewUrl,
           originalSize: files[0].size,
           resultSize: pptBlob.size,
@@ -4268,144 +5359,202 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 22a. Word to PDF (.docx, .doc -> .pdf)
+      // 22a. Word to PDF (.docx, .doc, .rtf, .txt -> .pdf; Single or Multi-File Batch)
       if (tool.id === 'word-to-pdf') {
         if (files.length === 0) throw new Error('Please select a Word document (.docx, .doc, .rtf).');
-        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Converting Word document layout to PDF...' }));
-        const pdfBlob = await wordToPdfDocument(files[0], {
-          fontSize: wordFontSize,
-          margin: wordMargin,
-          onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
-          },
-        });
-        const url = createTrackedBlobUrl(pdfBlob);
-        const previewUrl = await generatePdfThumbnailPreview(pdfBlob);
+        const converted: Array<{ blob: Blob; baseName: string }> = [];
+        let totalInputBytes = 0;
+        for (let i = 0; i < files.length; i++) {
+          checkBatchCancelled();
+          const f = files[i];
+          totalInputBytes += f.size;
+          const basePct = Math.round((i / files.length) * 86);
+          const spanPct = Math.max(8, Math.round(86 / files.length));
+          const prefix = files.length > 1 ? `[${i + 1}/${files.length}] ${f.name}: ` : '';
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, basePct + 4),
+            stageMessage: `${prefix}Converting Word document layout to PDF...`,
+          }));
+          const pdfBlob = await wordToPdfDocument(f, {
+            fontSize: wordFontSize,
+            margin: wordMargin,
+            paperSize: docPaperSize,
+            orientation: docOrientation,
+            showPageNumbers: docShowPageNumbers,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              }));
+            },
+          });
+          converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
+        }
+        const finalRes = await finalizeBatchConvertedPdfs(converted, docOutputFilename, batchConvertOutputMode);
+        const url = createTrackedBlobUrl(finalRes.blob);
+        const previewUrl =
+          !finalRes.isZip && finalRes.blob.size <= 50 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(finalRes.blob)
+            : undefined;
 
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: 'Word document converted to PDF successfully!',
+          stageMessage:
+            files.length > 1
+              ? `Converted ${files.length} Word documents (${finalRes.isZip ? 'Separate PDFs ZIP' : 'Combined PDF'}) successfully!`
+              : 'Word document converted to PDF successfully!',
           resultUrl: url,
-          resultFileName: `${files[0].name.replace(/\.[^/.]+$/, '')}.pdf`,
+          resultFileName: finalRes.fileName,
           previewUrl,
-          originalSize: files[0].size,
-          resultSize: pdfBlob.size,
+          originalSize: totalInputBytes,
+          resultSize: finalRes.blob.size,
         });
         return;
       }
 
-      // 22b. Excel to PDF (.xlsx, .xls, .ods, .csv, .tsv -> .pdf)
+      // 22b. Excel to PDF (.xlsx, .xls, .ods, .csv, .tsv -> .pdf; Single or Multi-File Batch)
       if (tool.id === 'excel-to-pdf') {
         if (files.length === 0) throw new Error('Please select an Excel or spreadsheet file (.xlsx, .xls, .ods, .csv, .tsv).');
-        setProcessingState((prev) => ({ ...prev, progress: 10, stageMessage: 'Formatting spreadsheet tables into printable PDF...' }));
-        const pdfBlob = await excelToPdfDocument(files[0], {
-          orientation: excelPdfOrientation,
-          paperSize: excelPdfPaperSize,
-          showGrid: excelShowGrid,
-          repeatHeader: excelPdfRepeatHeader,
-          hasHeaderRow: excelPdfHasHeaderRow,
-          includePageNumbers: excelPdfIncludePageNums,
-          showSheetBanner: excelPdfShowBanner,
-          fontScale: excelPdfFontScale,
-          tableTheme: excelPdfTableTheme,
-          sheetFilter: excelPdfSheetFilter,
-          csvDelimiter: excelPdfCsvDelimiter,
-          rowLimit: excelPdfRowLimit > 0 ? excelPdfRowLimit : undefined,
-          skipEmptyRows: excelPdfSkipEmptyRows,
-          onProgress: (pct, msg) =>
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            })),
-        });
-        const url = createTrackedBlobUrl(pdfBlob);
+        const converted: Array<{ blob: Blob; baseName: string }> = [];
+        let totalInputBytes = 0;
+        for (let i = 0; i < files.length; i++) {
+          checkBatchCancelled();
+          const f = files[i];
+          totalInputBytes += f.size;
+          const basePct = Math.round((i / files.length) * 86);
+          const spanPct = Math.max(8, Math.round(86 / files.length));
+          const prefix = files.length > 1 ? `[${i + 1}/${files.length}] ${f.name}: ` : '';
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, basePct + 4),
+            stageMessage: `${prefix}Formatting spreadsheet tables into printable PDF...`,
+          }));
+          const pdfBlob = await excelToPdfDocument(f, {
+            orientation: excelPdfOrientation,
+            paperSize: excelPdfPaperSize,
+            showGrid: excelShowGrid,
+            repeatHeader: excelPdfRepeatHeader,
+            hasHeaderRow: excelPdfHasHeaderRow,
+            includePageNumbers: excelPdfIncludePageNums,
+            showSheetBanner: excelPdfShowBanner,
+            fontScale: excelPdfFontScale,
+            tableTheme: excelPdfTableTheme,
+            sheetFilter: excelPdfSheetFilter,
+            csvDelimiter: excelPdfCsvDelimiter,
+            rowLimit: excelPdfRowLimit > 0 ? excelPdfRowLimit : undefined,
+            skipEmptyRows: excelPdfSkipEmptyRows,
+            onProgress: (pct, msg) =>
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              })),
+          });
+          converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
+        }
+        const finalRes = await finalizeBatchConvertedPdfs(converted, excelPdfOutputFilename, batchConvertOutputMode);
+        const url = createTrackedBlobUrl(finalRes.blob);
         const previewUrl =
-          pdfBlob.size <= 80 * 1024 * 1024 ? await generatePdfThumbnailPreview(pdfBlob) : undefined;
-        const cleanExcelPdfName = excelPdfOutputFilename.trim().replace(/\.pdf$/i, '');
+          !finalRes.isZip && finalRes.blob.size <= 50 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(finalRes.blob)
+            : undefined;
 
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: 'Excel spreadsheet converted to PDF successfully!',
+          stageMessage:
+            files.length > 1
+              ? `Converted ${files.length} spreadsheets (${finalRes.isZip ? 'Separate PDFs ZIP' : 'Combined PDF'}) successfully!`
+              : 'Excel spreadsheet converted to PDF successfully!',
           resultUrl: url,
-          resultFileName: `${cleanExcelPdfName || files[0].name.replace(/\.[^/.]+$/, '')}.pdf`,
+          resultFileName: finalRes.fileName,
           previewUrl,
-          originalSize: files[0].size,
-          resultSize: pdfBlob.size,
+          originalSize: totalInputBytes,
+          resultSize: finalRes.blob.size,
         });
         return;
       }
 
-      // 22c. PowerPoint to PDF (.pptx, .ppt -> .pdf)
+      // 22c. PowerPoint to PDF (.pptx, .ppt, .odp -> .pdf; Single or Multi-File Batch)
       if (tool.id === 'powerpoint-to-pdf') {
         if (files.length === 0) throw new Error('Please select a PowerPoint presentation (.pptx, .ppt).');
-        setProcessingState((prev) => ({
-          ...prev,
-          progress: 12,
-          stageMessage:
-            pptToPdfMode === 'preserve-layout'
-              ? 'Rendering original slide layout, tables, and visuals into PDF...'
-              : 'Formatting slides into structured themed PDF deck...',
-        }));
-        const pdfBlob = await powerpointToPdfDocument(files[0], {
-          theme: pptTheme,
-          layoutMode: pptToPdfMode,
-          onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
-          },
-        });
-        const url = createTrackedBlobUrl(pdfBlob);
-        const previewUrl = await generatePdfThumbnailPreview(pdfBlob);
+        const converted: Array<{ blob: Blob; baseName: string }> = [];
+        let totalInputBytes = 0;
+        for (let i = 0; i < files.length; i++) {
+          checkBatchCancelled();
+          const f = files[i];
+          totalInputBytes += f.size;
+          const basePct = Math.round((i / files.length) * 86);
+          const spanPct = Math.max(8, Math.round(86 / files.length));
+          const prefix = files.length > 1 ? `[${i + 1}/${files.length}] ${f.name}: ` : '';
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, basePct + 4),
+            stageMessage:
+              pptToPdfMode === 'preserve-layout'
+                ? `${prefix}Rendering original slide layout, tables, and visuals into PDF...`
+                : `${prefix}Formatting slides into structured themed PDF deck...`,
+          }));
+          const pdfBlob = await powerpointToPdfDocument(f, {
+            theme: pptTheme,
+            layoutMode: pptToPdfMode,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              }));
+            },
+          });
+          converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
+        }
+        const finalRes = await finalizeBatchConvertedPdfs(converted, docOutputFilename, batchConvertOutputMode);
+        const url = createTrackedBlobUrl(finalRes.blob);
+        const previewUrl =
+          !finalRes.isZip && finalRes.blob.size <= 50 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(finalRes.blob)
+            : undefined;
 
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: 'PowerPoint presentation converted to PDF successfully!',
+          stageMessage:
+            files.length > 1
+              ? `Converted ${files.length} presentations (${finalRes.isZip ? 'Separate PDFs ZIP' : 'Combined PDF'}) successfully!`
+              : 'PowerPoint presentation converted to PDF successfully!',
           resultUrl: url,
-          resultFileName: `${files[0].name.replace(/\.[^/.]+$/, '')}.pdf`,
+          resultFileName: finalRes.fileName,
           previewUrl,
-          originalSize: files[0].size,
-          resultSize: pdfBlob.size,
+          originalSize: totalInputBytes,
+          resultSize: finalRes.blob.size,
         });
         return;
       }
 
-      // 22d. Text to PDF / HTML to PDF
+      // 22d. Text to PDF / HTML to PDF (Single, Multi-File Batch, Paper Size, Live Progress & Cancel)
       if (tool.id === 'text-to-pdf' || tool.id === 'html-to-pdf') {
-        setProcessingState((prev) => ({
-          ...prev,
-          progress: 60,
-          stageMessage: tool.id === 'html-to-pdf' ? 'Rendering HTML structure to PDF...' : 'Typesetting text into PDF format...',
-        }));
-        let contentToUse = textContentInput;
-        let docTitle: string | undefined = docTitleInput.trim() || undefined;
-        if (files.length > 0) {
-          const txt = await files[0].text();
-          if (txt.trim()) contentToUse = txt;
-          if (!docTitle) docTitle = files[0].name.replace(/\.[^/.]+$/, '');
-        }
-
-        const pdfBlob =
+        const convertSingleTextOrHtml = async (
+          content: string,
+          title: string | undefined,
+          onLocalProgress: (pct: number, msg: string) => void
+        ) =>
           tool.id === 'html-to-pdf'
-            ? await htmlToPdfDocument(contentToUse, docTitle, {
+            ? htmlToPdfDocument(content, title, {
                 fontSize: wordFontSize,
                 margin: wordMargin,
+                paperSize: docPaperSize,
                 orientation: docOrientation,
                 showPageNumbers: docShowPageNumbers,
+                onProgress: onLocalProgress,
+                checkCancelled: checkBatchCancelled,
               })
-            : await generateTextPdf(contentToUse, docTitle, {
+            : generateTextPdf(content, title, {
                 fontSize: wordFontSize,
                 margin: wordMargin,
+                paperSize: docPaperSize,
                 orientation: docOrientation,
                 showPageNumbers: docShowPageNumbers,
                 autoDetectHeadings: docAutoDetectHeadings,
@@ -4416,9 +5565,81 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 headingStyle: docHeadingStyle,
                 highQuality: docHighQuality,
                 editablePdf: docEditablePdf,
+                onProgress: onLocalProgress,
+                checkCancelled: checkBatchCancelled,
               });
+
+        if (files.length > 1) {
+          const converted: Array<{ blob: Blob; baseName: string }> = [];
+          let totalInputBytes = 0;
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const f = files[i];
+            totalInputBytes += f.size;
+            const basePct = Math.round((i / files.length) * 86);
+            const spanPct = Math.max(8, Math.round(86 / files.length));
+            const prefix = `[${i + 1}/${files.length}] ${f.name}: `;
+            const txt = await f.text();
+            const baseTitle = f.name.replace(/\.[^/.]+$/, '');
+            const pdfBlob = await convertSingleTextOrHtml(txt || ' ', baseTitle, (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              }));
+            });
+            converted.push({ blob: pdfBlob, baseName: baseTitle });
+          }
+          const finalRes = await finalizeBatchConvertedPdfs(converted, docOutputFilename, batchConvertOutputMode);
+          const url = createTrackedBlobUrl(finalRes.blob);
+          const previewUrl =
+            !finalRes.isZip && finalRes.blob.size <= 35 * 1024 * 1024
+              ? await generatePdfThumbnailPreview(finalRes.blob)
+              : undefined;
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Converted ${files.length} ${tool.id === 'html-to-pdf' ? 'HTML' : 'Text'} files (${finalRes.isZip ? 'Separate PDFs ZIP' : 'Combined PDF'}) successfully!`,
+            resultUrl: url,
+            resultFileName: finalRes.fileName,
+            previewUrl,
+            originalSize: totalInputBytes,
+            resultSize: finalRes.blob.size,
+          });
+          return;
+        }
+
+        setProcessingState((prev) => ({
+          ...prev,
+          progress: 20,
+          stageMessage: tool.id === 'html-to-pdf' ? 'Rendering HTML structure to PDF...' : 'Typesetting text into PDF format...',
+        }));
+        let contentToUse = textContentInput;
+        let docTitle: string | undefined = docTitleInput.trim() || undefined;
+        let origBytes = new Blob([textContentInput]).size;
+        if (files.length > 0) {
+          origBytes = files[0].size;
+          const txt = await files[0].text();
+          if (txt.trim()) contentToUse = txt;
+          if (!docTitle) docTitle = files[0].name.replace(/\.[^/.]+$/, '');
+        }
+        if (!contentToUse.trim()) {
+          throw new Error(
+            tool.id === 'html-to-pdf'
+              ? 'Please paste HTML markup or upload an HTML file first.'
+              : 'Please enter text or upload a text file first.'
+          );
+        }
+
+        const pdfBlob = await convertSingleTextOrHtml(contentToUse, docTitle, (pct, msg) => {
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, Math.min(96, pct)),
+            stageMessage: msg,
+          }));
+        });
         const url = createTrackedBlobUrl(pdfBlob);
-        const previewUrl = await generatePdfThumbnailPreview(pdfBlob);
+        const previewUrl = pdfBlob.size <= 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(pdfBlob) : undefined;
         const cleanDocFile = docOutputFilename.trim().replace(/\.pdf$/i, '');
 
         setProcessingState({
@@ -4435,6 +5656,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               ? `${docTitle.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`
               : `${tool.id}_output.pdf`,
           previewUrl,
+          originalSize: origBytes,
           resultSize: pdfBlob.size,
         });
         return;
@@ -4488,7 +5710,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           blob = uint8ArrayToBlob(pdfaBytes);
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
 
         setProcessingState({
           status: 'success',
@@ -4545,7 +5767,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         let matchCount = 0;
         let pagesAffected = 0;
 
-        if (files[0].size >= 60 * 1024 * 1024) {
+        if (files[0].size >= 60 * 1024 * 1024 || (detectedPageCounts[files[0].name] || 0) >= 400) {
           const [{ redactPdfDiskSlicedEngine }, { DiskSliceEncryptedPdfError }] = await Promise.all([
             import('../utilities/processors/heavyEngines/diskSliceMediumPdfTools'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
@@ -4576,7 +5798,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           } catch (err) {
             if (err instanceof DiskSliceEncryptedPdfError && files[0].size <= 220 * 1024 * 1024) {
               const fallbackRes = await redactPdfFile(files[0], redactOpts);
-              blob = uint8ArrayToBlob(fallbackRes.bytes);
+              blob = fallbackRes.blob ?? uint8ArrayToBlob(fallbackRes.bytes);
               matchCount = fallbackRes.matchCount;
               pagesAffected = fallbackRes.pagesAffected;
             } else if (err instanceof DiskSliceEncryptedPdfError) {
@@ -4587,12 +5809,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           }
         } else {
           const res = await redactPdfFile(files[0], redactOpts);
-          blob = uint8ArrayToBlob(res.bytes);
+          blob = res.blob ?? uint8ArrayToBlob(res.bytes);
           matchCount = res.matchCount;
           pagesAffected = res.pagesAffected;
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = redactOutputFilename.trim()
           ? (redactOutputFilename.trim().toLowerCase().endsWith('.pdf') ? redactOutputFilename.trim() : `${redactOutputFilename.trim()}.pdf`)
           : `redacted_${files[0].name}`;
@@ -4631,7 +5853,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           pageRange: annotPageRange,
         };
         let blob: Blob;
-        if (files[0].size >= 60 * 1024 * 1024) {
+        const detectedAnnotPages = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 60 * 1024 * 1024 || detectedAnnotPages >= 400) {
           const [{ annotatePdfDiskSlicedEngine }, { DiskSliceEncryptedPdfError }] = await Promise.all([
             import('../utilities/processors/heavyEngines/diskSliceMediumPdfTools'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
@@ -4655,7 +5878,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           blob = uint8ArrayToBlob(annotatedBytes);
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = annotOutputFilename.trim()
           ? (annotOutputFilename.trim().toLowerCase().endsWith('.pdf') ? annotOutputFilename.trim() : `${annotOutputFilename.trim()}.pdf`)
           : `annotated_${files[0].name}`;
@@ -4699,7 +5922,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const { thumbA: _a, thumbB: _b, ...serializable } = comp;
           reportBlob = new Blob([JSON.stringify(serializable, null, 2)], { type: 'application/json;charset=utf-8' });
         } else if (compareOutputFormat === 'html') {
-          const htmlBody = `<!doctype html><html><head><meta charset="utf-8"><title>PDF Comparison Report</title><style>body{font-family:system-ui,sans-serif;max-width:900px;margin:28px auto;padding:0 16px;color:#0f172a}h1{color:#072a66}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{border:1px solid #cbd5e1;padding:8px;text-align:left;font-size:13px}th{background:#f1f5f9}.add{background:#ecfdf5;color:#065f46;padding:4px 8px;margin:3px 0;border-left:3px solid #10b981}.rem{background:#fef2f2;color:#991b1b;padding:4px 8px;margin:3px 0;border-left:3px solid #ef4444}</style></head><body><h1>PDF Comparison Report (${comp.matchPercentage}% Match)</h1><p><strong>Doc A:</strong> ${comp.infoA.name} (${comp.infoA.pageCount}p, ${comp.infoA.words} words, ${comp.infoA.size})<br><strong>Doc B:</strong> ${comp.infoB.name} (${comp.infoB.pageCount}p, ${comp.infoB.words} words, ${comp.infoB.size})</p><h2>Summary Findings</h2><ul>${comp.differences.map((d) => `<li>${d}</li>`).join('')}</ul><h2>Page-by-Page Breakdown</h2><table><tr><th>Page</th><th>Doc A Words</th><th>Doc B Words</th><th>Similarity</th><th>Status</th></tr>${comp.pageComparisons.map((p) => `<tr><td>${p.page}</td><td>${p.wordsA}</td><td>${p.wordsB}</td><td>${p.similarity}%</td><td>${p.status}</td></tr>`).join('')}</table><h2>Removed Lines (Doc A)</h2>${comp.removedLines.map((l) => `<div class="rem">- ${l}</div>`).join('') || '<p>None</p>'}<h2>Added Lines (Doc B)</h2>${comp.addedLines.map((l) => `<div class="add">+ ${l}</div>`).join('') || '<p>None</p>'}</body></html>`;
+          const escHtml = (val: unknown) =>
+            String(val ?? '')
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;')
+              .replace(/'/g, '&#39;');
+          const htmlBody = `<!doctype html><html><head><meta charset="utf-8"><title>PDF Comparison Report</title><style>body{font-family:system-ui,sans-serif;max-width:900px;margin:28px auto;padding:0 16px;color:#0f172a}h1{color:#072a66}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{border:1px solid #cbd5e1;padding:8px;text-align:left;font-size:13px}th{background:#f1f5f9}.add{background:#ecfdf5;color:#065f46;padding:4px 8px;margin:3px 0;border-left:3px solid #10b981}.rem{background:#fef2f2;color:#991b1b;padding:4px 8px;margin:3px 0;border-left:3px solid #ef4444}</style></head><body><h1>PDF Comparison Report (${comp.matchPercentage}% Match)</h1><p><strong>Doc A:</strong> ${escHtml(comp.infoA.name)} (${comp.infoA.pageCount}p, ${comp.infoA.words} words, ${escHtml(comp.infoA.size)})<br><strong>Doc B:</strong> ${escHtml(comp.infoB.name)} (${comp.infoB.pageCount}p, ${comp.infoB.words} words, ${escHtml(comp.infoB.size)})</p><h2>Summary Findings</h2><ul>${comp.differences.map((d) => `<li>${escHtml(d)}</li>`).join('')}</ul><h2>Page-by-Page Breakdown</h2><table><tr><th>Page</th><th>Doc A Words</th><th>Doc B Words</th><th>Similarity</th><th>Status</th></tr>${comp.pageComparisons.map((p) => `<tr><td>${p.page}</td><td>${p.wordsA}</td><td>${p.wordsB}</td><td>${p.similarity}%</td><td>${escHtml(p.status)}</td></tr>`).join('')}</table><h2>Removed Lines (Doc A)</h2>${comp.removedLines.map((l) => `<div class="rem">- ${escHtml(l)}</div>`).join('') || '<p>None</p>'}<h2>Added Lines (Doc B)</h2>${comp.addedLines.map((l) => `<div class="add">+ ${escHtml(l)}</div>`).join('') || '<p>None</p>'}</body></html>`;
           reportBlob = new Blob([htmlBody], { type: 'text/html;charset=utf-8' });
         } else {
           const txt = [
@@ -4736,14 +5966,21 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 27. PDF Info
       if (tool.id === 'pdf-info') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
-        setProcessingState((prev) => ({ ...prev, progress: 50, stageMessage: 'Inspecting metadata, fonts, word stats & page dimensions...' }));
+        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Inspecting metadata, fonts, word stats & page dimensions...' }));
         const info = await getPdfInfo(files[0], {
           includeWordStats: infoIncludeWordStats,
           includeFonts: infoIncludeFonts,
           includeAllPages: infoIncludeAllPages,
+          onProgress: (pct, msg) => {
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: Math.max(prev.progress, Math.min(95, pct)),
+              stageMessage: msg,
+            }));
+          },
         });
         setInspectedInfo(info);
-        const infoPreviewUrl = await generatePdfThumbnailPreview(files[0], 1);
+        const infoPreviewUrl = files[0].size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(files[0], 1) : undefined;
 
         let infoBlob: Blob;
         const base = files[0].name.replace(/\.[^/.]+$/, '');
@@ -4795,7 +6032,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 28. Search PDF
       if (tool.id === 'search-pdf') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
-        setProcessingState((prev) => ({ ...prev, progress: 45, stageMessage: `Scanning pages for "${searchWord}"...` }));
+        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: `Scanning pages for "${searchWord}"...` }));
 
         const res = await searchPdfAdvanced(files[0], {
           query: searchWord,
@@ -4805,6 +6042,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           pageRange: searchPageRange,
           contextChars: searchContextChars,
           outputFormat: searchOutputFormat,
+          onProgress: (pct, msg) => {
+            setProcessingState((prev) => ({
+              ...prev,
+              progress: Math.max(prev.progress, Math.min(96, pct)),
+              stageMessage: msg,
+            }));
+          },
         });
         setSearchMatchesResult(res.matches);
         const url = createTrackedBlobUrl(res.blob);
@@ -4838,6 +6082,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           includeSignatureLine: letterIncludeSignLine,
         });
         const url = createTrackedBlobUrl(blob);
+        const previewUrl = blob.size <= 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const cleanLetterName = letterOutputFilename.trim().replace(/\.pdf$/i, '');
 
         setProcessingState({
@@ -4845,6 +6090,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           progress: 100,
           stageMessage: 'Business Letter PDF generated!',
           resultUrl: url,
+          previewUrl,
           resultFileName: `${cleanLetterName || 'business_letter'}.pdf`,
           resultSize: blob.size,
         });
@@ -4863,7 +6109,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             darkColor: '#0f172a',
             lightColor: '#ffffff',
           });
-          qrDataUrl = qrCanvas.toDataURL('image/png');
+          try {
+            qrDataUrl = qrCanvas.toDataURL('image/png');
+          } finally {
+            qrCanvas.width = 0;
+            qrCanvas.height = 0;
+          }
         }
         const blob = await generateEventPosterPdf({
           ...posterData,
@@ -4876,6 +6127,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           qrCaption: posterQrCaption,
         });
         const url = createTrackedBlobUrl(blob);
+        const previewUrl = blob.size <= 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const cleanPosterName = posterOutputFilename.trim().replace(/\.pdf$/i, '');
 
         setProcessingState({
@@ -4883,6 +6135,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           progress: 100,
           stageMessage: 'Event Poster PDF created!',
           resultUrl: url,
+          previewUrl,
           resultFileName: `${cleanPosterName || 'event_poster'}.pdf`,
           resultSize: blob.size,
         });
@@ -4903,72 +6156,17 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         };
 
         if (tool.id === 'qr-code-to-pdf') {
-          const canvas = await generateQrCodeCanvas(qrText, { ...qrOpts, size: Math.max(420, targetSize) });
-          const { default: jsPDF } = await import('jspdf');
-          const doc = new jsPDF({ format: qrPdfPageSize === 'letter' ? 'letter' : 'a4' });
-          const pageW = qrPdfPageSize === 'letter' ? 215.9 : 210;
-          const pageH = qrPdfPageSize === 'letter' ? 279.4 : 297;
-          const cx = pageW / 2;
-          const imgData = canvas.toDataURL('image/png');
-
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(17);
-          doc.setTextColor(15, 23, 42);
-          doc.text(qrPdfTitle.trim() || 'Smart PDF Studio — Printable QR Code', cx, 22, { align: 'center' });
-          if (qrPdfSubtitle.trim()) {
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(10.5);
-            doc.setTextColor(100, 116, 139);
-            doc.text(qrPdfSubtitle.trim(), cx, 29, { align: 'center' });
-          }
-
-          if (qrPdfLayout === 'single') {
-            const boxSize = 112;
-            const qrX = cx - boxSize / 2;
-            const qrY = 54;
-            if (qrPdfShowCutGuides) {
-              doc.setDrawColor(203, 213, 225);
-              doc.roundedRect(qrX - 8, qrY - 8, boxSize + 16, boxSize + 16, 4, 4, 'D');
-            }
-            doc.addImage(imgData, 'PNG', qrX, qrY, boxSize, boxSize);
-            if (qrPdfShowTextFooter) {
-              doc.setFontSize(9.5);
-              doc.setTextColor(71, 85, 105);
-              doc.text(`Encoded: ${qrText.slice(0, 110)}`, cx, qrY + boxSize + 18, { align: 'center', maxWidth: pageW - 40 });
-            }
-          } else {
-            const cols = 2;
-            const rows = qrPdfLayout === 'grid-6' ? 3 : 2;
-            const marginX = 18;
-            const startY = 38;
-            const cellW = (pageW - marginX * 2) / cols;
-            const cellH = (pageH - startY - 18) / rows;
-            const qrDim = Math.min(cellW - 22, cellH - 22, 68);
-
-            for (let rIdx = 0; rIdx < rows; rIdx++) {
-              for (let cIdx = 0; cIdx < cols; cIdx++) {
-                const cellX = marginX + cIdx * cellW;
-                const cellY = startY + rIdx * cellH;
-                if (qrPdfShowCutGuides) {
-                  doc.setDrawColor(203, 213, 225);
-                  doc.setLineDashPattern([2, 2], 0);
-                  doc.rect(cellX + 2, cellY + 2, cellW - 4, cellH - 4);
-                  doc.setLineDashPattern([], 0);
-                }
-                const qx = cellX + (cellW - qrDim) / 2;
-                const qy = cellY + (cellH - qrDim) / 2 - (qrPdfShowTextFooter ? 4 : 0);
-                doc.addImage(imgData, 'PNG', qx, qy, qrDim, qrDim);
-                if (qrPdfShowTextFooter) {
-                  doc.setFontSize(7.5);
-                  doc.setTextColor(71, 85, 105);
-                  doc.text(qrText.slice(0, 38), cellX + cellW / 2, qy + qrDim + 6, { align: 'center' });
-                }
-              }
-            }
-          }
-
-          const blob = doc.output('blob');
-          const url = createTrackedBlobUrl(blob);
+          const res = await generateQrCodePdf(qrText, {
+            ...qrOpts,
+            size: Math.max(420, targetSize),
+            pageSize: qrPdfPageSize,
+            layout: qrPdfLayout,
+            title: qrPdfTitle,
+            subtitle: qrPdfSubtitle,
+            showCutGuides: qrPdfShowCutGuides,
+            showTextFooter: qrPdfShowTextFooter,
+          });
+          const url = createTrackedBlobUrl(res.blob);
           const cleanQrName = qrPdfOutputFilename.trim().replace(/\.pdf$/i, '');
 
           setProcessingState({
@@ -4977,8 +6175,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             stageMessage: `Scannable QR Code PDF (${qrPdfLayout === 'single' ? 'Single Sheet' : qrPdfLayout === 'grid-4' ? '4-Up Grid' : '6-Up Grid'}) created!`,
             resultUrl: url,
             resultFileName: `${cleanQrName || 'qrcode_document'}.pdf`,
-            previewUrl: imgData,
-            resultSize: blob.size,
+            previewUrl: res.previewDataUrl,
+            resultSize: res.blob.size,
           });
         } else {
           const res = await generateQrCodeOutput(qrText, { ...qrOpts, format: qrOutputFormat });
@@ -5046,6 +6244,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           logoDataUrl: invoiceLogoUrl || undefined,
         });
         const url = createTrackedBlobUrl(blob);
+        const previewUrl = blob.size <= 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const cleanInvName = invoiceOutputFilename.trim().replace(/\.pdf$/i, '');
 
         setProcessingState({
@@ -5053,6 +6252,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           progress: 100,
           stageMessage: `${invoiceDocType} PDF generated!`,
           resultUrl: url,
+          previewUrl,
           resultFileName: `${cleanInvName || `invoice_${invoiceData.invoiceNumber}`}.pdf`,
           resultSize: blob.size,
         });
@@ -5077,6 +6277,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           includeDeclaration: resumeIncludeDeclaration,
         });
         const url = createTrackedBlobUrl(blob);
+        const previewUrl = blob.size <= 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const cleanResumeName = resumeOutputFilename.trim().replace(/\.pdf$/i, '');
 
         setProcessingState({
@@ -5084,6 +6285,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           progress: 100,
           stageMessage: 'Resume PDF built successfully!',
           resultUrl: url,
+          previewUrl,
           resultFileName: `${cleanResumeName || `${resumeData.fullName.replace(/\s+/g, '_')}_Resume`}.pdf`,
           resultSize: blob.size,
         });
@@ -5130,7 +6332,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           useCursiveSignatures: certUseCursiveSignatures,
         });
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size <= 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const cleanCertName = certOutputFilename.trim().replace(/\.pdf$/i, '');
 
         setProcessingState({
@@ -5154,14 +6356,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const cipherLabel = protectEncryptionLevel === 'rc4-128' ? '128-bit RC4' : '256-bit AES (ISO 32000-2)';
         setProcessingState((prev) => ({
           ...prev,
-          progress: 55,
+          progress: 8,
           stageMessage:
             protectMode === 'flatten-encrypt'
               ? `Flattening pages & encrypting with ${cipherLabel}...`
               : `Applying ${cipherLabel} encryption & permission flags...`,
         }));
 
-        const { blob, algorithmUsed } = await protectPdfFile(files[0], {
+        const { blob, algorithmUsed, totalOutputBytes } = await protectPdfFile(files[0], {
           userPassword: protectPassword,
           ownerPassword: protectOwnerPassword,
           permissions: {
@@ -5206,7 +6408,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           resultFileName: outName,
           previewUrl,
           originalSize: files[0].size,
-          resultSize: blob.size,
+          resultSize: totalOutputBytes ?? blob.size,
         });
         return;
       }
@@ -5215,31 +6417,34 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         if (files.length === 0) throw new Error('Please select a PDF file.');
         setProcessingState((prev) => ({
           ...prev,
-          progress: 15,
+          progress: 6,
           stageMessage:
             unlockMode === 'clean-rebuild'
               ? 'Decrypting & rebuilding unrestricted PDF...'
               : 'Verifying password & stripping restrictions...',
         }));
 
-        const { blob, pagesUnlocked, usedRebuild } = await unlockPdfFile(files[0], {
-          password: unlockPassword,
-          mode: unlockMode,
-          dpi: unlockDpi,
-          stripMetadata: unlockStripMetadata,
-          flattenForms: unlockFlattenForms,
-          pageRange: unlockPageRange,
-          onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
-          },
-        });
+        const { blob, pagesUnlocked, usedRebuild, totalOutputBytes } = await unlockPdfFile(
+          files[0],
+          {
+            password: unlockPassword,
+            mode: unlockMode,
+            dpi: unlockDpi,
+            stripMetadata: unlockStripMetadata,
+            flattenForms: unlockFlattenForms,
+            pageRange: unlockPageRange,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(98, pct)),
+                stageMessage: msg,
+              }));
+            },
+          }
+        );
 
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = unlockOutputFilename.trim()
           ? unlockOutputFilename.trim().toLowerCase().endsWith('.pdf')
             ? unlockOutputFilename.trim()
@@ -5249,12 +6454,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: `PDF unlocked (${pagesUnlocked} page${pagesUnlocked === 1 ? '' : 's'}${usedRebuild ? ', clean decrypted rebuild' : ', restrictions stripped'})!`,
+          stageMessage: `PDF unlocked (${pagesUnlocked.toLocaleString()} page${pagesUnlocked === 1 ? '' : 's'}${usedRebuild ? ', clean decrypted rebuild' : ', restrictions stripped'})!`,
           resultUrl: url,
           resultFileName: outName,
           previewUrl,
           originalSize: files[0].size,
-          resultSize: blob.size,
+          resultSize: totalOutputBytes ?? blob.size,
         });
         return;
       }
@@ -5262,7 +6467,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 37. Sign PDF & Sign Image
       if (tool.id === 'sign-pdf' || tool.id === 'sign-image') {
         if (files.length === 0) throw new Error('Please select a file to sign.');
-        setProcessingState((prev) => ({ ...prev, progress: 50, stageMessage: 'Applying digital signature stamp...' }));
+        setProcessingState((prev) => ({
+          ...prev,
+          progress: tool.id === 'sign-image' ? 40 : 6,
+          stageMessage: 'Applying digital signature stamp...',
+        }));
 
         if (sigImgMode === 'upload' && !sigUploadedDataUrl) {
           throw new Error('Please upload a signature PNG/JPG image first.');
@@ -5358,7 +6567,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         });
 
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob, previewPage || 1);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob, previewPage || 1) : undefined;
         const outName = sigPdfOutputFilename.trim()
           ? sigPdfOutputFilename.trim().toLowerCase().endsWith('.pdf')
             ? sigPdfOutputFilename.trim()
@@ -5387,7 +6596,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         let strippedAnnotsCount = 0;
         let totalPages = 0;
 
-        if (flattenMode !== 'full-raster' && files[0].size >= 60 * 1024 * 1024) {
+        const detectedFlattenPages = detectedPageCounts[files[0].name] || 0;
+        if (flattenMode !== 'full-raster' && (files[0].size > 100 * 1024 * 1024 || detectedFlattenPages >= 1500)) {
           const [{ flattenFormsDiskSlicedEngine }, { DiskSliceEncryptedPdfError }] = await Promise.all([
             import('../utilities/processors/heavyEngines/diskSliceMediumPdfTools'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
@@ -5442,7 +6652,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           totalPages = res.totalPages;
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = flattenOutputFilename.trim()
           ? (flattenOutputFilename.trim().toLowerCase().endsWith('.pdf') ? flattenOutputFilename.trim() : `${flattenOutputFilename.trim()}.pdf`)
           : `flattened_${files[0].name}`;
@@ -5496,54 +6706,59 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 40. PDF Converter (All-in-one PDF -> DOCX / XLSX / CSV / PPTX / JPG / PNG / HTML / TXT)
+      // 40. PDF Converter (All-in-one PDF -> DOCX / XLSX / CSV / PPTX / JPG / PNG / HTML / TXT; Single + Multi-PDF Batch)
       if (tool.id === 'pdf-converter') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
         setRenderedGalleryPages([]);
         setExcelPreviewRows([]);
         setOcrStats(null);
-        const base = files[0].name.replace(/\.[^/.]+$/, '');
-        setProcessingState((prev) => ({
-          ...prev,
-          progress: 55,
-          stageMessage: `Converting PDF to ${pdfConverterTarget.toUpperCase()}...`,
-        }));
+        const cleanConvCustom = pdfConverterOutputFilename.trim().replace(/\.(docx|doc|rtf|xlsx|csv|pptx|jpg|jpeg|png|html|txt|zip)$/i, '');
 
-        if (pdfConverterTarget === 'docx') {
-          const useUltraTurbo =
-            !wordAutoOcr ||
-            wordConversionMode === 'exact-visual' ||
-            files[0].size >= 40 * 1024 * 1024;
-          let wordBlob: Blob;
-          let outFileName = `${base}.${wordOutputFormat}`;
-          let totalOutBytes: number | undefined;
-          let stageSummary = `Converted PDF to Word (.${wordOutputFormat.toUpperCase()}) successfully!`;
+        const convertSinglePdfForConverter = async (
+          f: File,
+          onLocalProgress: (pct: number, msg: string) => void
+        ): Promise<{
+          blob: Blob;
+          fileName: string;
+          stageSummary: string;
+          previewUrl?: string;
+          extractedText?: string;
+          totalOutBytes?: number;
+        }> => {
+          const fBase = f.name.replace(/\.[^/.]+$/, '');
+          const nameBase = files.length === 1 && cleanConvCustom ? cleanConvCustom : fBase;
 
-          if (useUltraTurbo) {
-            const ultraRes = await pdfToWordUltraScale(files[0], {
-              format: wordOutputFormat,
-              mode: wordConversionMode,
-              fontFamily: wordFontFamily,
-              fontSize: wordFontSize,
-              lineSpacing: wordLineSpacing,
-              pageBreaks: wordPageBreaks,
-              pageRange: pdfConverterPageRange,
-              safetyMode: wordSafetyMode,
-              splitMode: 'single',
-              onProgress: (pct, msg) => {
-                setProcessingState((prev) => ({
-                  ...prev,
-                  progress: Math.max(prev.progress, Math.min(98, pct)),
-                  stageMessage: msg,
-                }));
-              },
-            });
-            wordBlob = ultraRes.blob;
-            totalOutBytes = ultraRes.totalOutputBytes ?? ultraRes.blob.size;
-            if (ultraRes.isZipArchive) outFileName = `${base}_word_parts.zip`;
-            stageSummary = `Converted ${ultraRes.totalPagesConverted.toLocaleString()} pages to Word (.${wordOutputFormat.toUpperCase()})!`;
-          } else {
-            wordBlob = await pdfToWordDocx(files[0], {
+          if (pdfConverterTarget === 'docx') {
+            const useUltraTurbo =
+              !wordAutoOcr ||
+              wordConversionMode === 'exact-visual' ||
+              f.size >= 40 * 1024 * 1024;
+            if (useUltraTurbo) {
+              const ultraRes = await pdfToWordUltraScale(f, {
+                format: wordOutputFormat,
+                mode: wordConversionMode,
+                fontFamily: wordFontFamily,
+                fontSize: wordFontSize,
+                lineSpacing: wordLineSpacing,
+                pageBreaks: wordPageBreaks,
+                pageRange: pdfConverterPageRange,
+                safetyMode: wordSafetyMode,
+                splitMode: 'single',
+                onProgress: onLocalProgress,
+              });
+              const previewUrl =
+                files.length === 1 && f.size <= 8 * 1024 * 1024
+                  ? await generatePdfThumbnailPreview(f, 1)
+                  : undefined;
+              return {
+                blob: ultraRes.blob,
+                fileName: ultraRes.isZipArchive ? `${nameBase}_word_parts.zip` : `${nameBase}.${wordOutputFormat}`,
+                stageSummary: `Converted ${ultraRes.totalPagesConverted.toLocaleString()} pages to Word (.${wordOutputFormat.toUpperCase()})!`,
+                previewUrl,
+                totalOutBytes: ultraRes.totalOutputBytes ?? ultraRes.blob.size,
+              };
+            }
+            const wordBlob = await pdfToWordDocx(f, {
               format: wordOutputFormat,
               mode: wordConversionMode,
               fontFamily: wordFontFamily,
@@ -5552,182 +6767,227 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               pageBreaks: wordPageBreaks,
               pageRange: pdfConverterPageRange,
               language: ocrPdfLang,
+              onProgress: onLocalProgress,
+            });
+            const previewUrl =
+              files.length === 1 && f.size <= 20 * 1024 * 1024
+                ? await generatePdfThumbnailPreview(f, 1)
+                : undefined;
+            return {
+              blob: wordBlob,
+              fileName: `${nameBase}.${wordOutputFormat}`,
+              stageSummary: `Converted PDF to Word (.${wordOutputFormat.toUpperCase()}) successfully!`,
+              previewUrl,
+            };
+          }
+
+          if (pdfConverterTarget === 'xlsx' || pdfConverterTarget === 'csv') {
+            const fmt = pdfConverterTarget === 'csv' ? 'csv' : 'xlsx';
+            const excelRes = await buildPdfExcelWorkbook(f, {
+              delimiterMode: excelDelimiter,
+              includeStats: excelStats,
+              sheetName: excelSheetName,
+              outputFormat: fmt,
+              sheetMode: fmt === 'xlsx' ? excelSheetMode : 'single',
+              pageRange: pdfConverterPageRange,
+              language: ocrPdfLang,
+              onProgress: onLocalProgress,
+            });
+            if (files.length === 1) setExcelPreviewRows(excelRes.previewRows);
+            return {
+              blob: excelRes.blob,
+              fileName: `${nameBase}.${fmt}`,
+              stageSummary: `Extracted PDF data to ${fmt.toUpperCase()} (${excelRes.sheetCount} sheet${excelRes.sheetCount > 1 ? 's' : ''})!`,
+            };
+          }
+
+          if (pdfConverterTarget === 'pptx') {
+            const pptBlob = await pdfToPowerPointSlides(f, {
+              theme: pptTheme,
+              ratio: pptSlideRatio,
+              title: pptTitle || fBase,
+              author: pptAuthor,
+              bulletDensity: pptBulletDensity,
+              conversionMode: pptConversionMode,
+              pageRange: pdfConverterPageRange,
+              includeCoverSlide: pptIncludeCover,
+              language: ocrPdfLang,
+              onProgress: onLocalProgress,
+            });
+            const previewUrl =
+              files.length === 1 && f.size <= 50 * 1024 * 1024
+                ? await generatePdfThumbnailPreview(f, 1)
+                : undefined;
+            return {
+              blob: pptBlob,
+              fileName: `${nameBase}.pptx`,
+              stageSummary: 'Converted PDF to PowerPoint (.pptx) successfully!',
+              previewUrl,
+            };
+          }
+
+          if (pdfConverterTarget === 'jpg' || pdfConverterTarget === 'png') {
+            const fmt = pdfConverterTarget === 'png' ? 'image/png' : 'image/jpeg';
+            const scaleFactor = imageResolutionDpi === 'ultra' ? 3.0 : imageResolutionDpi === 'high' ? 2.0 : 1.0;
+            let targetIndices: number[] | undefined = undefined;
+            if (pdfConverterPageRange && pdfConverterPageRange.trim() && pdfConverterPageRange.trim().toLowerCase() !== 'all') {
+              targetIndices = parsePageRangeList(pdfConverterPageRange, detectedPageCounts[f.name] || 100000);
+            }
+            if (imageExportScope === 'first-page') {
+              targetIndices = [targetIndices && targetIndices.length > 0 ? targetIndices[0] : 1];
+            }
+            const allImages = await convertPdfToAllImages(f, fmt, {
+              scale: scaleFactor,
+              quality: imageExportQuality,
+              pageIndices: targetIndices,
+              transparentBg: pdfConverterTarget === 'png' && imageTransparentBg,
+              maxPreviewPages: files.length === 1 ? 16 : 0,
+              onProgress: onLocalProgress,
+            });
+            if (files.length === 1) {
+              setRenderedGalleryPages(
+                allImages.pages.slice(0, 16).map((p) => ({
+                  pageNumber: p.pageNumber,
+                  dataUrl: p.dataUrl,
+                  fileName: `${nameBase}_page_${p.pageNumber}.${pdfConverterTarget}`,
+                }))
+              );
+            }
+            const wantsSingleImg = !(imageExportScope === 'all-zip' && allImages.totalRenderedPages > 1);
+            const hasSingleImgBlob = wantsSingleImg && Boolean(allImages.pages[0]?.blob);
+            const isZip = !hasSingleImgBlob;
+            const outBlob = hasSingleImgBlob ? allImages.pages[0].blob : allImages.zipBlob;
+            return {
+              blob: outBlob,
+              fileName: isZip
+                ? `${nameBase}_pages_${pdfConverterTarget}.zip`
+                : `${nameBase}_page_${allImages.pages[0]?.pageNumber || 1}.${pdfConverterTarget}`,
+              stageSummary: isZip
+                ? `Converted all ${allImages.totalRenderedPages.toLocaleString()} pages to ${pdfConverterTarget.toUpperCase()} (ZIP ready)!`
+                : `Converted page to ${pdfConverterTarget.toUpperCase()}!`,
+              previewUrl: allImages.pages[0]?.dataUrl,
+            };
+          }
+
+          if (pdfConverterTarget === 'html') {
+            const htmlBlob = await convertPdfToHtmlDocument(f, {
+              includePageImages: true,
+              pageRange: pdfConverterPageRange,
+              language: ocrPdfLang,
+              onProgress: onLocalProgress,
+            });
+            const previewText = files.length === 1 ? sanitizeHtmlPreviewText(await htmlBlob.text()) : undefined;
+            const previewUrl =
+              files.length === 1 && f.size <= 50 * 1024 * 1024
+                ? await generatePdfThumbnailPreview(f, 1)
+                : undefined;
+            return {
+              blob: htmlBlob,
+              fileName: `${nameBase}.html`,
+              stageSummary: 'Converted PDF to responsive Web HTML (.html) with layout & tables!',
+              previewUrl,
+              extractedText: previewText,
+            };
+          }
+
+          // GB-Scale Streaming Plain Text (.txt) via ocrPdfStreamEngine (zero-RAM range streaming)
+          const { runStreamingLineByLineOcrPdf } = await import(
+            '../utilities/processors/heavyEngines/ocrPdfStreamEngine'
+          );
+          const extractedTxt = await runStreamingLineByLineOcrPdf(f, {
+            format: 'txt',
+            includePageHeaders: ocrIncludePageHeaders,
+            mergeBrokenLines: ocrMergeLines,
+            pageRange: pdfConverterPageRange,
+            language: ocrPdfLang,
+            onProgress: onLocalProgress,
+          });
+          if (files.length === 1) {
+            setOcrStats({
+              totalPages: extractedTxt.totalPages,
+              scannedPages: extractedTxt.scannedPages,
+              ocrPagesRecognized: extractedTxt.ocrPagesRecognized,
+              wordCount: extractedTxt.wordCount,
             });
           }
+          return {
+            blob: extractedTxt.blob,
+            fileName: `${nameBase}.txt`,
+            stageSummary: `Extracted ${extractedTxt.wordCount.toLocaleString()} words (${extractedTxt.lineCount.toLocaleString()} lines) of plain text from PDF!`,
+            extractedText: extractedTxt.previewText,
+          };
+        };
 
-          const url = createTrackedBlobUrl(wordBlob);
-          const previewUrl =
-            files[0].size <= 8 * 1024 * 1024
-              ? await generatePdfThumbnailPreview(files[0], 1)
-              : undefined;
-          setProcessingState({
-            status: 'success',
-            progress: 100,
-            stageMessage: stageSummary,
-            resultUrl: url,
-            resultFileName: outFileName,
-            previewUrl,
-            originalSize: files[0].size,
-            resultSize: totalOutBytes ?? wordBlob.size,
-          });
-          return;
-        }
-        if (pdfConverterTarget === 'xlsx' || pdfConverterTarget === 'csv') {
-          const fmt = pdfConverterTarget === 'csv' ? 'csv' : 'xlsx';
-          const excelRes = await buildPdfExcelWorkbook(files[0], {
-            delimiterMode: excelDelimiter,
-            includeStats: excelStats,
-            sheetName: excelSheetName,
-            outputFormat: fmt,
-            sheetMode: fmt === 'xlsx' ? excelSheetMode : 'single',
-            pageRange: pdfConverterPageRange,
-            language: ocrPdfLang,
-          });
-          setExcelPreviewRows(excelRes.previewRows);
-          const url = createTrackedBlobUrl(excelRes.blob);
-          setProcessingState({
-            status: 'success',
-            progress: 100,
-            stageMessage: `Extracted PDF data to ${fmt.toUpperCase()} (${excelRes.sheetCount} sheet${excelRes.sheetCount > 1 ? 's' : ''})!`,
-            resultUrl: url,
-            resultFileName: `${base}.${fmt}`,
-            originalSize: files[0].size,
-            resultSize: excelRes.blob.size,
-          });
-          return;
-        }
-        if (pdfConverterTarget === 'pptx') {
-          const pptBlob = await pdfToPowerPointSlides(files[0], {
-            theme: pptTheme,
-            ratio: pptSlideRatio,
-            title: pptTitle,
-            author: pptAuthor,
-            bulletDensity: pptBulletDensity,
-            conversionMode: pptConversionMode,
-            pageRange: pdfConverterPageRange,
-            includeCoverSlide: pptIncludeCover,
-            onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(98, pct)),
-                stageMessage: msg,
-              }));
-            },
-          });
-          const url = createTrackedBlobUrl(pptBlob);
-          const previewUrl = await generatePdfThumbnailPreview(files[0], 1);
-          setProcessingState({
-            status: 'success',
-            progress: 100,
-            stageMessage: 'Converted PDF to PowerPoint (.pptx) successfully!',
-            resultUrl: url,
-            resultFileName: `${base}.pptx`,
-            previewUrl,
-            originalSize: files[0].size,
-            resultSize: pptBlob.size,
-          });
-          return;
-        }
-        if (pdfConverterTarget === 'jpg' || pdfConverterTarget === 'png') {
-          const fmt = pdfConverterTarget === 'png' ? 'image/png' : 'image/jpeg';
-          const scaleFactor = imageResolutionDpi === 'ultra' ? 3.0 : imageResolutionDpi === 'high' ? 2.0 : 1.0;
-          let targetIndices: number[] | undefined = undefined;
-          if (pdfConverterPageRange && pdfConverterPageRange.trim() && pdfConverterPageRange.trim().toLowerCase() !== 'all') {
-            targetIndices = parsePageRangeList(pdfConverterPageRange, detectedPageCounts[files[0].name] || 500);
-          }
-          if (imageExportScope === 'first-page') {
-            targetIndices = [targetIndices && targetIndices.length > 0 ? targetIndices[0] : 1];
-          }
-          const allImages = await convertPdfToAllImages(files[0], fmt, {
-            scale: scaleFactor,
-            quality: imageExportQuality,
-            pageIndices: targetIndices,
-            transparentBg: pdfConverterTarget === 'png' && imageTransparentBg,
-          });
-          setRenderedGalleryPages(
-            allImages.pages.map((p) => ({
-              pageNumber: p.pageNumber,
-              dataUrl: p.dataUrl,
-              fileName: `${base}_page_${p.pageNumber}.${pdfConverterTarget}`,
-            }))
-          );
-          const isZip = imageExportScope === 'all-zip' && allImages.pages.length > 1;
-          const outBlob = isZip ? allImages.zipBlob : (allImages.pages[0]?.blob || allImages.zipBlob);
-          const url = createTrackedBlobUrl(outBlob);
-          setProcessingState({
-            status: 'success',
-            progress: 100,
-            stageMessage: isZip
-              ? `Converted ${allImages.pages.length} pages to ${pdfConverterTarget.toUpperCase()} (ZIP + individual downloads ready)!`
-              : `Converted page to ${pdfConverterTarget.toUpperCase()}!`,
-            resultUrl: url,
-            resultFileName: isZip
-              ? `${base}_pages_${pdfConverterTarget}.zip`
-              : `${base}_page_${allImages.pages[0]?.pageNumber || 1}.${pdfConverterTarget}`,
-            previewUrl: allImages.pages[0]?.dataUrl,
-            originalSize: files[0].size,
-            resultSize: outBlob.size,
-          });
-          return;
-        }
-        if (pdfConverterTarget === 'html') {
-          const htmlBlob = await convertPdfToHtmlDocument(files[0], {
-            includePageImages: true,
-            pageRange: pdfConverterPageRange,
-            language: ocrPdfLang,
-          });
-          const htmlText = await htmlBlob.text();
-          const url = createTrackedBlobUrl(htmlBlob);
-          const previewUrl = await generatePdfThumbnailPreview(files[0], 1);
-          setProcessingState({
-            status: 'success',
-            progress: 100,
-            stageMessage: 'Converted PDF to responsive Web HTML (.html) with layout & tables!',
-            resultUrl: url,
-            resultFileName: `${base}.html`,
-            previewUrl,
-            extractedText: htmlText,
-            originalSize: files[0].size,
-            resultSize: htmlBlob.size,
-          });
-          return;
-        }
-
-        const extractedTxt = await extractPdfContentAdvanced(files[0], {
-          format: 'txt',
-          includePageHeaders: ocrIncludePageHeaders,
-          mergeBrokenLines: ocrMergeLines,
-          pageRange: pdfConverterPageRange,
-          language: ocrPdfLang,
-          onProgress: (pct, msg) => {
+        if (files.length > 1) {
+          const batchItems: Array<{ blob: Blob; fileName: string }> = [];
+          let totalInputBytes = 0;
+          for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
+            const f = files[i];
+            totalInputBytes += f.size;
+            const basePct = Math.round((i / files.length) * 88);
+            const spanPct = Math.max(6, Math.round(88 / files.length));
+            const prefix = `[${i + 1}/${files.length}] ${f.name}: `;
             setProcessingState((prev) => ({
               ...prev,
-              progress: pct,
-              stageMessage: msg,
+              progress: Math.max(prev.progress, basePct + 3),
+              stageMessage: `${prefix}Converting to ${pdfConverterTarget.toUpperCase()}...`,
             }));
-          },
+            const single = await convertSinglePdfForConverter(f, (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              }));
+            });
+            batchItems.push({ blob: single.blob, fileName: single.fileName });
+          }
+          const zipped = await packageBatchOutputsToZip(
+            batchItems,
+            `${files[0].name.replace(/\.[^/.]+$/, '')}_batch_${pdfConverterTarget}`,
+            cleanConvCustom
+          );
+          const url = createTrackedBlobUrl(zipped.blob);
+          setProcessingState({
+            status: 'success',
+            progress: 100,
+            stageMessage: `Converted ${files.length} PDFs to ${pdfConverterTarget.toUpperCase()} ZIP package!`,
+            resultUrl: url,
+            resultFileName: zipped.fileName,
+            originalSize: totalInputBytes,
+            resultSize: zipped.blob.size,
+          });
+          return;
+        }
+
+        setProcessingState((prev) => ({
+          ...prev,
+          progress: 5,
+          stageMessage: `Starting conversion to ${pdfConverterTarget.toUpperCase()}...`,
+        }));
+        const single = await convertSinglePdfForConverter(files[0], (pct, msg) => {
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, Math.min(98, pct)),
+            stageMessage: msg,
+          }));
         });
-        setOcrStats({
-          totalPages: extractedTxt.totalPages,
-          scannedPages: extractedTxt.scannedPages,
-          ocrPagesRecognized: extractedTxt.ocrPagesRecognized,
-          wordCount: extractedTxt.wordCount,
-        });
-        const url = createTrackedBlobUrl(extractedTxt.blob);
+        const url = createTrackedBlobUrl(single.blob);
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: `Extracted ${extractedTxt.wordCount} words of plain text from PDF!`,
+          stageMessage: single.stageSummary,
           resultUrl: url,
-          resultFileName: `${base}.txt`,
-          extractedText: extractedTxt.previewText,
+          resultFileName: single.fileName,
+          previewUrl: single.previewUrl,
+          extractedText: single.extractedText,
           originalSize: files[0].size,
-          resultSize: extractedTxt.blob.size,
+          resultSize: single.totalOutBytes ?? single.blob.size,
         });
         return;
       }
 
-      // 41. ODT / RTF / HWP / EPUB / Pages to PDF
+      // 41. ODT / RTF / HWP / EPUB / Pages to PDF (Single or Multi-File Batch)
       if (
         tool.id === 'odt-to-pdf' ||
         tool.id === 'rtf-to-pdf' ||
@@ -5736,37 +6996,184 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         tool.id === 'pages-to-pdf'
       ) {
         if (files.length === 0) throw new Error('Please upload a document file.');
-        setProcessingState((prev) => ({ ...prev, progress: 55, stageMessage: `Converting ${files[0].name} to PDF...` }));
-        const opts = { fontSize: wordFontSize, margin: wordMargin };
-        let pdfBlob: Blob;
-        if (tool.id === 'odt-to-pdf') pdfBlob = await odtToPdfDocument(files[0], opts);
-        else if (tool.id === 'rtf-to-pdf') pdfBlob = await rtfToPdfDocument(files[0], opts);
-        else if (tool.id === 'hwp-to-pdf') pdfBlob = await hwpToPdfDocument(files[0], opts);
-        else if (tool.id === 'epub-to-pdf') pdfBlob = await epubToPdfDocument(files[0], opts);
-        else pdfBlob = await pagesToPdfDocument(files[0], opts);
-
-        const url = createTrackedBlobUrl(pdfBlob);
-        const previewUrl = await generatePdfThumbnailPreview(pdfBlob);
+        const converted: Array<{ blob: Blob; baseName: string }> = [];
+        let totalInputBytes = 0;
+        for (let i = 0; i < files.length; i++) {
+          checkBatchCancelled();
+          const f = files[i];
+          totalInputBytes += f.size;
+          const basePct = Math.round((i / files.length) * 86);
+          const spanPct = Math.max(8, Math.round(86 / files.length));
+          const prefix = files.length > 1 ? `[${i + 1}/${files.length}] ${f.name}: ` : '';
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, basePct + 5),
+            stageMessage: `${prefix}Converting ${f.name} to PDF...`,
+          }));
+          const opts = {
+            fontSize: wordFontSize,
+            margin: wordMargin,
+            paperSize: docPaperSize,
+            orientation: docOrientation,
+            showPageNumbers: docShowPageNumbers,
+            onProgress: (pct: number, msg: string) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              }));
+            },
+          };
+          let pdfBlob: Blob;
+          if (tool.id === 'odt-to-pdf') pdfBlob = await odtToPdfDocument(f, opts);
+          else if (tool.id === 'rtf-to-pdf') pdfBlob = await rtfToPdfDocument(f, opts);
+          else if (tool.id === 'hwp-to-pdf') pdfBlob = await hwpToPdfDocument(f, opts);
+          else if (tool.id === 'epub-to-pdf') pdfBlob = await epubToPdfDocument(f, opts);
+          else pdfBlob = await pagesToPdfDocument(f, opts);
+          converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
+        }
+        const finalRes = await finalizeBatchConvertedPdfs(converted, docOutputFilename, batchConvertOutputMode);
+        const url = createTrackedBlobUrl(finalRes.blob);
+        const previewUrl =
+          !finalRes.isZip && finalRes.blob.size <= 50 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(finalRes.blob)
+            : undefined;
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: 'Converted document to PDF cleanly!',
+          stageMessage:
+            files.length > 1
+              ? `Converted ${files.length} documents (${finalRes.isZip ? 'Separate PDFs ZIP' : 'Combined PDF'}) cleanly!`
+              : 'Converted document to PDF cleanly!',
           resultUrl: url,
-          resultFileName: `${files[0].name.replace(/\.[^/.]+$/, '')}.pdf`,
+          resultFileName: finalRes.fileName,
           previewUrl,
-          originalSize: files[0].size,
-          resultSize: pdfBlob.size,
+          originalSize: totalInputBytes,
+          resultSize: finalRes.blob.size,
         });
         return;
       }
 
-      // 42. ODS to PDF & CSV to PDF
+      // 42. ODS to PDF & CSV to PDF (Full 13-Control Parity with Excel + Batch Multi-File)
       if (tool.id === 'ods-to-pdf' || tool.id === 'csv-to-pdf') {
         if (files.length === 0) throw new Error('Please upload a spreadsheet or CSV file.');
-        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Formatting table rows into PDF...' }));
-        const pdfBlob = await excelToPdfDocument(files[0], {
-          orientation: excelPdfOrientation,
-          showGrid: excelShowGrid,
+        const converted: Array<{ blob: Blob; baseName: string }> = [];
+        let totalInputBytes = 0;
+        for (let i = 0; i < files.length; i++) {
+          checkBatchCancelled();
+          const f = files[i];
+          totalInputBytes += f.size;
+          const basePct = Math.round((i / files.length) * 86);
+          const spanPct = Math.max(8, Math.round(86 / files.length));
+          const prefix = files.length > 1 ? `[${i + 1}/${files.length}] ${f.name}: ` : '';
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, basePct + 4),
+            stageMessage: `${prefix}Formatting table rows into PDF...`,
+          }));
+          const pdfBlob = await excelToPdfDocument(f, {
+            orientation: excelPdfOrientation,
+            paperSize: excelPdfPaperSize,
+            showGrid: excelShowGrid,
+            repeatHeader: excelPdfRepeatHeader,
+            hasHeaderRow: excelPdfHasHeaderRow,
+            includePageNumbers: excelPdfIncludePageNums,
+            showSheetBanner: excelPdfShowBanner,
+            fontScale: excelPdfFontScale,
+            tableTheme: excelPdfTableTheme,
+            sheetFilter: excelPdfSheetFilter,
+            csvDelimiter: excelPdfCsvDelimiter,
+            rowLimit: excelPdfRowLimit > 0 ? excelPdfRowLimit : undefined,
+            skipEmptyRows: excelPdfSkipEmptyRows,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              }));
+            },
+          });
+          converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
+        }
+        const finalRes = await finalizeBatchConvertedPdfs(converted, excelPdfOutputFilename, batchConvertOutputMode);
+        const url = createTrackedBlobUrl(finalRes.blob);
+        const previewUrl =
+          !finalRes.isZip && finalRes.blob.size <= 50 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(finalRes.blob)
+            : undefined;
+        setProcessingState({
+          status: 'success',
+          progress: 100,
+          stageMessage:
+            files.length > 1
+              ? `Converted ${files.length} spreadsheets (${finalRes.isZip ? 'Separate PDFs ZIP' : 'Combined PDF'}) cleanly!`
+              : 'Spreadsheet table converted to PDF!',
+          resultUrl: url,
+          resultFileName: finalRes.fileName,
+          previewUrl,
+          originalSize: totalInputBytes,
+          resultSize: finalRes.blob.size,
+        });
+        return;
+      }
+
+      // 43. ODP to PDF (Single or Multi-File Batch)
+      if (tool.id === 'odp-to-pdf') {
+        if (files.length === 0) throw new Error('Please upload an OpenOffice Impress (.odp) file.');
+        const converted: Array<{ blob: Blob; baseName: string }> = [];
+        let totalInputBytes = 0;
+        for (let i = 0; i < files.length; i++) {
+          checkBatchCancelled();
+          const f = files[i];
+          totalInputBytes += f.size;
+          const basePct = Math.round((i / files.length) * 86);
+          const spanPct = Math.max(8, Math.round(86 / files.length));
+          const prefix = files.length > 1 ? `[${i + 1}/${files.length}] ${f.name}: ` : '';
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, basePct + 6),
+            stageMessage: `${prefix}Rendering presentation slides to PDF...`,
+          }));
+          const pdfBlob = await odpToPdfDocument(f, {
+            theme: pptTheme,
+            onProgress: (pct, msg) => {
+              setProcessingState((prev) => ({
+                ...prev,
+                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
+                stageMessage: `${prefix}${msg}`,
+              }));
+            },
+          });
+          converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
+        }
+        const finalRes = await finalizeBatchConvertedPdfs(converted, docOutputFilename, batchConvertOutputMode);
+        const url = createTrackedBlobUrl(finalRes.blob);
+        const previewUrl =
+          !finalRes.isZip && finalRes.blob.size <= 50 * 1024 * 1024
+            ? await generatePdfThumbnailPreview(finalRes.blob)
+            : undefined;
+        setProcessingState({
+          status: 'success',
+          progress: 100,
+          stageMessage:
+            files.length > 1
+              ? `Converted ${files.length} ODP decks (${finalRes.isZip ? 'Separate PDFs ZIP' : 'Combined PDF'})!`
+              : 'ODP slides converted to PDF!',
+          resultUrl: url,
+          resultFileName: finalRes.fileName,
+          previewUrl,
+          originalSize: totalInputBytes,
+          resultSize: finalRes.blob.size,
+        });
+        return;
+      }
+
+      // 44. ZIP to PDF (Fault-Isolated Streaming Merger — Returns Blob directly!)
+      if (tool.id === 'zip-to-pdf') {
+        if (files.length === 0) throw new Error('Please select a ZIP archive file.');
+        setProcessingState((prev) => ({ ...prev, progress: 8, stageMessage: 'Extracting archive entries into PDF pages...' }));
+        const blob = await zipToPdfDocument(files[0], {
+          includeManifest: zipIncludeManifest,
           onProgress: (pct, msg) => {
             setProcessingState((prev) => ({
               ...prev,
@@ -5775,55 +7182,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             }));
           },
         });
-        const url = createTrackedBlobUrl(pdfBlob);
-        const previewUrl = pdfBlob.size <= 80 * 1024 * 1024 ? await generatePdfThumbnailPreview(pdfBlob) : undefined;
-        setProcessingState({
-          status: 'success',
-          progress: 100,
-          stageMessage: 'Spreadsheet table converted to PDF!',
-          resultUrl: url,
-          resultFileName: `${files[0].name.replace(/\.[^/.]+$/, '')}.pdf`,
-          previewUrl,
-          originalSize: files[0].size,
-          resultSize: pdfBlob.size,
-        });
-        return;
-      }
-
-      // 43. ODP to PDF
-      if (tool.id === 'odp-to-pdf') {
-        if (files.length === 0) throw new Error('Please upload an OpenOffice Impress (.odp) file.');
-        setProcessingState((prev) => ({ ...prev, progress: 60, stageMessage: 'Rendering presentation slides to PDF...' }));
-        const pdfBlob = await odpToPdfDocument(files[0], { theme: pptTheme });
-        const url = createTrackedBlobUrl(pdfBlob);
-        const previewUrl = await generatePdfThumbnailPreview(pdfBlob);
-        setProcessingState({
-          status: 'success',
-          progress: 100,
-          stageMessage: 'ODP slides converted to PDF!',
-          resultUrl: url,
-          resultFileName: `${files[0].name.replace(/\.[^/.]+$/, '')}.pdf`,
-          previewUrl,
-          originalSize: files[0].size,
-          resultSize: pdfBlob.size,
-        });
-        return;
-      }
-
-      // 44. ZIP to PDF
-      if (tool.id === 'zip-to-pdf') {
-        if (files.length === 0) throw new Error('Please select a ZIP archive file.');
-        setProcessingState((prev) => ({ ...prev, progress: 55, stageMessage: 'Extracting archive entries into PDF pages...' }));
-        const pdfBytes = await zipToPdfDocument(files[0], zipIncludeManifest);
-        const blob = uint8ArrayToBlob(pdfBytes);
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl =
+          blob.size <= 50 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
+        const cleanZipOutName = docOutputFilename.trim().replace(/\.pdf$/i, '');
         setProcessingState({
           status: 'success',
           progress: 100,
           stageMessage: 'ZIP archive contents compiled into PDF!',
           resultUrl: url,
-          resultFileName: `${files[0].name.replace(/\.[^/.]+$/, '')}_bundle.pdf`,
+          resultFileName: `${cleanZipOutName || `${files[0].name.replace(/\.[^/.]+$/, '')}_bundle`}.pdf`,
           previewUrl,
           originalSize: files[0].size,
           resultSize: blob.size,
@@ -5848,9 +7216,24 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           pageScope: editPdfScope,
           pageRange: editPdfPageRange,
         };
-        const elementsToApply = editPdfElements.length > 0 ? editPdfElements : [currentElement];
+        let elementsToApply: PdfEditElement[];
+        if (editPdfElements.length > 0) {
+          const lastEl = editPdfElements[editPdfElements.length - 1];
+          const hasUnsavedCurrent =
+            currentElement.text.trim().length > 0 &&
+            (lastEl.text !== currentElement.text ||
+              lastEl.placement !== currentElement.placement ||
+              lastEl.xPercent !== currentElement.xPercent ||
+              lastEl.yPercent !== currentElement.yPercent ||
+              lastEl.pageScope !== currentElement.pageScope ||
+              lastEl.pageRange !== currentElement.pageRange);
+          elementsToApply = hasUnsavedCurrent ? [...editPdfElements, currentElement] : editPdfElements;
+        } else {
+          elementsToApply = [currentElement];
+        }
         let blob: Blob;
-        if (files[0].size >= 60 * 1024 * 1024) {
+        const detectedEditPages = detectedPageCounts[files[0].name] || 0;
+        if (files[0].size >= 60 * 1024 * 1024 || detectedEditPages >= 400) {
           const [{ editPdfDiskSlicedEngine }, { DiskSliceEncryptedPdfError }] = await Promise.all([
             import('../utilities/processors/heavyEngines/diskSliceMediumPdfTools'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
@@ -5874,7 +7257,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           blob = uint8ArrayToBlob(editedBytes);
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = editPdfOutputFilename.trim()
           ? (editPdfOutputFilename.trim().toLowerCase().endsWith('.pdf') ? editPdfOutputFilename.trim() : `${editPdfOutputFilename.trim()}.pdf`)
           : `edited_${files[0].name}`;
@@ -5892,33 +7275,64 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         return;
       }
 
-      // 46. PDF Reader (Sequential single-document load + skip unused ZIP + detached copy)
+      // 46. PDF Reader (Instant Streaming Info + Lazy On-Demand Page Rendering — Mobile OOM Safe!)
       if (tool.id === 'pdf-reader') {
         if (files.length === 0) throw new Error('Please select a PDF file to read.');
         const isMobileReader =
           typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+        const readerScale = isMobileReader ? 1.1 : 1.35;
+
         setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Reading PDF metadata...' }));
-        const info = await getPdfInfo(files[0]);
-        setProcessingState((prev) => ({ ...prev, progress: 35, stageMessage: 'Extracting searchable text...' }));
-        const pagesText = await getPdfPagesContent(files[0]);
-        setProcessingState((prev) => ({ ...prev, progress: 55, stageMessage: 'Rendering reader pages...' }));
-        const rendered = await convertPdfToAllImages(files[0], 'image/jpeg', {
-          scale: isMobileReader ? 1.1 : 1.35,
-          quality: 0.85,
-          skipZip: true,
+        const info = await getPdfInfo(files[0], {
+          includeWordStats: false,
+          includeFonts: false,
+          includeAllPages: false,
           onProgress: (pct, msg) => {
             setProcessingState((prev) => ({
               ...prev,
-              progress: Math.max(prev.progress, Math.min(95, 55 + Math.round(pct * 0.4))),
+              progress: Math.max(prev.progress, Math.min(40, Math.round(15 + pct * 0.25))),
               stageMessage: msg,
             }));
           },
         });
-        const combinedPages = rendered.pages.map((imgPage, idx) => ({
-          pageNumber: imgPage.pageNumber,
-          text: pagesText[idx]?.text || '',
-          imageUrl: imgPage.dataUrl,
-        }));
+        checkBatchCancelled();
+
+        const totalPages = Math.max(1, info.pageCount || 1);
+        setProcessingState((prev) => ({ ...prev, progress: 45, stageMessage: 'Extracting searchable text...' }));
+        // Cap bulk text extraction on giant PDFs so Reader opens swiftly on mobile
+        const maxBulkTextPages = isMobileReader ? 120 : 300;
+        let pagesText: Array<{ pageNumber: number; text: string }> = [];
+        try {
+          const rangeLimit = `1-${Math.min(totalPages, maxBulkTextPages)}`;
+          const allTextPages = await getPdfPagesContent(files[0], rangeLimit);
+          pagesText = allTextPages.slice(0, maxBulkTextPages);
+        } catch {
+          pagesText = [];
+        }
+        checkBatchCancelled();
+
+        // Pre-render ONLY the first 2 pages upfront; remaining pages render lazily on-demand as user navigates!
+        setProcessingState((prev) => ({ ...prev, progress: 72, stageMessage: 'Rendering opening pages...' }));
+        const initialRenderCount = Math.min(2, totalPages);
+        const initialImages = new Map<number, string>();
+        for (let p = 1; p <= initialRenderCount; p++) {
+          checkBatchCancelled();
+          try {
+            const dataUrl = await renderSinglePdfReaderPage(files[0], p, readerScale);
+            initialImages.set(p, dataUrl);
+          } catch {
+            // fallback if page render fails
+          }
+        }
+
+        const combinedPages = Array.from({ length: totalPages }, (_, idx) => {
+          const pageNum = idx + 1;
+          return {
+            pageNumber: pageNum,
+            text: pagesText[idx]?.text || '',
+            imageUrl: initialImages.get(pageNum),
+          };
+        });
         setReaderPages(combinedPages);
         setReaderActivePage(1);
         setInspectedInfo(info);
@@ -5937,7 +7351,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         setProcessingState({
           status: 'success',
           progress: 100,
-          stageMessage: `Loaded ${combinedPages.length} pages in Reader!`,
+          stageMessage: `Loaded ${combinedPages.length} page${combinedPages.length === 1 ? '' : 's'} in Reader (instant on-demand rendering)!`,
           resultUrl: origUrl,
           resultFileName: files[0].name,
           previewUrl: combinedPages[0]?.imageUrl,
@@ -5966,7 +7380,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         };
         let blob: Blob;
         let filledAcroCount = 0;
-        if (files[0].size >= 60 * 1024 * 1024) {
+        const hasAcroFormInput = Object.values(formFieldValues).some(
+          (v) => v && v.trim().length > 0 && v !== 'false'
+        );
+        if (files[0].size > 100 * 1024 * 1024 || (files[0].size >= 60 * 1024 * 1024 && !hasAcroFormInput)) {
           const [{ formFillerDiskSlicedEngine }, { DiskSliceEncryptedPdfError }] = await Promise.all([
             import('../utilities/processors/heavyEngines/diskSliceMediumPdfTools'),
             import('../utilities/processors/heavyEngines/diskSlicePdfSplitter'),
@@ -5994,7 +7411,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           filledAcroCount = res.filledAcroCount;
         }
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = formOutputFilename.trim()
           ? (formOutputFilename.trim().toLowerCase().endsWith('.pdf') ? formOutputFilename.trim() : `${formOutputFilename.trim()}.pdf`)
           : `filled_${files[0].name}`;
@@ -6047,7 +7464,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           `${shareTitle}\nFile: ${files[0].name} (${formatBytes(blob.size)})\n${shareNote}`,
           { size: 320, margin: 3, errorCorrectionLevel: 'M', darkColor: '#072a66', lightColor: '#ffffff' }
         );
-        const qrDataUrl = qrCanvas.toDataURL('image/png');
+        let qrDataUrl = '';
+        try {
+          qrDataUrl = qrCanvas.toDataURL('image/png');
+        } finally {
+          qrCanvas.width = 0;
+          qrCanvas.height = 0;
+        }
         setShareQrUrl(qrDataUrl);
         setShareStatusMsg('');
         setProcessingState({
@@ -6095,7 +7518,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         });
         const blob = uint8ArrayToBlob(outBytes);
         const url = createTrackedBlobUrl(blob);
-        const previewUrl = await generatePdfThumbnailPreview(blob);
+        const previewUrl = blob.size < 35 * 1024 * 1024 ? await generatePdfThumbnailPreview(blob) : undefined;
         const outName = sigReqOutputFilename.trim()
           ? sigReqOutputFilename.trim().toLowerCase().endsWith('.pdf')
             ? sigReqOutputFilename.trim()
@@ -6118,21 +7541,19 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 50. Repair PDF
       if (tool.id === 'repair-pdf') {
         if (files.length === 0) throw new Error('Please select a PDF file to repair.');
-        const isMobRepair =
-          typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
-        const maxRepairMb = isMobRepair ? 75 : 180;
-        if (files[0].size > maxRepairMb * 1024 * 1024) {
-          throw new Error(
-            `This PDF (${Math.round(files[0].size / (1024 * 1024))} MB) exceeds the safe in-memory limit (${maxRepairMb} MB) for Repair PDF on this device. Try Split PDF first to recover sections cleanly.`
-          );
-        }
         setProcessingState((prev) => ({
           ...prev,
-          progress: 55,
-          stageMessage: repairDeepMode ? 'Running deep visual page recovery...' : 'Rebuilding PDF objects & cross-reference table...',
+          progress: 20,
+          stageMessage: repairDeepMode ? 'Running streaming deep visual page recovery...' : 'Rebuilding PDF objects & cross-reference table...',
         }));
-        const repairedBytes = await repairPdfDocument(files[0], repairDeepMode);
-        const blob = uint8ArrayToBlob(repairedBytes);
+        const repairedOut = await repairPdfDocument(files[0], repairDeepMode, (pct, msg) => {
+          setProcessingState((prev) => ({
+            ...prev,
+            progress: Math.max(prev.progress, Math.min(98, pct)),
+            stageMessage: msg,
+          }));
+        });
+        const blob = repairedOut instanceof Blob ? repairedOut : uint8ArrayToBlob(repairedOut);
         const url = createTrackedBlobUrl(blob);
         setProcessingState({
           status: 'success',
@@ -6173,11 +7594,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 52. Remove Background
       if (tool.id === 'remove-background') {
         if (files.length === 0) throw new Error('Please select an image file.');
+        const override = removeBgOverrideRef.current;
+        removeBgOverrideRef.current = null;
+        const effectiveAlgo = override?.algorithm ?? removeBgAlgorithm;
+        const effectiveQuality = override?.quality ?? removeBgQuality;
+        setRemoveBgFallbackUsed(false);
         setProcessingState((prev) => ({
           ...prev,
           progress: 8,
           stageMessage:
-            removeBgAlgorithm === 'ai-subject'
+            effectiveAlgo === 'ai-subject'
               ? 'Preparing Smart Subject Cutout...'
               : 'Removing background cleanly...',
         }));
@@ -6185,8 +7611,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const res = await removeImageBackground(files[0], {
           tolerance: removeBgTolerance,
           sampleMode: removeBgMode,
-          algorithm: removeBgAlgorithm,
-          modelQuality: removeBgQuality,
+          algorithm: effectiveAlgo,
+          modelQuality: effectiveQuality,
           customColorHex: removeBgCustomHex,
           feather: removeBgFeather,
           replacementBg: removeBgReplacement,
@@ -6200,6 +7626,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             }));
           },
         });
+        setRemoveBgFallbackUsed(res.engineUsed === 'flood-fill-fallback');
         const url = createTrackedBlobUrl(res.blob);
         const ext = fmtExt(outFmt);
         const engineNote =
@@ -6350,34 +7777,37 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         // Batch Multi-Photo Processing (OPFS streaming ZIP OR Multi-Page Printable PDF with UI yields)
         const totalOrigSize = files.reduce((acc, f) => acc + f.size, 0);
         if (photoOutputFormat === 'application/pdf') {
-          const { PDFDocument } = await import('pdf-lib');
-          const mergedPdf = await PDFDocument.create();
+          const { StreamingPdf14ImageBuilder } = await import(
+            '../utilities/processors/heavyEngines/heavyStreamUtils'
+          );
+          const pdfBuilder = new StreamingPdf14ImageBuilder();
           let lastLabel = 'Standard';
           for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
             setProcessingState((prev) => ({
               ...prev,
               progress: Math.round(15 + ((i + 1) / files.length) * 75),
               stageMessage: `Enhancing photo ${i + 1} of ${files.length} for PDF...`,
             }));
             await new Promise((r) => setTimeout(r, 0));
+            checkBatchCancelled();
             const res = await editPhotoWithFilters(files[i], {
               ...sharedEditOpts,
               format: 'image/jpeg',
             });
+            checkBatchCancelled();
             lastLabel = res.appliedEnhanceLabel;
             const imgBytes = new Uint8Array(await res.blob.arrayBuffer());
-            const embedded = await mergedPdf.embedJpg(imgBytes);
             const maxPt = 842;
             const ptScale = Math.min(1, maxPt / Math.max(res.width, res.height));
             const pageW = Math.max(72, Math.round(res.width * ptScale));
             const pageH = Math.max(72, Math.round(res.height * ptScale));
-            const page = mergedPdf.addPage([pageW, pageH]);
-            page.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
+            pdfBuilder.addJpegPage(imgBytes, res.width, res.height, pageW, pageH);
           }
-          const pdfBytes = await mergedPdf.save();
-          const pdfBlob = new Blob([pdfBytes as Uint8Array<ArrayBuffer>], { type: 'application/pdf' });
-          const url = createTrackedBlobUrl(pdfBlob);
+          checkBatchCancelled();
           const cleanName = imageOutputFilename.trim().replace(/\.[^/.]+$/, '') || 'enhanced_photos_batch';
+          const pdfBlob = pdfBuilder.finish(cleanName);
+          const url = createTrackedBlobUrl(pdfBlob);
           setProcessingState({
             status: 'success',
             progress: 100,
@@ -6398,16 +7828,19 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const zipBuilder = new OpfsStreamingZipBuilder({ expectedBytes: totalOrigSize });
           try {
             for (let i = 0; i < files.length; i++) {
+              checkBatchCancelled();
               setProcessingState((prev) => ({
                 ...prev,
                 progress: Math.round(15 + ((i + 1) / files.length) * 75),
                 stageMessage: `Enhancing photo ${i + 1} of ${files.length}...`,
               }));
               await new Promise((r) => setTimeout(r, 0));
+              checkBatchCancelled();
               const res = await editPhotoWithFilters(files[i], {
                 ...sharedEditOpts,
                 format: photoOutputFormat,
               });
+              checkBatchCancelled();
               lastLabel = res.appliedEnhanceLabel;
               const cleanItemName = files[i].name.replace(/\.[^/.]+$/, '');
               await zipBuilder.addFile(`${String(i + 1).padStart(2, '0')}_${cleanItemName}_enhanced.${outExt}`, res.blob);
@@ -6426,16 +7859,19 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const { default: JSZip } = await import('jszip');
           const zip = new JSZip();
           for (let i = 0; i < files.length; i++) {
+            checkBatchCancelled();
             setProcessingState((prev) => ({
               ...prev,
               progress: Math.round(15 + ((i + 1) / files.length) * 75),
               stageMessage: `Enhancing photo ${i + 1} of ${files.length}...`,
             }));
             await new Promise((r) => setTimeout(r, 0));
+            checkBatchCancelled();
             const res = await editPhotoWithFilters(files[i], {
               ...sharedEditOpts,
               format: photoOutputFormat,
             });
+            checkBatchCancelled();
             lastLabel = res.appliedEnhanceLabel;
             const cleanItemName = files[i].name.replace(/\.[^/.]+$/, '');
             zip.file(`${String(i + 1).padStart(2, '0')}_${cleanItemName}_enhanced.${outExt}`, res.blob);
@@ -6598,6 +8034,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       }
 
       throw new Error('Please provide input files or fill in required fields.');
+      } finally {
+        unregisterBatchCancel();
+      }
       };
       await executeToolWithFiles(preparedFiles);
     } catch (err: unknown) {
@@ -6674,6 +8113,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           errorMessage: rawMsg,
         });
       }
+    } finally {
+      if (wakeLockSentinel) {
+        void wakeLockSentinel.release().catch(() => {});
+      }
     }
   };
 
@@ -6700,6 +8143,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setFiles([]);
     setVisibleFileListLimit(40);
     setFolderScanStatus('');
+    setRemoveBgFallbackUsed(false);
+    removeBgOverrideRef.current = null;
     setProcessingState({
       status: 'idle',
       progress: 0,
@@ -6734,6 +8179,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setExcelPreviewRows([]);
     setOcrStats(null);
     setMergeFileRanges([]);
+    setImgToPdfRotations([]);
     setDetectedPageCounts({});
     setOrganizeThumbnails({});
     setOrganizePlan([]);
@@ -6794,7 +8240,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     return blob;
   };
 
-  const handleDownload = async () => {
+  const handleDownload = async (preferDirectPicker = false) => {
     if (!processingState.resultUrl || !processingState.resultFileName) return;
     const safeName = sanitizeDownloadFilename(processingState.resultFileName);
     const resultUrl = processingState.resultUrl;
@@ -6817,6 +8263,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     try {
       const outcome = await saveBlobReliably(() => resolveLiveResultBlob(resultUrl), safeName, {
         existingBlobUrl: resultUrl,
+        preferDirectPicker,
         onProgress: (pct, writtenBytes, totalBytes) => {
           setDownloadProgressPct(pct);
           if (totalBytes && totalBytes >= 50 * 1024 * 1024 && typeof writtenBytes === 'number') {
@@ -6922,27 +8369,59 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const releaseCopyCanvas = () => {
+          canvas.width = 0;
+          canvas.height = 0;
+        };
         try {
-          const w = img.naturalWidth || img.width;
-          const h = img.naturalHeight || img.height;
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
           if (!w || !h) {
             reject(new Error('Invalid image dimensions'));
             return;
           }
-          const canvas = document.createElement('canvas');
+          const maxCopySide = 3000;
+          if (Math.max(w, h) > maxCopySide) {
+            const scale = maxCopySide / Math.max(w, h);
+            w = Math.max(1, Math.round(w * scale));
+            h = Math.max(1, Math.round(h * scale));
+          }
           canvas.width = w;
           canvas.height = h;
           const ctx = canvas.getContext('2d');
           if (!ctx) {
+            releaseCopyCanvas();
             reject(new Error('Canvas context unavailable'));
             return;
           }
           ctx.drawImage(img, 0, 0, w, h);
-          canvas.toBlob((blob) => {
-            if (blob) resolve(blob);
+          const fallbackFromDataUrl = (): Blob | null => {
+            try {
+              const dataUrl = canvas.toDataURL('image/png');
+              const bin = atob(dataUrl.split(',')[1] || '');
+              const arr = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+              return new Blob([arr], { type: 'image/png' });
+            } catch {
+              return null;
+            }
+          };
+          if (typeof canvas.toBlob === 'function') {
+            canvas.toBlob((blob) => {
+              const finalBlob = blob || fallbackFromDataUrl();
+              releaseCopyCanvas();
+              if (finalBlob) resolve(finalBlob);
+              else reject(new Error('PNG encoding failed'));
+            }, 'image/png');
+          } else {
+            const finalBlob = fallbackFromDataUrl();
+            releaseCopyCanvas();
+            if (finalBlob) resolve(finalBlob);
             else reject(new Error('PNG encoding failed'));
-          }, 'image/png');
+          }
         } catch (err) {
+          releaseCopyCanvas();
           reject(err);
         }
       };
@@ -7669,10 +9148,19 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         subtitle: t.ws.subTextOrHtml,
       };
     }
-    if (tool.inputType === 'image' || tool.inputType === 'multiple-images' || tool.id === 'color-picker' || tool.id === 'sign-image') {
+    if (
+      tool.inputType === 'image' ||
+      tool.inputType === 'multiple-images' ||
+      tool.id === 'color-picker' ||
+      tool.id === 'sign-image' ||
+      tool.id === 'scan-to-pdf'
+    ) {
       return {
         accept: 'image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp,.svg,.heic,.heif,.avif',
-        headline: tool.inputType === 'multiple-images' ? t.ws.headlineMultiImages : t.ws.headlineSingleImage,
+        headline:
+          tool.inputType === 'multiple-images' || tool.id === 'scan-to-pdf'
+            ? t.ws.headlineMultiImages
+            : t.ws.headlineSingleImage,
         subtitle: t.ws.subImages,
       };
     }
@@ -8083,9 +9571,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     multiple={
                       tool.inputType === 'multiple-pdf' ||
                       tool.inputType === 'multiple-images' ||
-                      tool.id === 'compare-pdfs'
+                      tool.id === 'compare-pdfs' ||
+                      BATCH_CONVERT_TO_PDF_IDS.has(tool.id) ||
+                      BATCH_CONVERT_FROM_PDF_IDS.has(tool.id)
                     }
-                    accept={tool.id === 'jpg-to-pdf' ? undefined : fileConfig.accept}
+                    accept={OPEN_MOBILE_PICKER_IDS.has(tool.id) ? undefined : fileConfig.accept}
                     onChange={handleFileInput}
                     className="hidden"
                   />
@@ -8162,8 +9652,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   <p className="text-[11px] sm:text-xs text-[#64748b] dark:text-slate-400 max-w-xl">
                     {tool.id === 'jpg-to-pdf'
                       ? currentLang === 'hi'
-                        ? 'JPG, JPEG, PNG, WebP, BMP, GIF सब एक साथ चुनें · फोल्डर से स्पेसिफिक या 40,000+ इमेज बिना 100-फाइल मोबाइल गैलरी लिमिट के सेलेक्ट करें'
-                        : 'Select JPG, JPEG, PNG, WebP, BMP, GIF together · Pick specific images from any folder or 40,000+ at once (bypasses mobile 100-file gallery cap)'
+                        ? 'JPG, JPEG, PNG, WebP, BMP, GIF, HEIC/HEIF सब एक साथ चुनें · फोल्डर से स्पेसिफिक या 40,000+ इमेज बिना 100-फाइल मोबाइल गैलरी लिमिट के सेलेक्ट करें'
+                        : 'Select JPG, JPEG, PNG, WebP, BMP, GIF, HEIC/HEIF together · Pick specific images from any folder or 40,000+ at once (bypasses mobile 100-file gallery cap)'
                       : fileConfig.subtitle}
                   </p>
                 </div>
@@ -8220,7 +9710,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       {(tool.inputType === 'multiple-pdf' ||
                         tool.inputType === 'multiple-images' ||
                         tool.id === 'compare-pdfs' ||
-                        tool.id === 'scan-to-pdf') && (
+                        tool.id === 'scan-to-pdf' ||
+                        BATCH_CONVERT_TO_PDF_IDS.has(tool.id) ||
+                        BATCH_CONVERT_FROM_PDF_IDS.has(tool.id)) && (
                         <label
                           htmlFor={tool.id === 'scan-to-pdf' ? 'scan-file-input' : 'workspace-file-input'}
                           className="px-3 py-1 rounded-lg bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] text-white normal-case text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow-xs transition"
@@ -8333,6 +9825,77 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                             </button>
                           </>
                         )}
+                        {tool.id === 'jpg-to-pdf' && files.length <= 250 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setImgToPdfRotations((prev) => {
+                                  const next = files.map((_, i) => prev[i] ?? 0);
+                                  next[idx] = ((next[idx] || 0) + 90) % 360;
+                                  return next;
+                                })
+                              }
+                              title={currentLang === 'hi' ? '90° दाएँ घुमाएँ' : tx('Rotate 90° CW')}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition cursor-pointer ${
+                                ((imgToPdfRotations[idx] || 0) % 360) !== 0
+                                  ? 'bg-[#072a66] text-white dark:bg-[#0c3b8c]'
+                                  : 'bg-[#072a66]/10 hover:bg-[#072a66] text-[#072a66] hover:text-white dark:bg-[#0c3b8c]/60 dark:text-blue-100 dark:hover:bg-[#1049ad]'
+                              }`}
+                            >
+                              <RotateCw className="w-3 h-3" />
+                              {((imgToPdfRotations[idx] || 0) % 360) !== 0 && (
+                                <span>{imgToPdfRotations[idx] % 360}°</span>
+                              )}
+                            </button>
+                            {files.length > 1 && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => moveFileInList(idx, idx - 1)}
+                                  title={tx('Move Up')}
+                                  className="p-1.5 rounded-lg bg-[#072a66]/10 hover:bg-[#072a66] text-[#072a66] hover:text-white dark:bg-[#0c3b8c]/60 dark:text-blue-100 dark:hover:bg-[#1049ad] disabled:opacity-30 transition cursor-pointer"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === files.length - 1}
+                                  onClick={() => moveFileInList(idx, idx + 1)}
+                                  title={tx('Move Down')}
+                                  className="p-1.5 rounded-lg bg-[#072a66]/10 hover:bg-[#072a66] text-[#072a66] hover:text-white dark:bg-[#0c3b8c]/60 dark:text-blue-100 dark:hover:bg-[#1049ad] disabled:opacity-30 transition cursor-pointer"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </>
+                        )}
+                        {(BATCH_CONVERT_TO_PDF_IDS.has(tool.id) ||
+                          BATCH_CONVERT_FROM_PDF_IDS.has(tool.id)) &&
+                          files.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveFileInList(idx, idx - 1)}
+                              title={tx('Move Up')}
+                              className="p-1.5 rounded-lg bg-[#072a66]/10 hover:bg-[#072a66] text-[#072a66] hover:text-white dark:bg-[#0c3b8c]/60 dark:text-blue-100 dark:hover:bg-[#1049ad] disabled:opacity-30 transition cursor-pointer"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === files.length - 1}
+                              onClick={() => moveFileInList(idx, idx + 1)}
+                              title={tx('Move Down')}
+                              className="p-1.5 rounded-lg bg-[#072a66]/10 hover:bg-[#072a66] text-[#072a66] hover:text-white dark:bg-[#0c3b8c]/60 dark:text-blue-100 dark:hover:bg-[#1049ad] disabled:opacity-30 transition cursor-pointer"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={() => removeFile(idx)}
@@ -8347,6 +9910,50 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       </div>
                     </div>
                   ))}
+
+                  {BATCH_CONVERT_TO_PDF_IDS.has(tool.id) && files.length > 1 && (
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#172b4d] dark:text-slate-300">
+                        {currentLang === 'hi'
+                          ? `बैच आउटपुट (${files.length} फ़ाइलें):`
+                          : tx(`Batch Output (${files.length} files):`)}
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setBatchConvertOutputMode('combine')}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                            batchConvertOutputMode === 'combine'
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                              : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {currentLang === 'hi' ? '1 PDF में जोड़ें' : tx('Combine into 1 PDF')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBatchConvertOutputMode('zip')}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                            batchConvertOutputMode === 'zip'
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                              : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {currentLang === 'hi' ? 'अलग-अलग PDF (.ZIP)' : tx('Separate PDFs (.ZIP)')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {BATCH_CONVERT_FROM_PDF_IDS.has(tool.id) && files.length > 1 && (
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-[#172b4d] dark:text-slate-300">
+                      <span className="font-semibold">
+                        {currentLang === 'hi'
+                          ? `बैच मोड (${files.length} PDF): सभी फ़ाइलें कन्वर्ट होकर 1 .ZIP पैकेज में डाउनलोड होंगी`
+                          : tx(`Batch Mode (${files.length} PDFs): All files convert together into 1 .ZIP archive`)}
+                      </span>
+                    </div>
+                  )}
 
                   {files.length > 60 && visibleFileListLimit < files.length && (
                     <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 text-xs text-[#475569] dark:text-slate-300">
@@ -8524,12 +10131,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
                       <input
                         type="range"
-                        min={10}
+                        min={4}
                         max={maxTargetKb}
-                        step={5}
-                        value={Math.min(Math.max(10, targetSizeKb), maxTargetKb)}
+                        step={2}
+                        value={Math.min(Math.max(4, targetSizeKb), maxTargetKb)}
                         onChange={(e) => {
-                          const nextKb = Math.max(10, parseInt(e.target.value, 10) || 20);
+                          const nextKb = Math.max(4, parseInt(e.target.value, 10) || 20);
                           setTargetSizeKb(nextKb);
                           setTargetSizeInput(String(nextKb));
                         }}
@@ -8537,7 +10144,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       />
 
                       <div className="flex justify-between text-[10px] font-medium text-[#072a66]/80 dark:text-blue-300">
-                        <span>10 KB</span>
+                        <span>4 KB</span>
                         <span>{t.ws.sizeRangeHint}</span>
                         <span>{maxTargetKb} KB</span>
                       </div>
@@ -8549,20 +10156,20 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         <div className="flex items-center gap-2">
                           <input
                             type="number"
-                            min={10}
+                            min={4}
                             step={5}
                             value={targetSizeInput}
                             onChange={(e) => {
                               const raw = e.target.value;
                               setTargetSizeInput(raw);
                               const num = parseInt(raw, 10);
-                              if (Number.isFinite(num) && num >= 10) {
+                              if (Number.isFinite(num) && num >= 4) {
                                 setTargetSizeKb(num);
                               }
                             }}
                             onBlur={() => {
                               const num = parseInt(targetSizeInput, 10);
-                              const clamped = Math.max(10, Number.isFinite(num) ? num : 50);
+                              const clamped = Math.max(4, Number.isFinite(num) ? num : 50);
                               setTargetSizeKb(clamped);
                               setTargetSizeInput(String(clamped));
                             }}
@@ -8663,7 +10270,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                               {tx('Edge Crispness & Text Sharpening')}
                             </div>
                             <div className="text-[10px] text-slate-500 dark:text-blue-200/80">
-                              {tx('Multi-step HD resize + Pareto clarity boost for 10 KB–500 KB photos')}
+                              {tx('Multi-step HD resize + Pareto clarity boost for 4 KB–500 KB photos')}
                             </div>
                           </div>
                           <input
@@ -9060,7 +10667,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {[
-                      { label: tx('Instagram (1080×1080)'), w: 1080, h: 1080 },
+                      { label: tx('Square Social Post (1080×1080)'), w: 1080, h: 1080 },
                       { label: tx('Story (1080×1920)'), w: 1080, h: 1920 },
                       { label: tx('Full HD (1920×1080)'), w: 1920, h: 1080 },
                       { label: tx('Avatar (400×400)'), w: 400, h: 400 },
@@ -9125,28 +10732,30 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </button>
                 </div>
 
-                {/* Interactive Live Crop Overlay Preview */}
+                {/* Interactive Live Crop Overlay Preview (tight to rendered image bounds — 1:1 on portrait & landscape) */}
                 {uploadedImageUrl && (
-                  <div className="relative rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-slate-900 flex items-center justify-center max-h-48">
-                    <img src={uploadedImageUrl} alt="Crop preview" className="max-h-48 w-full object-contain opacity-45" />
-                    <div
-                      className="absolute border-2 border-cyan-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] pointer-events-none"
-                      style={
-                        imgCropMode === 'box'
-                          ? {
-                              left: `${imgCropXPct}%`,
-                              top: `${imgCropYPct}%`,
-                              width: `${imgCropWPct}%`,
-                              height: `${imgCropHPct}%`,
-                            }
-                          : {
-                              left: `${imgCropMarginLeft}%`,
-                              top: `${imgCropMarginTop}%`,
-                              width: `${Math.max(10, 100 - imgCropMarginLeft - imgCropMarginRight)}%`,
-                              height: `${Math.max(10, 100 - imgCropMarginTop - imgCropMarginBottom)}%`,
-                            }
-                      }
-                    />
+                  <div className="rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-slate-900 flex items-center justify-center p-1">
+                    <div className="relative inline-block overflow-hidden max-w-full">
+                      <img src={uploadedImageUrl} alt="Crop preview" className="block max-h-48 sm:max-h-56 max-w-full w-auto h-auto opacity-45 select-none" />
+                      <div
+                        className="absolute border-2 border-cyan-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] pointer-events-none"
+                        style={
+                          imgCropMode === 'box'
+                            ? {
+                                left: `${imgCropXPct}%`,
+                                top: `${imgCropYPct}%`,
+                                width: `${imgCropWPct}%`,
+                                height: `${imgCropHPct}%`,
+                              }
+                            : {
+                                left: `${imgCropMarginLeft}%`,
+                                top: `${imgCropMarginTop}%`,
+                                width: `${Math.max(10, 100 - imgCropMarginLeft - imgCropMarginRight)}%`,
+                                height: `${Math.max(10, 100 - imgCropMarginTop - imgCropMarginBottom)}%`,
+                              }
+                        }
+                      />
+                    </div>
                   </div>
                 )}
 
@@ -9158,23 +10767,43 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       </span>
                       <div className="grid grid-cols-4 sm:grid-cols-7 gap-1">
                         {([
-                          { id: 'free', label: tx('Free'), w: 80, h: 80 },
-                          { id: '1:1', label: '1:1', w: 65, h: 65 },
-                          { id: '16:9', label: '16:9', w: 90, h: 50 },
-                          { id: '4:3', label: '4:3', w: 80, h: 60 },
-                          { id: '3:2', label: '3:2', w: 84, h: 56 },
-                          { id: '4:5', label: '4:5', w: 60, h: 75 },
-                          { id: '9:16', label: '9:16', w: 45, h: 80 },
+                          { id: 'free', label: tx('Free'), ratio: null },
+                          { id: '1:1', label: '1:1', ratio: 1 },
+                          { id: '16:9', label: '16:9', ratio: 16 / 9 },
+                          { id: '4:3', label: '4:3', ratio: 4 / 3 },
+                          { id: '3:2', label: '3:2', ratio: 3 / 2 },
+                          { id: '4:5', label: '4:5', ratio: 4 / 5 },
+                          { id: '9:16', label: '9:16', ratio: 9 / 16 },
                         ] as const).map((ar) => (
                           <button
                             key={ar.id}
                             type="button"
                             onClick={() => {
                               setImgCropAspect(ar.id);
-                              setImgCropWPct(ar.w);
-                              setImgCropHPct(ar.h);
-                              setImgCropXPct(Math.round((100 - ar.w) / 2));
-                              setImgCropYPct(Math.round((100 - ar.h) / 2));
+                              if (!ar.ratio) {
+                                setImgCropWPct(80);
+                                setImgCropHPct(80);
+                                setImgCropXPct(10);
+                                setImgCropYPct(10);
+                                return;
+                              }
+                              const imgRatio =
+                                uploadedImageDims && uploadedImageDims.height > 0
+                                  ? uploadedImageDims.width / uploadedImageDims.height
+                                  : 1;
+                              let wPct = 86;
+                              let hPct = 86;
+                              if (ar.ratio >= imgRatio) {
+                                wPct = 86;
+                                hPct = Math.max(10, Math.min(96, Math.round((86 * imgRatio) / ar.ratio)));
+                              } else {
+                                hPct = 86;
+                                wPct = Math.max(10, Math.min(96, Math.round((86 * ar.ratio) / imgRatio)));
+                              }
+                              setImgCropWPct(wPct);
+                              setImgCropHPct(hPct);
+                              setImgCropXPct(Math.round((100 - wPct) / 2));
+                              setImgCropYPct(Math.round((100 - hPct) / 2));
                             }}
                             className={`py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
                               imgCropAspect === ar.id
@@ -9486,17 +11115,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     typeof navigator !== 'undefined' &&
                     (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ||
                       (((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8) <= 4));
-                  const canDirectFile =
-                    typeof window !== 'undefined' &&
-                    window.self === window.top &&
-                    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
                   const ultraZeroCopyEligible =
                     mergeMode !== 'interleave' &&
                     mergePageSizeMode === 'original' &&
                     !mergeAddDividerPages &&
                     !mergeAddPageNumbers &&
                     !mergeAddTocPage;
-                  const effectiveDirectMergeSave = mergeDirectSavePref === true;
 
                   return (
                     <div className="space-y-3">
@@ -9533,25 +11157,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                             </button>
                           ))}
                         </div>
-
-                        {canDirectFile && ultraZeroCopyEligible && (
-                          <label className="flex items-start gap-2 pt-1 cursor-pointer text-xs text-[#172b4d] dark:text-slate-300">
-                            <input
-                              type="checkbox"
-                              checked={effectiveDirectMergeSave}
-                              onChange={(e) => setMergeDirectSavePref(e.target.checked)}
-                              className="mt-0.5 rounded accent-[#072a66] dark:accent-blue-500 w-4 h-4 cursor-pointer"
-                            />
-                            <span>
-                              <strong className="font-semibold">
-                                {tx('Direct-to-Disk Save (0 MB Browser Quota)')}
-                              </strong>{' '}
-                              <span className="text-[11px] text-[#64748b] dark:text-slate-400">
-                                {tx('Streams the merged PDF directly onto your SSD/HDD for 1 GB–10 GB+ jobs.')}
-                              </span>
-                            </span>
-                          </label>
-                        )}
 
                         {!ultraZeroCopyEligible && totalMergeMb >= 200 && (
                           <div className="text-[11px] text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
@@ -9705,6 +11310,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           rotationPageScope === 'all' ||
                           (rotationPageScope === 'odd' && pg % 2 === 1) ||
                           (rotationPageScope === 'even' && pg % 2 === 0) ||
+                          (rotationPageScope === 'landscape' && thumbOrientationMap[pg] === 'landscape') ||
+                          (rotationPageScope === 'portrait' && thumbOrientationMap[pg] === 'portrait') ||
                           (rotationPageScope === 'custom' && customList.includes(pg));
                         const hasOverrides = Object.values(rotatePerPageAngles).some((v) => v % 360 !== 0);
                         const previewDeg = hasOverrides ? (override || 0) : appliesByScope ? globalSigned : 0;
@@ -9729,6 +11336,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                               <img
                                 src={thumb}
                                 alt={`Page ${pg}`}
+                                onLoad={(e) => {
+                                  const img = e.currentTarget;
+                                  const orient = img.naturalWidth > img.naturalHeight ? 'landscape' : 'portrait';
+                                  setThumbOrientationMap((prev) =>
+                                    prev[pg] === orient ? prev : { ...prev, [pg]: orient }
+                                  );
+                                }}
                                 className="max-h-14 max-w-full object-contain transition-transform duration-200"
                                 style={{ transform: `rotate(${previewDeg}deg)` }}
                               />
@@ -9847,7 +11461,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       <input
                         type="file"
                         accept="image/*"
-                        onChange={(e) => setWatermarkLogoFile(e.target.files?.[0] || null)}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] || null;
+                          if (f && f.size === 0) {
+                            setWatermarkLogoFile(null);
+                          } else {
+                            setWatermarkLogoFile(f);
+                          }
+                          e.target.value = '';
+                        }}
                         className="w-full text-xs text-[#172b4d] dark:text-slate-300 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-[#072a66] hover:file:bg-[#0a3885] dark:file:bg-[#0c3b8c] file:text-white cursor-pointer"
                       />
                       {watermarkLogoFile && (
@@ -10630,17 +12252,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 typeof navigator !== 'undefined' &&
                 (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ||
                   (((navigator as unknown as { deviceMemory?: number }).deviceMemory ?? 8) <= 4));
-              const canDirectFile =
-                typeof window !== 'undefined' &&
-                window.self === window.top &&
-                typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
-              const canDirectDir =
-                typeof window !== 'undefined' &&
-                window.self === window.top &&
-                typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
-              const directSupportedForMode = splitMode === 'range' ? canDirectFile : canDirectDir;
-              const effectiveDirectSave = splitDirectSavePref === true;
-
               const everyPageOverLimit = splitMode === 'every-page' && rangeSummary.count > 2000;
               const estTargetParts =
                 splitFile && splitTargetSizeMb > 0
@@ -10954,29 +12565,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     ))}
                   </div>
 
-                  {directSupportedForMode && (
-                    <label className="flex items-start gap-2 pt-1 cursor-pointer text-xs text-[#172b4d] dark:text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={effectiveDirectSave}
-                        onChange={(e) => setSplitDirectSavePref(e.target.checked)}
-                        className="mt-0.5 rounded accent-[#072a66] dark:accent-cyan-500 w-4 h-4 cursor-pointer"
-                      />
-                      <span>
-                        <strong className="font-semibold">
-                          {splitMode === 'range'
-                            ? tx('Direct-to-Disk Save (0 MB Browser Quota)')
-                            : tx('Direct-to-Folder Save (No Giant ZIP)')}
-                        </strong>{' '}
-                        <span className="text-[11px] text-[#64748b] dark:text-slate-400">
-                          {splitMode === 'range'
-                            ? tx('Streams the split PDF directly into your chosen file for 1 GB–10 GB+ jobs.')
-                            : tx('Saves each split PDF straight into a folder on your SSD without building a giant ZIP.')}
-                        </span>
-                      </span>
-                    </label>
-                  )}
-
                   {isMobileOrLowRamEnv && splitFileSizeMb >= 500 && (
                     <div className="text-[11px] text-[#475569] dark:text-slate-300 bg-white/80 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5">
                       {tx(
@@ -11210,9 +12798,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 {/* Visual Page Grid marking pages for deletion */}
                 {files[0] && detectedPageCounts[files[0].name] > 0 && removeMode !== 'blank' && (
                   <div className="space-y-1.5">
-                    <span className="text-[11px] font-semibold text-[#64748b] dark:text-slate-400">
+                    <span className="block text-[11px] font-semibold text-[#64748b] dark:text-slate-400">
                       Click pages below to toggle deletion ({removeMode === 'odd' || removeMode === 'even' ? tx('preset active — click switches to Custom') : tx('red = deleted')})
                     </span>
+                    {detectedPageCounts[files[0].name] > 24 && (
+                      <p className="text-[11px] text-[#0b5ed7] dark:text-cyan-400">
+                        {tx('Showing first 24 pages — type page numbers or ranges above for pages 25+')} ({detectedPageCounts[files[0].name].toLocaleString()} {t.ws.pagePlural})
+                      </p>
+                    )}
                     <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-56 overflow-y-auto p-1">
                       {Array.from({ length: Math.min(24, detectedPageCounts[files[0].name]) }, (_, i) => i + 1).map((pNum) => {
                         const total = detectedPageCounts[files[0].name];
@@ -11220,11 +12813,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         if (removeMode === 'odd') isTargeted = pNum % 2 === 1;
                         else if (removeMode === 'even') isTargeted = pNum % 2 === 0;
                         else if (removeMode === 'keep-only') {
-                          const keepSet = pagesToRemoveInput.trim() ? new Set(parsePageRangeList(pagesToRemoveInput, total)) : new Set<number>();
-                          isTargeted = !keepSet.has(pNum);
+                          isTargeted = pagesToRemoveInput.trim()
+                            ? !isPageInSelectionStringFast(pagesToRemoveInput, pNum, total)
+                            : true;
                         } else {
-                          const delSet = pagesToRemoveInput.trim() ? new Set(parsePageRangeList(pagesToRemoveInput, total)) : new Set<number>();
-                          isTargeted = delSet.has(pNum);
+                          isTargeted = pagesToRemoveInput.trim()
+                            ? isPageInSelectionStringFast(pagesToRemoveInput, pNum, total)
+                            : false;
                         }
 
                         return (
@@ -11234,10 +12829,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                             onClick={() => {
                               let baseStr = pagesToRemoveInput;
                               if (removeMode === 'odd') {
-                                baseStr = Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 1).join(', ');
+                                baseStr =
+                                  total <= 5000
+                                    ? Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 1).join(', ')
+                                    : '';
                                 setRemoveMode('custom');
                               } else if (removeMode === 'even') {
-                                baseStr = Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 0).join(', ');
+                                baseStr =
+                                  total <= 5000
+                                    ? Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 0).join(', ')
+                                    : '';
                                 setRemoveMode('custom');
                               }
                               setPagesToRemoveInput(togglePageInSelectionString(baseStr, pNum, total));
@@ -11289,285 +12890,34 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               </div>
             )}
 
-            {/* 10. Organize PDF (Visual Page Manager) */}
+            {/* 10. Organize PDF (Isolated Lazy-Loaded Visual Page Manager — 50,000+ Pages & 2 GB+ Ready) */}
             {tool.id === 'organize-pdf' && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[10px] uppercase font-bold text-[#64748b] dark:text-slate-400 mr-1">{tx('Quick Actions:')}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReorderOrder('reverse');
-                      setOrganizePlan((prev) => {
-                        const next = [...prev].reverse();
-                        setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                        return next;
-                      });
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#072a66] text-white text-xs font-bold cursor-pointer hover:bg-[#0a3885] transition"
-                  >
-                    {tx('Reverse All')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOrganizePlan((prev) => {
-                        const odds = prev.filter((_, i) => i % 2 === 0);
-                        const evens = prev.filter((_, i) => i % 2 === 1);
-                        const next = [...odds, ...evens];
-                        setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                        return next;
-                      });
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-slate-200 text-xs font-semibold cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700"
-                  >
-                    {tx('Odd Pages First')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOrganizePlan((prev) => {
-                        const evens = prev.filter((_, i) => i % 2 === 1);
-                        const odds = prev.filter((_, i) => i % 2 === 0);
-                        const next = [...evens, ...odds];
-                        setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                        return next;
-                      });
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-slate-200 text-xs font-semibold cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700"
-                  >
-                    {tx('Even Pages First')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setOrganizePlan((prev) => prev.map((p) => ({ ...p, rotation: (p.rotation + 90) % 360 })))
-                    }
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-slate-200 text-xs font-semibold cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1"
-                  >
-                    <RotateCw className="w-3 h-3" />
-                    <span>{tx('Rotate All 90°')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const total = files[0] ? detectedPageCounts[files[0].name] || organizePlan.length : 3;
-                      const reset = Array.from({ length: total }, (_, i) => ({
-                        uid: `reset-${i + 1}-${Date.now()}`,
-                        sourcePage: i + 1,
-                        rotation: 0,
-                      }));
-                      setOrganizePlan(reset);
-                      setCustomOrderInput(reset.map((x) => x.sourcePage).join(', '));
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 text-xs font-semibold cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700"
-                  >
-                    {tx('Reset Order')}
-                  </button>
-                </div>
-
-                {/* Sequence Input Bar synced with visual cards */}
-                <div className="flex flex-wrap sm:flex-nowrap gap-2 items-center">
-                  <input
-                    type="text"
-                    value={customOrderInput}
-                    onChange={(e) => {
-                      setReorderOrder('custom');
-                      setCustomOrderInput(e.target.value);
-                    }}
-                    placeholder="e.g. 3, 1, 2"
-                    className="flex-1 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs sm:text-sm font-mono focus:outline-hidden focus:border-[#072a66] dark:focus:border-cyan-400"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const total = files[0] ? detectedPageCounts[files[0].name] || 999 : 999;
-                      const parsed: Array<{ uid: string; sourcePage: number | 'blank'; rotation: number }> = [];
-                      customOrderInput.split(',').forEach((rawTok, tIdx) => {
-                        const tok = rawTok.trim();
-                        if (!tok) return;
-                        if (tok.toUpperCase() === 'B') {
-                          parsed.push({ uid: `seq-b-${tIdx}-${Date.now()}`, sourcePage: 'blank', rotation: 0 });
-                        } else if (tok.includes('-')) {
-                          const [aRaw, bRaw] = tok.split('-');
-                          const a = parseInt(aRaw.trim(), 10);
-                          const b = parseInt(bRaw.trim(), 10);
-                          if (Number.isFinite(a) && Number.isFinite(b)) {
-                            const lo = Math.max(1, Math.min(total, a));
-                            const hi = Math.max(1, Math.min(total, b));
-                            if (a <= b) {
-                              for (let p = lo; p <= hi; p++) {
-                                parsed.push({ uid: `seq-${p}-${tIdx}-${Date.now()}-${Math.random()}`, sourcePage: p, rotation: 0 });
-                              }
-                            } else {
-                              for (let p = hi; p >= lo; p--) {
-                                parsed.push({ uid: `seq-${p}-${tIdx}-${Date.now()}-${Math.random()}`, sourcePage: p, rotation: 0 });
-                              }
-                            }
-                          }
-                        } else {
-                          const n = parseInt(tok, 10);
-                          if (Number.isFinite(n) && n >= 1 && n <= total) {
-                            parsed.push({ uid: `seq-${n}-${tIdx}-${Date.now()}-${Math.random()}`, sourcePage: n, rotation: 0 });
-                          }
-                        }
-                      });
-                      if (parsed.length > 0) {
-                        setOrganizePlan(parsed);
-                      }
-                    }}
-                    className="px-3.5 py-2.5 rounded-xl bg-[#072a66] hover:bg-[#0a3885] text-white text-xs font-bold cursor-pointer shrink-0 transition"
-                  >
-                    {tx('Apply Sequence')}
-                  </button>
-                </div>
-
-                {/* Interactive Visual Page Grid */}
-                {organizePlan.length > 0 && (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 max-h-80 overflow-y-auto p-1">
-                    {organizePlan.map((item, idx) => (
-                      <div
-                        key={item.uid}
-                        className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 flex flex-col items-center gap-1.5 shadow-2xs"
-                      >
-                        <div className="w-full flex items-center justify-between text-[10px] font-bold">
-                          <span className="px-1.5 py-0.5 rounded bg-[#072a66] text-white">#{idx + 1}</span>
-                          <span className="text-[#64748b] dark:text-slate-400">
-                            {item.sourcePage === 'blank' ? 'Blank' : `Orig P${item.sourcePage}`}
-                            {item.rotation > 0 ? ` • ${item.rotation}°` : ''}
-                          </span>
-                        </div>
-
-                        <div className="w-full h-24 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-100 dark:border-slate-700 flex items-center justify-center overflow-hidden">
-                          {item.sourcePage === 'blank' ? (
-                            <span className="text-[11px] font-semibold text-slate-400">{tx('Blank Sheet')}</span>
-                          ) : organizeThumbnails[item.sourcePage] ? (
-                            <img
-                              src={organizeThumbnails[item.sourcePage]}
-                              alt={`Page ${item.sourcePage}`}
-                              style={{ transform: `rotate(${item.rotation}deg)` }}
-                              className="max-w-full max-h-full object-contain transition-transform"
-                            />
-                          ) : (
-                            <span className="text-xs font-bold text-slate-400">{tx('Page')} {item.sourcePage}</span>
-                          )}
-                        </div>
-
-                        <div className="w-full grid grid-cols-6 gap-1">
-                          <button
-                            type="button"
-                            title={tx('Move Left')}
-                            disabled={idx === 0}
-                            onClick={() => {
-                              setOrganizePlan((prev) => {
-                                const next = [...prev];
-                                [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-                                setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                                return next;
-                              });
-                            }}
-                            className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-30 flex items-center justify-center cursor-pointer"
-                          >
-                            <ChevronLeft className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title={tx('Move Right')}
-                            disabled={idx === organizePlan.length - 1}
-                            onClick={() => {
-                              setOrganizePlan((prev) => {
-                                const next = [...prev];
-                                [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
-                                setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                                return next;
-                              });
-                            }}
-                            className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-30 flex items-center justify-center cursor-pointer"
-                          >
-                            <ChevronRight className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title={tx('Rotate +90° CW')}
-                            onClick={() =>
-                              setOrganizePlan((prev) =>
-                                prev.map((p, i) => (i === idx ? { ...p, rotation: (p.rotation + 90) % 360 } : p))
-                              )
-                            }
-                            className="p-1 rounded bg-blue-50 dark:bg-cyan-950/60 hover:bg-blue-100 text-[#072a66] dark:text-cyan-300 flex items-center justify-center cursor-pointer"
-                          >
-                            <RotateCw className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title={tx('Clone Page Here')}
-                            onClick={() => {
-                              setOrganizePlan((prev) => {
-                                const clone = { ...item, uid: `dup-${Date.now()}-${Math.random()}` };
-                                const next = [...prev.slice(0, idx + 1), clone, ...prev.slice(idx + 1)];
-                                setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                                return next;
-                              });
-                            }}
-                            className="p-1 rounded bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 flex items-center justify-center cursor-pointer"
-                          >
-                            <Copy className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title={tx('Insert Blank Page After')}
-                            onClick={() => {
-                              setOrganizePlan((prev) => {
-                                const blank = { uid: `blank-${Date.now()}-${Math.random()}`, sourcePage: 'blank' as const, rotation: 0 };
-                                const next = [...prev.slice(0, idx + 1), blank, ...prev.slice(idx + 1)];
-                                setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                                return next;
-                              });
-                            }}
-                            className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[#172b4d] dark:text-slate-300 flex items-center justify-center cursor-pointer"
-                          >
-                            <Plus className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title={tx('Remove Page')}
-                            disabled={organizePlan.length <= 1}
-                            onClick={() => {
-                              setOrganizePlan((prev) => {
-                                const next = prev.filter((_, i) => i !== idx);
-                                setCustomOrderInput(next.map((x) => (x.sourcePage === 'blank' ? 'B' : x.sourcePage)).join(', '));
-                                return next;
-                              });
-                            }}
-                            className="p-1 rounded bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 text-rose-600 dark:text-rose-400 disabled:opacity-30 flex items-center justify-center cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center gap-2 py-8 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#072a66] dark:text-cyan-400" />
+                    <span>{tx('Loading visual page organizer...')}</span>
                   </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                  <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={organizeAddPageNumbers}
-                      onChange={(e) => setOrganizeAddPageNumbers(e.target.checked)}
-                      className="rounded accent-[#072a66] dark:accent-cyan-500 w-4 h-4 cursor-pointer"
-                    />
-                    <span>{tx('Stamp Fresh Page Numbers (1 / N) After Organizing')}</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={organizeOutputFilename}
-                    onChange={(e) => setOrganizeOutputFilename(e.target.value)}
-                    placeholder={tx('Output filename (optional)')}
-                    className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
-                  />
-                </div>
-              </div>
+                }
+              >
+                <OrganizePdfWorkspace
+                  file={files[0] || null}
+                  organizePlan={organizePlan}
+                  setOrganizePlan={setOrganizePlan}
+                  customOrderInput={customOrderInput}
+                  setCustomOrderInput={setCustomOrderInput}
+                  setReorderOrder={setReorderOrder}
+                  organizeAddPageNumbers={organizeAddPageNumbers}
+                  setOrganizeAddPageNumbers={setOrganizeAddPageNumbers}
+                  organizeOutputFilename={organizeOutputFilename}
+                  setOrganizeOutputFilename={setOrganizeOutputFilename}
+                  detectedPageCount={files[0] ? detectedPageCounts[files[0].name] || 0 : 0}
+                  onDetectedPageCount={(fileName, count) =>
+                    setDetectedPageCounts((prev) => (prev[fileName] === count ? prev : { ...prev, [fileName]: count }))
+                  }
+                  tx={tx}
+                />
+              </Suspense>
             )}
 
             {/* 11. Duplicate Pages */}
@@ -11630,62 +12980,74 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
                 {/* Clickable Visual Page Selector Grid for Duplicate Pages */}
                 {files[0] && detectedPageCounts[files[0].name] > 0 && duplicatePlacement !== 'repeat-deck' && (
-                  <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-52 overflow-y-auto p-1">
-                    {Array.from({ length: Math.min(24, detectedPageCounts[files[0].name]) }, (_, i) => i + 1).map((pNum) => {
-                      const total = detectedPageCounts[files[0].name];
-                      let isDup = false;
-                      if (duplicateScope === 'all') isDup = true;
-                      else if (duplicateScope === 'first') isDup = pNum === 1;
-                      else if (duplicateScope === 'last') isDup = pNum === total;
-                      else if (duplicateScope === 'odd') isDup = pNum % 2 === 1;
-                      else if (duplicateScope === 'even') isDup = pNum % 2 === 0;
-                      else {
-                        const set = new Set(parsePageRangeList(duplicatePagesInput || '1', total));
-                        isDup = set.has(pNum);
-                      }
+                  <div className="space-y-1.5">
+                    {detectedPageCounts[files[0].name] > 24 && (
+                      <p className="text-[11px] text-[#0b5ed7] dark:text-cyan-400">
+                        {tx('Showing first 24 pages — type page numbers or ranges above for pages 25+')} ({detectedPageCounts[files[0].name].toLocaleString()} {t.ws.pagePlural})
+                      </p>
+                    )}
+                    <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-52 overflow-y-auto p-1">
+                      {Array.from({ length: Math.min(24, detectedPageCounts[files[0].name]) }, (_, i) => i + 1).map((pNum) => {
+                        const total = detectedPageCounts[files[0].name];
+                        let isDup = false;
+                        if (duplicateScope === 'all') isDup = true;
+                        else if (duplicateScope === 'first') isDup = pNum === 1;
+                        else if (duplicateScope === 'last') isDup = pNum === total;
+                        else if (duplicateScope === 'odd') isDup = pNum % 2 === 1;
+                        else if (duplicateScope === 'even') isDup = pNum % 2 === 0;
+                        else {
+                          isDup = isPageInSelectionStringFast(duplicatePagesInput || '1', pNum, total);
+                        }
 
-                      return (
-                        <button
-                          key={pNum}
-                          type="button"
-                          onClick={() => {
-                            let baseStr = duplicatePagesInput || '1';
-                            if (duplicateScope === 'all') {
-                              baseStr = `1-${total}`;
-                            } else if (duplicateScope === 'first') {
-                              baseStr = '1';
-                            } else if (duplicateScope === 'last') {
-                              baseStr = String(total);
-                            } else if (duplicateScope === 'odd') {
-                              baseStr = Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 1).join(', ');
-                            } else if (duplicateScope === 'even') {
-                              baseStr = Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 0).join(', ');
-                            }
-                            setDuplicateScope('custom');
-                            setDuplicatePagesInput(togglePageInSelectionString(baseStr, pNum, total) || String(pNum));
-                          }}
-                          className={`relative rounded-xl border p-1.5 transition cursor-pointer flex flex-col items-center ${
-                            isDup
-                              ? 'border-[#072a66] dark:border-cyan-400 bg-blue-50/80 dark:bg-cyan-950/50 ring-2 ring-[#072a66]/20'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 opacity-65 hover:opacity-100'
-                          }`}
-                        >
-                          {organizeThumbnails[pNum] ? (
-                            <img src={organizeThumbnails[pNum]} alt={`Page ${pNum}`} className="w-full h-14 object-contain rounded bg-white" />
-                          ) : (
-                            <div className="w-full h-14 rounded bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs font-bold text-slate-400">
-                              P{pNum}
-                            </div>
-                          )}
-                          <span className="mt-1 text-[10px] font-bold text-[#172b4d] dark:text-slate-200">{tx('Page')} {pNum}</span>
-                          {isDup && (
-                            <span className="absolute top-1 right-1 px-1.5 py-0.5 rounded bg-[#072a66] dark:bg-[#0c3b8c] text-white text-[9px] font-bold">
-                              {duplicateCopies}x
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
+                        return (
+                          <button
+                            key={pNum}
+                            type="button"
+                            onClick={() => {
+                              let baseStr = duplicatePagesInput || '1';
+                              if (duplicateScope === 'all') {
+                                baseStr = `1-${total}`;
+                              } else if (duplicateScope === 'first') {
+                                baseStr = '1';
+                              } else if (duplicateScope === 'last') {
+                                baseStr = String(total);
+                              } else if (duplicateScope === 'odd') {
+                                baseStr =
+                                  total <= 5000
+                                    ? Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 1).join(', ')
+                                    : '';
+                              } else if (duplicateScope === 'even') {
+                                baseStr =
+                                  total <= 5000
+                                    ? Array.from({ length: total }, (_, k) => k + 1).filter((k) => k % 2 === 0).join(', ')
+                                    : '';
+                              }
+                              setDuplicateScope('custom');
+                              setDuplicatePagesInput(togglePageInSelectionString(baseStr, pNum, total) || String(pNum));
+                            }}
+                            className={`relative rounded-xl border p-1.5 transition cursor-pointer flex flex-col items-center ${
+                              isDup
+                                ? 'border-[#072a66] dark:border-cyan-400 bg-blue-50/80 dark:bg-cyan-950/50 ring-2 ring-[#072a66]/20'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 opacity-65 hover:opacity-100'
+                            }`}
+                          >
+                            {organizeThumbnails[pNum] ? (
+                              <img src={organizeThumbnails[pNum]} alt={`Page ${pNum}`} className="w-full h-14 object-contain rounded bg-white" />
+                            ) : (
+                              <div className="w-full h-14 rounded bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs font-bold text-slate-400">
+                                P{pNum}
+                              </div>
+                            )}
+                            <span className="mt-1 text-[10px] font-bold text-[#172b4d] dark:text-slate-200">{tx('Page')} {pNum}</span>
+                            {isDup && (
+                              <span className="absolute top-1 right-1 px-1.5 py-0.5 rounded bg-[#072a66] dark:bg-[#0c3b8c] text-white text-[9px] font-bold">
+                                {duplicateCopies}x
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
 
@@ -11850,12 +13212,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
                 {organizeThumbnails[1] && (
                   <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center gap-4">
-                    <div className="relative w-24 h-32 rounded-lg overflow-hidden border border-slate-300 dark:border-slate-600 bg-white shrink-0">
-                      <img src={organizeThumbnails[1]} alt="Crop Preview" className="w-full h-full object-contain" />
+                    <div className="relative inline-block rounded-lg overflow-hidden border border-slate-300 dark:border-slate-600 bg-white shrink-0">
+                      <img src={organizeThumbnails[1]} alt="Crop Preview" className="block max-h-36 max-w-36 w-auto h-auto" />
                       <div
-                        className="absolute inset-0 pointer-events-none border-dashed border-2 border-rose-500 bg-transparent"
+                        className="absolute pointer-events-none border-dashed border-2 border-rose-500 bg-transparent"
                         style={{
-                          boxShadow: 'inset 0 0 0 9999px rgba(15, 23, 42, 0)',
+                          boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.22)',
                           top: `${cropUniform ? cropMargin : cropMarginTop}%`,
                           bottom: `${cropUniform ? cropMargin : cropMarginBottom}%`,
                           left: `${cropUniform ? cropMargin : cropMarginLeft}%`,
@@ -12184,26 +13546,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         </div>
                       </div>
 
-                      {typeof window !== 'undefined' &&
-                        window.self === window.top &&
-                        typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function' && (
-                          <label className="flex items-start gap-2 text-xs text-[#334155] dark:text-slate-300 cursor-pointer pt-0.5">
-                            <input
-                              type="checkbox"
-                              checked={imgToPdfDirectSavePref === true}
-                              onChange={(e) => setImgToPdfDirectSavePref(e.target.checked)}
-                              className="mt-0.5 rounded border-slate-300 text-[#072a66] focus:ring-[#072a66]"
-                            />
-                            <span>
-                              <strong className="text-[#072a66] dark:text-cyan-300">
-                                {currentLang === 'hi' ? 'Direct-to-Disk Save (सीधे डिस्क पर सेव):' : 'Direct-to-Disk Save:'}
-                              </strong>{' '}
-                              {currentLang === 'hi'
-                                ? '40,000+ इमेज (10 GB+) की PDF को सीधे हार्ड डिस्क में स्ट्रीम करें (0 MB ब्राउज़र स्टोरेज)।'
-                                : 'Stream 40,000+ image PDFs (10 GB+) straight onto your hard drive using 0 MB browser storage.'}
-                            </span>
-                          </label>
-                        )}
                     </div>
                   </div>
                 )}
@@ -12364,6 +13706,24 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     </label>
                   )}
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                    {tx('Output Filename (Optional)')}
+                  </label>
+                  <input
+                    type="text"
+                    value={pdfToImgOutputFilename}
+                    onChange={(e) => setPdfToImgOutputFilename(e.target.value)}
+                    placeholder={
+                      tool.id === 'pdf-to-png'
+                        ? tx('Defaults to <filename>_pages_png.zip')
+                        : tx('Defaults to <filename>_pages_jpg.zip')
+                    }
+                    className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                  />
+                </div>
+
               </div>
             )}
 
@@ -12623,12 +13983,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   const autoParallelText = isMobileOrTabAuto
                     ? tx('Auto: 2× Parallel (Mobile / Tablet)')
                     : tx('Auto: 4× Parallel (Desktop)');
-                  const canDirectSave =
-                    typeof window !== 'undefined' &&
-                    window.self === window.top &&
-                    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
-                  const isAutoLargeDirect = false;
-                  const directDiskSaveOn = compressDirectDiskSavePref === true;
                   const navHw =
                     typeof navigator !== 'undefined'
                       ? (navigator as unknown as { deviceMemory?: number; hardwareConcurrency?: number })
@@ -12645,7 +13999,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       ? 2
                       : hwRamGb < 8 || hwCores <= 6
                         ? Math.max(3, Math.min(4, hwCores - 1))
-                        : Math.max(6, Math.min(12, hwCores - 2));
+                        : Math.max(6, Math.min(8, hwCores - 2));
                   const ultraTierText =
                     isMobileOrTabAuto || hwRamGb <= 4
                       ? tx(`Auto-Safe: 2× Mobile/Low-RAM (${hwRamGb} GB)`)
@@ -12776,51 +14130,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       {isUltraLowRamGiantWarning && (
                         <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] text-amber-900 dark:text-amber-200 leading-snug">
                           {tx(
-                            'Auto-Safe 2× Mobile Guard active to protect RAM & battery. For 2 GB–10 GB PDFs, Desktop Chrome/Edge with Direct-to-Disk Save gives maximum speed and zero browser quota limits.'
+                            'Auto-Safe 2× Mobile Guard active to protect RAM & battery. For 2 GB–10 GB PDFs, Desktop Chrome/Edge gives maximum speed.'
                           )}
                         </div>
-                      )}
-
-                      {(compressByPart || compressUltraScaleDirect) && canDirectSave && files.length <= 1 && (
-                        <button
-                          type="button"
-                          onClick={() => setCompressDirectDiskSavePref(!directDiskSaveOn)}
-                          aria-pressed={directDiskSaveOn}
-                          className={`w-full px-3 py-2.5 rounded-xl text-left border transition cursor-pointer flex items-center justify-between gap-3 ${
-                            directDiskSaveOn
-                              ? 'bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 border-emerald-300 dark:border-emerald-700/70'
-                              : 'bg-slate-50/80 dark:bg-slate-800/50 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-[11px] font-bold">
-                                {compressUltraScaleDirect
-                                  ? tx('Direct-to-Disk Save (Zero Quota Limit · Best for 1 GB–10 GB)')
-                                  : tx('Direct-to-Disk Save (Zero Quota Limit · Best for 1 GB–5 GB)')}
-                              </span>
-                              {compressDirectDiskSavePref === null && isAutoLargeDirect && (
-                                <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                  · {compressUltraScaleDirect ? tx('Auto ON for 250 MB+') : tx('Auto ON for 500 MB+')}
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] mt-0.5 leading-snug text-slate-600 dark:text-slate-400">
-                              {tx(
-                                'Streams compressed output directly to your chosen .pdf file on disk with 0 browser quota limits, minimal SSD writes, and instant finish.'
-                              )}
-                            </p>
-                          </div>
-                          <span
-                            className={`shrink-0 inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-                              directDiskSaveOn
-                                ? 'bg-emerald-600 text-white border-emerald-600'
-                                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                            }`}
-                          >
-                            {directDiskSaveOn ? tx('ON') : tx('OFF')}
-                          </span>
-                        </button>
                       )}
                     </div>
                   );
@@ -13574,6 +14886,20 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     </label>
                   </div>
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                    {tx('Output Filename (Optional)')}
+                  </label>
+                  <input
+                    type="text"
+                    value={ocrOutputFilename}
+                    onChange={(e) => setOcrOutputFilename(e.target.value)}
+                    placeholder={tx('Defaults to <filename>_ocr_lines or _searchable_ocr')}
+                    className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                  />
+                </div>
+
               </div>
             )}
 
@@ -14241,38 +15567,65 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
 
                   {wordConversionMode !== 'exact-visual' && (
-                    <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 pt-0.5">
-                      <input
-                        type="checkbox"
-                        checked={wordAutoOcr}
-                        onChange={(e) => setWordAutoOcr(e.target.checked)}
-                        className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
-                      />
-                      <span>
-                        {currentLang === 'hi'
-                          ? 'स्कैन PDF के लिए Auto-OCR चलाएँ (धीमा — इमेज से टेक्स्ट निकालने के लिए, अधिकतम 40 MB)'
-                          : 'Auto-OCR Scanned Pages (Slower — extracts editable text from scans, up to 40 MB)'}
-                      </span>
-                    </label>
-                  )}
-
-                  {typeof window !== 'undefined' &&
-                    window.self === window.top &&
-                    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function' && (
-                      <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 pt-0.5">
+                    <div className="space-y-2 pt-0.5">
+                      <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300">
                         <input
                           type="checkbox"
-                          checked={wordDirectSavePref === true}
-                          onChange={(e) => setWordDirectSavePref(e.target.checked)}
+                          checked={wordAutoOcr}
+                          onChange={(e) => setWordAutoOcr(e.target.checked)}
                           className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
                         />
                         <span>
                           {currentLang === 'hi'
-                            ? 'सीधे डिस्क पर सेव करें (Direct-to-Disk — 10 GB+ PDF के लिए ज़ीरो ब्राउज़र कोटा)'
-                            : 'Save Directly to Disk (Direct-to-Disk — 0 MB browser quota for 10 GB+ PDFs)'}
+                            ? 'स्कैन PDF के लिए Auto-OCR चलाएँ (धीमा — इमेज से टेक्स्ट निकालने के लिए, अधिकतम 40 MB)'
+                            : 'Auto-OCR Scanned Pages (Slower — extracts editable text from scans, up to 40 MB)'}
                         </span>
                       </label>
-                    )}
+
+                      {wordAutoOcr && (
+                        <div className="pl-6 flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-[#64748b] dark:text-slate-400 mr-1">
+                            {tx('OCR Language:')}
+                          </span>
+                          {([
+                            { id: 'eng', label: tx('English') },
+                            { id: 'hin', label: tx('Hindi (हिन्दी)') },
+                            { id: 'eng+hin', label: tx('Eng + Hindi') },
+                            { id: 'spa', label: tx('Spanish') },
+                            { id: 'fra', label: tx('French') },
+                            { id: 'ara', label: tx('Arabic') },
+                          ] as const).map((lang) => (
+                            <button
+                              key={lang.id}
+                              type="button"
+                              onClick={() => setOcrPdfLang(lang.id)}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                                ocrPdfLang === lang.id
+                                  ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                                  : 'bg-white dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {lang.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-1">
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                      {tx('Output Filename (Optional)')}
+                    </label>
+                    <input
+                      type="text"
+                      value={wordOutputFilename}
+                      onChange={(e) => setWordOutputFilename(e.target.value)}
+                      placeholder={tx('Defaults to <filename>.docx / .doc / .rtf')}
+                      className="w-full p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                    />
+                  </div>
+
                 </div>
               </div>
             )}
@@ -14432,17 +15785,57 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {pptConversionMode !== 'slide-images' && (
-                  <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={pptIncludeCover}
-                      onChange={(e) => setPptIncludeCover(e.target.checked)}
-                      className="rounded accent-[#072a66] dark:accent-cyan-500 w-4 h-4 cursor-pointer"
-                    />
-                    <span>{tx('Include Opening Title Cover Slide')}</span>
-                  </label>
+                {pptConversionMode === 'editable-text' && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-semibold text-[#172b4d] dark:text-slate-300 mr-1">
+                      {tx('Scanned Slide OCR Language:')}
+                    </span>
+                    {([
+                      { id: 'eng', label: tx('English') },
+                      { id: 'hin', label: tx('Hindi (हिन्दी)') },
+                      { id: 'eng+hin', label: tx('Eng + Hindi') },
+                    ] as const).map((lang) => (
+                      <button
+                        key={lang.id}
+                        type="button"
+                        onClick={() => setOcrPdfLang(lang.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                          ocrPdfLang === lang.id
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                            : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {lang.label}
+                      </button>
+                    ))}
+                  </div>
                 )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                      {tx('Output Filename (Optional)')}
+                    </label>
+                    <input
+                      type="text"
+                      value={pptOutputFilename}
+                      onChange={(e) => setPptOutputFilename(e.target.value)}
+                      placeholder={tx('Defaults to <filename>_slides.pptx')}
+                      className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                    />
+                  </div>
+                  {pptConversionMode !== 'slide-images' && (
+                    <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 pb-2">
+                      <input
+                        type="checkbox"
+                        checked={pptIncludeCover}
+                        onChange={(e) => setPptIncludeCover(e.target.checked)}
+                        className="rounded accent-[#072a66] dark:accent-cyan-500 w-4 h-4 cursor-pointer"
+                      />
+                      <span>{tx('Include Opening Title Cover Slide')}</span>
+                    </label>
+                  )}
+                </div>
               </div>
             )}
 
@@ -14716,6 +16109,76 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {tool.id === 'word-to-pdf' && (
+                  <div className="space-y-3 pt-1">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                          {tx('Output Paper Size')}
+                        </label>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {(['a4', 'letter', 'legal', 'a3'] as const).map((sz) => (
+                            <button
+                              key={sz}
+                              type="button"
+                              onClick={() => setDocPaperSize(sz)}
+                              className={`py-2 rounded-xl text-xs font-bold border uppercase cursor-pointer ${
+                                docPaperSize === sz
+                                  ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                                  : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {sz}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                          {tx('Page Orientation')}
+                        </label>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(['portrait', 'landscape'] as const).map((ori) => (
+                            <button
+                              key={ori}
+                              type="button"
+                              onClick={() => setDocOrientation(ori)}
+                              className={`py-2 rounded-xl text-xs font-bold border capitalize cursor-pointer ${
+                                docOrientation === ori
+                                  ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                                  : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {tx(ori === 'portrait' ? 'Portrait' : 'Landscape')}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                          {tx('Output Filename (Optional)')}
+                        </label>
+                        <input
+                          type="text"
+                          value={docOutputFilename}
+                          onChange={(e) => setDocOutputFilename(e.target.value)}
+                          placeholder={tx('Defaults to <document>.pdf')}
+                          className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
+                        />
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs font-medium text-[#172b4d] dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={docShowPageNumbers}
+                        onChange={(e) => setDocShowPageNumbers(e.target.checked)}
+                        className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
+                      />
+                      <span>{tx('Include Page Numbers in Footer (Page 1 of N)')}</span>
+                    </label>
+                  </div>
+                )}
 
                 {(tool.id === 'text-to-pdf' || tool.id === 'html-to-pdf') && (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
@@ -15008,10 +16471,23 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     ))}
                   </div>
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                    {tx('Output Filename (Optional)')}
+                  </label>
+                  <input
+                    type="text"
+                    value={docOutputFilename}
+                    onChange={(e) => setDocOutputFilename(e.target.value)}
+                    placeholder={tx('Defaults to <presentation>.pdf')}
+                    className="w-full max-w-sm p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                  />
+                </div>
               </div>
             )}
 
-            {tool.id === 'excel-to-pdf' && (
+            {(tool.id === 'excel-to-pdf' || tool.id === 'ods-to-pdf' || tool.id === 'csv-to-pdf') && (
               <div className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
@@ -15484,6 +16960,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     />
                   </div>
                 </div>
+
               </div>
             )}
 
@@ -15613,6 +17090,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     className="w-full max-w-sm p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
                   />
                 </div>
+
               </div>
             )}
 
@@ -15916,8 +17394,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           </div>
                         </div>
                         {organizeThumbnails[1] && (
-                          <div className="relative w-20 h-28 rounded-lg overflow-hidden border border-slate-300 bg-white shrink-0">
-                            <img src={organizeThumbnails[1]} alt="Redact box preview" className="w-full h-full object-contain" />
+                          <div className="relative inline-block rounded-lg overflow-hidden border border-slate-300 bg-white shrink-0 self-start">
+                            <img src={organizeThumbnails[1]} alt="Redact box preview" className="block max-h-36 max-w-36 w-auto h-auto" />
                             <div
                               className="absolute border border-rose-500 flex items-center justify-center overflow-hidden"
                               style={{
@@ -16314,7 +17792,26 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       className="hidden"
                       onChange={async (e) => {
                         const f = e.target.files?.[0];
+                        e.target.value = '';
                         if (!f) return;
+                        if (f.size === 0) {
+                          setProcessingState({
+                            status: 'error',
+                            progress: 0,
+                            stageMessage: 'Empty file',
+                            errorMessage: 'Selected file is empty (0 bytes).',
+                          });
+                          return;
+                        }
+                        if (f.size > 10 * 1024 * 1024) {
+                          setProcessingState({
+                            status: 'error',
+                            progress: 0,
+                            stageMessage: 'File too large for editor',
+                            errorMessage: `File is ${(f.size / (1024 * 1024)).toFixed(1)} MB. Use the main upload box above for files larger than 10 MB.`,
+                          });
+                          return;
+                        }
                         const txt = await f.text();
                         setTextContentInput(txt);
                         if (!docTitleInput) setDocTitleInput(f.name.replace(/\.[^/.]+$/, ''));
@@ -17164,11 +18661,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           className="hidden"
                           onChange={(e) => {
                             const f = e.target.files?.[0];
-                            if (f) {
+                            if (f && f.size > 0) {
                               setSigUploadedFileName(f.name);
                               const reader = new FileReader();
                               reader.onload = () => {
                                 if (typeof reader.result === 'string') setSigUploadedDataUrl(reader.result);
+                              };
+                              reader.onerror = () => {
+                                setSigUploadedDataUrl('');
+                                setSigUploadedFileName('');
                               };
                               reader.readAsDataURL(f);
                             }
@@ -17841,10 +19342,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           className="hidden"
                           onChange={(e) => {
                             const f = e.target.files?.[0];
+                            e.target.value = '';
                             if (!f) return;
-                            const reader = new FileReader();
-                            reader.onload = () => setInvoiceLogoUrl(String(reader.result || ''));
-                            reader.readAsDataURL(f);
+                            readSafeFormImageDataUrl(f, setInvoiceLogoUrl);
                           }}
                         />
                       </label>
@@ -18263,10 +19763,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];
+                          e.target.value = '';
                           if (!f) return;
-                          const reader = new FileReader();
-                          reader.onload = () => setResumePhotoUrl(String(reader.result || ''));
-                          reader.readAsDataURL(f);
+                          readSafeFormImageDataUrl(f, setResumePhotoUrl);
                         }}
                       />
                     </label>
@@ -18550,6 +20049,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           className="hidden"
                           onChange={(e) => {
                             const f = e.target.files?.[0];
+                            e.target.value = '';
                             if (f) handleCertificateDesignImageUpload(f);
                           }}
                         />
@@ -18564,6 +20064,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           className="hidden"
                           onChange={(e) => {
                             const f = e.target.files?.[0];
+                            e.target.value = '';
                             if (f) handleCertificateDesignImageUpload(f);
                           }}
                         />
@@ -18753,10 +20254,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];
+                          e.target.value = '';
                           if (!f) return;
-                          const reader = new FileReader();
-                          reader.onload = () => setCertLogoUrl(String(reader.result || ''));
-                          reader.readAsDataURL(f);
+                          readSafeFormImageDataUrl(f, setCertLogoUrl);
                         }}
                       />
                     </label>
@@ -19305,10 +20805,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];
+                          e.target.value = '';
                           if (!f) return;
-                          const reader = new FileReader();
-                          reader.onload = () => setLetterLogoUrl(String(reader.result || ''));
-                          reader.readAsDataURL(f);
+                          readSafeFormImageDataUrl(f, setLetterLogoUrl);
                         }}
                       />
                     </label>
@@ -19600,10 +21099,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];
+                          e.target.value = '';
                           if (!f) return;
-                          const reader = new FileReader();
-                          reader.onload = () => setPosterBannerUrl(String(reader.result || ''));
-                          reader.readAsDataURL(f);
+                          readSafeFormImageDataUrl(f, setPosterBannerUrl);
                         }}
                       />
                     </label>
@@ -19816,12 +21314,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 setTimeout(() => setCopiedSwatchText(''), 1600);
               };
 
-              const handleCanvasPick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+              const handleCanvasPick = (e: React.PointerEvent<HTMLCanvasElement>) => {
                 const canvas = colorCanvasRef.current;
                 if (!canvas) return;
-                const ctx = canvas.getContext('2d');
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
                 if (!ctx) return;
                 const rect = canvas.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
                 const x = Math.max(0, Math.min(canvas.width - 1, Math.round(((e.clientX - rect.left) / rect.width) * canvas.width)));
                 const y = Math.max(0, Math.min(canvas.height - 1, Math.round(((e.clientY - rect.top) / rect.height) * canvas.height)));
                 const pixel = ctx.getImageData(x, y, 1, 1).data;
@@ -19836,7 +21335,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   {uploadedImageUrl ? (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-[11px] font-bold text-[#072a66] dark:text-cyan-400">
-                        <span>{tx('Click Anywhere on Image to Sample Pixel Color')}</span>
+                        <span>{tx('Tap or Click Anywhere on Image to Sample Pixel Color')}</span>
                         {pickedCoords && (
                           <span className="font-mono text-[#64748b] dark:text-slate-400">
                             Pixel ({pickedCoords.x}, {pickedCoords.y})
@@ -19846,8 +21345,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       <div className="relative rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-950 p-2 flex justify-center overflow-hidden">
                         <canvas
                           ref={colorCanvasRef}
-                          onClick={handleCanvasPick}
-                          className="max-w-full max-h-64 rounded-lg cursor-crosshair shadow-xs"
+                          onPointerDown={handleCanvasPick}
+                          className="max-w-full max-h-64 rounded-lg cursor-crosshair touch-none shadow-xs"
                         />
                       </div>
                     </div>
@@ -20272,6 +21771,19 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       </label>
                     </div>
                   )}
+
+                  <div className="pt-2 border-t border-slate-200/80 dark:border-slate-700/70">
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                      {tx('Output Filename (Optional)')}
+                    </label>
+                    <input
+                      type="text"
+                      value={pdfConverterOutputFilename}
+                      onChange={(e) => setPdfConverterOutputFilename(e.target.value)}
+                      placeholder={tx('Defaults to <filename>.<format>')}
+                      className="w-full p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -20282,123 +21794,168 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               tool.id === 'hwp-to-pdf' ||
               tool.id === 'epub-to-pdf' ||
               tool.id === 'pages-to-pdf') && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
-                    {t.ws.fontSize}
-                  </label>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {[10, 11, 12, 14].map((sz) => (
-                      <button
-                        key={sz}
-                        type="button"
-                        onClick={() => setWordFontSize(sz)}
-                        className={`py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
-                          wordFontSize === sz
-                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
-                            : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                        }`}
-                      >
-                        {sz}pt
-                      </button>
-                    ))}
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
+                      {t.ws.fontSize}
+                    </label>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {[10, 11, 12, 14].map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => setWordFontSize(sz)}
+                          className={`py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                            wordFontSize === sz
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                              : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {sz}pt
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
+                      {t.ws.pageMargins}
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['compact', 'normal', 'wide'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setWordMargin(m)}
+                          className={`py-2 rounded-xl text-xs font-semibold border capitalize transition cursor-pointer ${
+                            wordMargin === m
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                              : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {tx(m === 'compact' ? 'Compact' : m === 'normal' ? 'Normal' : 'Wide')}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
-                    {t.ws.pageMargins}
-                  </label>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(['compact', 'normal', 'wide'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setWordMargin(m)}
-                        className={`py-2 rounded-xl text-xs font-semibold border capitalize transition cursor-pointer ${
-                          wordMargin === m
-                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
-                            : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                        }`}
-                      >
-                        {tx(m === 'compact' ? 'Compact' : m === 'normal' ? 'Normal' : 'Wide')}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
 
-            {/* 37. ODS & CSV to PDF */}
-            {(tool.id === 'ods-to-pdf' || tool.id === 'csv-to-pdf') && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
-                    {t.ws.pageOrientation}
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    {(['landscape', 'portrait'] as const).map((ori) => (
-                      <button
-                        key={ori}
-                        type="button"
-                        onClick={() => setExcelPdfOrientation(ori)}
-                        className={`py-2 px-3 rounded-xl text-xs font-semibold border capitalize transition cursor-pointer ${
-                          excelPdfOrientation === ori
-                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
-                            : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                        }`}
-                      >
-                        {tx(ori === 'portrait' ? 'Portrait' : 'Landscape')}
-                      </button>
-                    ))}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                      {tx('Output Paper Size')}
+                    </label>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {(['a4', 'letter', 'legal', 'a3'] as const).map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => setDocPaperSize(sz)}
+                          className={`py-2 rounded-xl text-xs font-bold border uppercase cursor-pointer ${
+                            docPaperSize === sz
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                              : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                      {tx('Page Orientation')}
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(['portrait', 'landscape'] as const).map((ori) => (
+                        <button
+                          key={ori}
+                          type="button"
+                          onClick={() => setDocOrientation(ori)}
+                          className={`py-2 rounded-xl text-xs font-bold border capitalize cursor-pointer ${
+                            docOrientation === ori
+                              ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c]'
+                              : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {tx(ori === 'portrait' ? 'Portrait' : 'Landscape')}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                      {tx('Output Filename (Optional)')}
+                    </label>
+                    <input
+                      type="text"
+                      value={docOutputFilename}
+                      onChange={(e) => setDocOutputFilename(e.target.value)}
+                      placeholder={tx('Defaults to <document>.pdf')}
+                      className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[#172b4d] dark:text-white text-xs"
+                    />
                   </div>
                 </div>
-                <div className="flex flex-col justify-end">
-                  <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300 py-2">
-                    <input
-                      type="checkbox"
-                      checked={excelShowGrid}
-                      onChange={(e) => setExcelShowGrid(e.target.checked)}
-                      className="rounded accent-[#072a66] w-4 h-4 cursor-pointer"
-                    />
-                    <span>{tx('Draw table grid borders')}</span>
-                  </label>
-                </div>
+
+                <label className="flex items-center gap-2 text-xs font-medium text-[#172b4d] dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={docShowPageNumbers}
+                    onChange={(e) => setDocShowPageNumbers(e.target.checked)}
+                    className="rounded accent-[#072a66] dark:accent-blue-400 w-4 h-4 cursor-pointer"
+                  />
+                  <span>{tx('Include Page Numbers in Footer (Page 1 of N)')}</span>
+                </label>
               </div>
             )}
 
             {/* 38. ODP to PDF */}
             {tool.id === 'odp-to-pdf' && (
-              <div>
-                <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
-                  {tx('Slide PDF Theme')}
-                </label>
-                <div className="grid grid-cols-4 gap-2">
-                  {[
-                    { id: 'light', label: tx('Clean White') },
-                    { id: 'navy', label: tx('Navy') },
-                    { id: 'emerald', label: tx('Emerald') },
-                    { id: 'crimson', label: tx('Crimson') },
-                  ].map((th) => (
-                    <button
-                      key={th.id}
-                      type="button"
-                      onClick={() => setPptTheme(th.id as 'light' | 'navy' | 'emerald' | 'crimson')}
-                      className={`py-2 px-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                        pptTheme === th.id
-                          ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
-                          : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      {th.label}
-                    </button>
-                  ))}
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-2">
+                    {tx('Slide PDF Theme')}
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {[
+                      { id: 'light', label: tx('Clean White') },
+                      { id: 'navy', label: tx('Navy') },
+                      { id: 'emerald', label: tx('Emerald') },
+                      { id: 'crimson', label: tx('Crimson') },
+                    ].map((th) => (
+                      <button
+                        key={th.id}
+                        type="button"
+                        onClick={() => setPptTheme(th.id as 'light' | 'navy' | 'emerald' | 'crimson')}
+                        className={`py-2 px-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                          pptTheme === th.id
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                            : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {th.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                    {tx('Output Filename (Optional)')}
+                  </label>
+                  <input
+                    type="text"
+                    value={docOutputFilename}
+                    onChange={(e) => setDocOutputFilename(e.target.value)}
+                    placeholder={tx('Defaults to <presentation>.pdf')}
+                    className="w-full max-w-sm p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                  />
                 </div>
               </div>
             )}
 
             {/* 39. ZIP to PDF */}
             {tool.id === 'zip-to-pdf' && (
-              <div className="space-y-2.5">
+              <div className="space-y-3">
                 <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-[#172b4d] dark:text-slate-300">
                   <input
                     type="checkbox"
@@ -20412,8 +21969,20 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </span>
                 </label>
                 <p className="text-[11px] text-[#64748b] dark:text-slate-400">
-                  {tx('Extracts JPG/PNG images, text/CSV/HTML files, and nested PDFs into one ordered PDF.')}
+                  {tx('Extracts JPG/PNG images, Word/Excel/PowerPoint/ODT/RTF/HWP/EPUB/Pages/CSV/HTML files, and nested PDFs into one ordered PDF.')}
                 </p>
+                <div>
+                  <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                    {tx('Output Filename (Optional)')}
+                  </label>
+                  <input
+                    type="text"
+                    value={docOutputFilename}
+                    onChange={(e) => setDocOutputFilename(e.target.value)}
+                    placeholder={tx('Defaults to <archive>_bundle.pdf')}
+                    className="w-full max-w-sm p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                  />
+                </div>
               </div>
             )}
 
@@ -21469,18 +23038,24 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         const relY = (e.clientY - (box.top + offsetY)) / Math.max(1, renderH);
                         if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return;
 
-                        const canvas = document.createElement('canvas');
-                        canvas.width = imgEl.naturalWidth;
-                        canvas.height = imgEl.naturalHeight;
-                        const ctx = canvas.getContext('2d');
-                        if (!ctx) return;
-                        ctx.drawImage(imgEl, 0, 0);
                         const px = Math.min(imgEl.naturalWidth - 1, Math.max(0, Math.round(relX * (imgEl.naturalWidth - 1))));
                         const py = Math.min(imgEl.naturalHeight - 1, Math.max(0, Math.round(relY * (imgEl.naturalHeight - 1))));
-                        const data = ctx.getImageData(px, py, 1, 1).data;
-                        const hex = `#${[data[0], data[1], data[2]].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
-                        setRemoveBgCustomHex(hex);
-                        setRemoveBgMode('custom');
+                        // Sample 1x1 pixel directly (4 bytes instead of allocating a 50-200 MB full-res canvas!)
+                        const canvas = document.createElement('canvas');
+                        canvas.width = 1;
+                        canvas.height = 1;
+                        try {
+                          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                          if (!ctx) return;
+                          ctx.drawImage(imgEl, px, py, 1, 1, 0, 0, 1, 1);
+                          const data = ctx.getImageData(0, 0, 1, 1).data;
+                          const hex = `#${[data[0], data[1], data[2]].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+                          setRemoveBgCustomHex(hex);
+                          setRemoveBgMode('custom');
+                        } finally {
+                          canvas.width = 0;
+                          canvas.height = 0;
+                        }
                       }}
                       className="relative rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 cursor-crosshair max-h-40 flex items-center justify-center bg-slate-100 dark:bg-slate-950"
                     >
@@ -21575,6 +23150,37 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       className="w-7 h-7 rounded cursor-pointer"
                       title={tx('Custom Backdrop Color')}
                     />
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-[11px] font-semibold text-[#172b4d] dark:text-slate-300 mb-1.5">
+                    {tx('Output Format')}
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      { id: 'image/png', label: 'PNG (Transparent)' },
+                      { id: 'image/webp', label: 'WEBP (Smaller)' },
+                      { id: 'image/jpeg', label: 'JPG (Solid BG)' },
+                    ] as const).map((fmt) => (
+                      <button
+                        key={fmt.id}
+                        type="button"
+                        onClick={() => {
+                          setImageFormat(fmt.id);
+                          if (fmt.id === 'image/jpeg' && removeBgReplacement === 'transparent') {
+                            setRemoveBgReplacement('#ffffff');
+                          }
+                        }}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                          imageFormat === fmt.id
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white'
+                            : 'bg-slate-50 dark:bg-slate-800 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {tx(fmt.label)}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -22549,7 +24155,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     <input
                       type="file"
                       accept="image/png,image/jpeg,image/webp"
-                      onChange={(e) => setImgWatermarkLogoFile(e.target.files?.[0] || null)}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0] || null;
+                        if (f && f.size === 0) {
+                          setImgWatermarkLogoFile(null);
+                        } else {
+                          setImgWatermarkLogoFile(f);
+                        }
+                        e.target.value = '';
+                      }}
                       className="text-xs w-full text-[#172b4d] dark:text-slate-300 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-[#072a66] hover:file:bg-[#0a3885] dark:file:bg-[#0c3b8c] file:text-white cursor-pointer"
                     />
                     {imgWatermarkLogoFile && (
@@ -22706,42 +24320,62 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     <span className="block text-[11px] font-semibold text-[#072a66] dark:text-cyan-300">
                       {tx('Click anywhere on image to move active spot:')}
                     </span>
-                    <div
-                      onClick={(e) => {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        const xPct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-                        const yPct = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
-                        setBlurCenterX(xPct);
-                        setBlurCenterY(yPct);
-                        setBlurRegions((prev) =>
-                          prev.map((r) =>
-                            r.id === activeBlurRegionId ? { ...r, centerXPercent: xPct, centerYPercent: yPct } : r
-                          )
-                        );
-                      }}
-                      className="relative rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 cursor-crosshair select-none max-h-44 flex items-center justify-center bg-slate-900"
-                    >
-                      <img src={blurPreviewUrl} alt="Blur target" className="max-h-44 w-full object-contain pointer-events-none" />
-                      {blurRegions.map((reg, idx) => (
-                        <div
-                          key={reg.id}
-                          className={`absolute -translate-x-1/2 -translate-y-1/2 border-2 pointer-events-none shadow-md flex items-center justify-center text-[10px] font-bold text-white ${
-                            reg.shape === 'rect' ? 'rounded-md' : 'rounded-full'
-                          } ${
-                            reg.id === activeBlurRegionId
-                              ? 'border-cyan-400 bg-cyan-400/25'
-                              : 'border-amber-300 bg-amber-300/20'
-                          }`}
-                          style={{
-                            left: `${reg.centerXPercent}%`,
-                            top: `${reg.centerYPercent}%`,
-                            width: reg.shape === 'rect' ? `${reg.widthPercent ?? 24}%` : `${reg.radiusPercent * 1.4}%`,
-                            height: reg.shape === 'rect' ? `${reg.heightPercent ?? 20}%` : `${reg.radiusPercent * 1.4}%`,
-                          }}
-                        >
-                          {idx + 1}
-                        </div>
-                      ))}
+                    <div className="rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 select-none flex items-center justify-center bg-slate-900 p-1">
+                      <div
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          if (rect.width <= 0 || rect.height <= 0) return;
+                          const xPct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+                          const yPct = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+                          setBlurCenterX(xPct);
+                          setBlurCenterY(yPct);
+                          setBlurRegions((prev) =>
+                            prev.map((r) =>
+                              r.id === activeBlurRegionId ? { ...r, centerXPercent: xPct, centerYPercent: yPct } : r
+                            )
+                          );
+                        }}
+                        className="relative inline-block overflow-hidden max-w-full cursor-crosshair touch-none"
+                      >
+                        <img
+                          src={blurPreviewUrl}
+                          alt="Blur target"
+                          className="block max-h-52 sm:max-h-60 max-w-full w-auto h-auto pointer-events-none select-none"
+                        />
+                        {blurRegions.map((reg, idx) => {
+                          const imgW = uploadedImageDims?.width || 1;
+                          const imgH = uploadedImageDims?.height || 1;
+                          const minDim = Math.min(imgW, imgH);
+                          const circleW = (reg.radiusPercent * 2 * minDim) / Math.max(1, imgW);
+                          const circleH = (reg.radiusPercent * 2 * minDim) / Math.max(1, imgH);
+                          return (
+                            <div
+                              key={reg.id}
+                              className={`absolute -translate-x-1/2 -translate-y-1/2 border-2 pointer-events-none shadow-md flex items-center justify-center text-[10px] font-bold text-white ${
+                                reg.shape === 'rect' ? 'rounded-md' : 'rounded-full'
+                              } ${
+                                reg.id === activeBlurRegionId
+                                  ? 'border-cyan-400 bg-cyan-400/25'
+                                  : 'border-amber-300 bg-amber-300/20'
+                              }`}
+                              style={{
+                                left: `${reg.centerXPercent}%`,
+                                top: `${reg.centerYPercent}%`,
+                                width:
+                                  reg.shape === 'rect'
+                                    ? `${reg.widthPercent ?? reg.radiusPercent * 2}%`
+                                    : `${circleW}%`,
+                                height:
+                                  reg.shape === 'rect'
+                                    ? `${reg.heightPercent ?? reg.radiusPercent * 1.4}%`
+                                    : `${circleH}%`,
+                              }}
+                            >
+                              {idx + 1}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -22915,6 +24549,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           setExcelPdfSheetFilter={setExcelPdfSheetFilter}
           setExcelPdfRowLimit={setExcelPdfRowLimit}
           onClearError={() => setProcessingState({ status: 'idle', progress: 0, stageMessage: '' })}
+          onRetry={handleProcess}
         />
 
         {/* PREVIEW & DOWNLOAD SECTION matching mockup */}
@@ -22938,7 +24573,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     <img
                       src={processingState.previewUrl}
                       alt="Processed Preview"
-                      className={`w-24 h-20 rounded-xl border object-cover bg-slate-50 shrink-0 ${
+                      className={`w-24 h-20 rounded-xl border shrink-0 ${
+                        tool.id === 'remove-background' && removeBgReplacement === 'transparent'
+                          ? 'object-contain bg-white dark:bg-slate-900 bg-[length:12px_12px] bg-[repeating-conic-gradient(#e2e8f0_0%_25%,transparent_0%_50%)] dark:bg-[repeating-conic-gradient(#334155_0%_25%,transparent_0%_50%)]'
+                          : 'object-cover bg-slate-50'
+                      } ${
                         isImageCompressor
                           ? 'border-[#072a66]/35 dark:border-blue-400/40'
                           : 'border-slate-200 dark:border-slate-700'
@@ -23082,18 +24721,47 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       );
                     }
 
+                    const dlEnv = detectMultiGbDownloadEnvironment();
+                    const effectiveOutSize = processingState.resultSize || trackedLiveBlob?.size || 0;
+                    const showIframeMultiGbTip =
+                      dlEnv.isEmbeddedIframe &&
+                      effectiveOutSize >= 380 * 1024 * 1024;
+                    const showIosMultiGbTip =
+                      dlEnv.isIosSafari &&
+                      effectiveOutSize >= 380 * 1024 * 1024;
+
                     return (
                       <>
                         <button
                           type="button"
                           disabled={downloadProgressPct !== null}
                           onClick={() => {
-                            void handleDownload();
+                            void handleDownload(false);
                           }}
                           className={downloadBtnClass}
                         >
                           {downloadBtnLabel}
                         </button>
+                        {showIframeMultiGbTip && (
+                          <div className="w-full p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 leading-snug text-center">
+                            <div>{tx('Large file in preview frame: open in full Chrome/Edge tab for 10 GB streaming.')}</div>
+                            {typeof window !== 'undefined' && (
+                              <a
+                                href={window.location.href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-block mt-1 font-bold text-[#072a66] dark:text-blue-300 underline"
+                              >
+                                {tx('Open in Full Tab ↗')}
+                              </a>
+                            )}
+                          </div>
+                        )}
+                        {showIosMultiGbTip && (
+                          <div className="w-full p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 leading-snug text-center">
+                            {tx('iOS Safari may cap single downloads >380 MB. Use Split PDF or Desktop/Android Chrome for multi-GB files.')}
+                          </div>
+                        )}
                         {processingState.resultUrl.startsWith('blob:') && processingState.resultFileName && (
                           <a
                             href={processingState.resultUrl}
@@ -23208,6 +24876,49 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 );
               })()}
 
+              {tool.id === 'remove-background' && removeBgFallbackUsed && (
+                <div className="p-3.5 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="text-xs leading-relaxed text-[#172b4d] dark:text-slate-200">
+                      <p className="font-bold text-amber-900 dark:text-amber-300">
+                        {currentLang === 'hi'
+                          ? 'फ़र्स्ट-टाइम AI मॉडल डाउनलोड धीमा होने से Studio Edge Cutout चला'
+                          : currentLang === 'id'
+                          ? 'Unduhan model AI terlalu lama — memakai Studio Edge Cutout'
+                          : 'AI model download timed out — used Studio Edge Cutout'}
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                        {currentLang === 'hi'
+                          ? 'साफ़ बाल व जटिल बैकग्राउंड कटआउट के लिए हल्का Fast AI Mode (~4.6 MB) आज़माएँ।'
+                          : currentLang === 'id'
+                          ? 'Untuk potongan rambut & latar kompleks yang lebih rapi, coba Fast AI Mode (~4.6 MB).'
+                          : 'For cleaner hair and complex background cutouts, try Fast AI Mode (~4.6 MB).'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRemoveBgAlgorithm('ai-subject');
+                      setRemoveBgQuality('fast');
+                      removeBgOverrideRef.current = { algorithm: 'ai-subject', quality: 'fast' };
+                      void handleProcess();
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-[#072a66] hover:bg-[#0c3b8c] text-white text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>
+                      {currentLang === 'hi'
+                        ? 'Fast AI Mode से दोबारा चलाएँ'
+                        : currentLang === 'id'
+                        ? 'Coba Lagi dengan Fast AI'
+                        : 'Retry with Fast AI Mode'}
+                    </span>
+                  </button>
+                </div>
+              )}
+
               {/* Interactive Before / After Visual Comparison Slider (for image inputs producing image output) */}
               {uploadedImageUrl &&
                 processingState.previewUrl &&
@@ -23223,6 +24934,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     processedSize={processingState.resultSize}
                     formatBytes={formatBytes}
                     currentLang={currentLang}
+                    isTransparentOutput={
+                      tool.id === 'remove-background' && removeBgReplacement === 'transparent'
+                    }
                   />
                 )}
 
@@ -23303,7 +25017,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             if (currentMode === 'add-folder') {
               appendSelectedFilesFast(chosen, true);
             } else {
+              const prevRotByFile = new Map<File, number>();
+              files.forEach((f, idx) => {
+                const deg = imgToPdfRotations[idx] || 0;
+                if (deg !== 0) prevRotByFile.set(f, deg);
+              });
               setFiles(chosen);
+              setImgToPdfRotations(chosen.map((f) => prevRotByFile.get(f) ?? 0));
               setVisibleFileListLimit(40);
               if (processingState.resultUrl?.startsWith('blob:')) {
                 revokeTrackedBlobUrl(processingState.resultUrl);

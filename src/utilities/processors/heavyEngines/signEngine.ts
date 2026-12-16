@@ -16,6 +16,7 @@ import {
 import {
   canUseQpdfWasmForBytes,
   isProcessingCancelledError,
+  PROCESSING_CANCELLED_TOKEN,
   runQpdfDecryptWasm,
 } from '../../qpdfWasmEngine';
 import { parseOrderedPagesInput } from './pdfHeavyShared';
@@ -25,7 +26,7 @@ import {
   isLowMemoryMobileDevice,
   StreamingPdf14ImageBuilder,
 } from './heavyStreamUtils';
-import { isIsolatedWorkerAvailable, runIsolatedHeavyWorker } from './workerRegistry';
+import { isIsolatedWorkerAvailable, registerCancelableTask, runIsolatedHeavyWorker } from './workerRegistry';
 import { signPdfDiskSlicedEngine } from './diskSlicePdfOverlay';
 import { DiskSliceEncryptedPdfError } from './diskSlicePdfSplitter';
 import { unlockPdfDiskSlicedEngine } from './diskSlicePdfUnlock';
@@ -108,24 +109,36 @@ async function signPdfRangeTransportStreaming(
   badgeAspectRatio: number,
   options: SignPdfOptions
 ): Promise<{ blob: Blob; pagesSigned: number; previewPage: number }> {
-  const pdfjsLib = await getPdfJs();
-  const opened = await openPdfJsDocumentFromFile(pdfjsLib, file);
-  const pdf = opened.pdf;
-  const mobile = isLowMemoryMobileDevice();
-  const desiredScale = mobile ? 1.55 : 1.85;
-  const maxDim = mobile ? 2000 : 2600;
-  const maxPixels = mobile ? 3_800_000 : 6_500_000;
-  const jpegQuality = mobile ? 0.87 : 0.91;
-
-  const sigBlobUrl = URL.createObjectURL(new Blob([pngBytes], { type: 'image/png' }));
-  const sigImg = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const im = new Image();
-    im.onload = () => resolve(im);
-    im.onerror = () => reject(new Error('Failed to decode signature stamp PNG.'));
-    im.src = sigBlobUrl;
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
   });
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+
+  let sigBlobUrl: string | null = null;
+  let opened: Awaited<ReturnType<typeof openPdfJsDocumentFromFile>> | null = null;
 
   try {
+    checkCancelled();
+    const pdfjsLib = await getPdfJs();
+    opened = await openPdfJsDocumentFromFile(pdfjsLib, file);
+    const pdf = opened.pdf;
+    const mobile = isLowMemoryMobileDevice();
+    const desiredScale = mobile ? 1.55 : 1.85;
+    const maxDim = mobile ? 2000 : 2600;
+    const maxPixels = mobile ? 3_800_000 : 6_500_000;
+    const jpegQuality = mobile ? 0.87 : 0.91;
+
+    sigBlobUrl = URL.createObjectURL(new Blob([pngBytes], { type: 'image/png' }));
+    const sigImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error('Failed to decode signature stamp PNG.'));
+      im.src = sigBlobUrl!;
+    });
+
     const totalPages = pdf.numPages;
     let targetPages: number[];
     if (options.pageScope === 'all-pages') {
@@ -147,6 +160,11 @@ async function signPdfRangeTransportStreaming(
     const builder = new StreamingPdf14ImageBuilder();
 
     for (let pNum = 1; pNum <= totalPages; pNum++) {
+      checkCancelled();
+      options.onProgress?.(
+        Math.min(95, 12 + Math.round((pNum / Math.max(1, totalPages)) * 82)),
+        `Signing page ${pNum}/${totalPages}...`
+      );
       const page = await pdf.getPage(pNum);
       let canvas: HTMLCanvasElement | null = null;
       try {
@@ -234,14 +252,16 @@ async function signPdfRangeTransportStreaming(
       await yieldToMain();
     }
 
+    checkCancelled();
     return {
       blob: builder.finish(),
       pagesSigned: targetSet.size,
       previewPage: targetPages[0] || totalPages,
     };
   } finally {
-    URL.revokeObjectURL(sigBlobUrl);
-    await opened.cleanup();
+    unregisterCancel();
+    if (sigBlobUrl) URL.revokeObjectURL(sigBlobUrl);
+    if (opened) await opened.cleanup();
   }
 }
 
@@ -260,6 +280,14 @@ export async function signPdfFileEngine(
   const tryLosslessEmptyPasswordDecrypt = async (srcFile: File): Promise<File | null> => {
     try {
       options.onProgress?.(6, 'Removing owner-level PDF restrictions losslessly...');
+      if (srcFile.size >= 35 * 1024 * 1024) {
+        const { runUltraScaleUnlockPdfEngine } = await import('./ultraScaleSecurityEngine');
+        const unlocked = await runUltraScaleUnlockPdfEngine(srcFile, {
+          password: '',
+          mode: 'smart',
+        });
+        return new File([unlocked.blob], srcFile.name, { type: 'application/pdf' });
+      }
       const unlocked = await unlockPdfDiskSlicedEngine(srcFile, {
         password: '',
         mode: 'smart',
@@ -293,17 +321,40 @@ export async function signPdfFileEngine(
     }
   }
 
-  // Tier 0 (ALL sizes, small & heavy up to 10 GB): True Lossless ISO 32000-1 Incremental Update!
-  // Leaves 100% of original PDF bytes untouched AND wraps existing page content in `q ... Q`
-  // so signatures always appear crisply even on PDFs with unclosed transforms or complex fonts.
+  // Tier 0 (ALL sizes up to 10 GB & 1,000,000+ pages): Isolated Zero-Copy Ultra-Scale Incremental Sign Engine!
+  // Uses O(log N) lazy /Pages seeking, Sync-Hot OPFS tail streaming, 64-bit XRef, and 0-byte base file copy!
+  const runSignPrimary = async (targetFile: File) => {
+    try {
+      const { runUltraScaleSignPdfEngine } = await import('./ultraScaleOverlayEngine');
+      return await runUltraScaleSignPdfEngine(
+        targetFile,
+        pngBytes,
+        badgeAspectRatio,
+        options,
+        options.onProgress
+      );
+    } catch (ultraErr) {
+      if (isProcessingCancelledError(ultraErr) || ultraErr instanceof DiskSliceEncryptedPdfError) {
+        throw ultraErr;
+      }
+      const uMsg = ultraErr instanceof Error ? ultraErr.message : '';
+      if (/Not enough free browser storage/i.test(uMsg)) throw ultraErr;
+      // Graceful fallback to standard disk-sliced sign for PDFs with missing/corrupt /Pages /Count
+      if (targetFile.size <= 250 * 1024 * 1024) {
+        return await signPdfDiskSlicedEngine(
+          targetFile,
+          pngBytes,
+          badgeAspectRatio,
+          options,
+          options.onProgress
+        );
+      }
+      throw ultraErr;
+    }
+  };
+
   try {
-    return await signPdfDiskSlicedEngine(
-      workingFile,
-      pngBytes,
-      badgeAspectRatio,
-      options,
-      options.onProgress
-    );
+    return await runSignPrimary(workingFile);
   } catch (err) {
     if (isProcessingCancelledError(err)) throw err;
     if (err instanceof DiskSliceEncryptedPdfError) {
@@ -311,13 +362,7 @@ export async function signPdfFileEngine(
       if (decrypted) {
         workingFile = decrypted;
         try {
-          return await signPdfDiskSlicedEngine(
-            workingFile,
-            pngBytes,
-            badgeAspectRatio,
-            options,
-            options.onProgress
-          );
+          return await runSignPrimary(workingFile);
         } catch (retryErr) {
           if (isProcessingCancelledError(retryErr)) throw retryErr;
         }
@@ -327,6 +372,8 @@ export async function signPdfFileEngine(
         );
       }
     }
+    const errMsg = err instanceof Error ? err.message : '';
+    if (/Not enough free browser storage/i.test(errMsg)) throw err;
     const pdfJsSafeCap = (isLowMemoryMobileDevice() ? 300 : 850) * 1024 * 1024;
     if (workingFile.size > pdfJsSafeCap) {
       throw err instanceof Error ? err : new Error('Unable to sign this heavy PDF via zero-copy disk slicing.');

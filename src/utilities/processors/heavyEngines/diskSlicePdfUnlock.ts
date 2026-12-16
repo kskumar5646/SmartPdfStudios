@@ -31,6 +31,8 @@ import {
   createYieldController,
 } from './opfsDiskStreamWriter';
 import type { UnlockPdfOptions } from './securityEngine';
+import { PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import { registerCancelableTask } from './workerRegistry';
 
 const ASCII_ENCODER = new TextEncoder();
 const UTF8_ENCODER = new TextEncoder();
@@ -834,11 +836,21 @@ export async function unlockPdfDiskSlicedEngine(
   }
 ): Promise<{ blob: Blob; pagesUnlocked: number; usedRebuild: boolean }> {
   const onProgress = options?.onProgress;
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+
+  try {
   const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
   onProgress?.(10, `Inspecting ${fileMb} MB PDF encryption & structure from disk...`);
 
   const doc = new PdfDiskDocument(file);
   await doc.init(onProgress, { allowEncrypted: true });
+  checkCancelled();
 
   const hasCustomRange = Boolean(
     options?.pageRange && options.pageRange.trim() && options.pageRange.trim().toLowerCase() !== 'all'
@@ -880,19 +892,24 @@ export async function unlockPdfDiskSlicedEngine(
       const writer = new OpfsDiskStreamWriter({
         expectedBytes: file.size,
         allowZeroCopyFallback: true,
-        useSyncWorker: false,
+        useSyncWorker: true,
       });
       try {
         await writer.writeFileSlice(file, 0, file.size, (written, total) => {
+          checkCancelled();
           const pct = Math.min(98, 90 + Math.round((written / Math.max(1, total)) * 8));
           onProgress?.(pct, 'Writing self-contained unlocked PDF...');
         });
+        checkCancelled();
         const finalized = await writer.finish('application/pdf');
         if (finalized && finalized.size === file.size) {
           blob = finalized;
         }
-      } catch {
+      } catch (err) {
         await writer.abort().catch(() => {});
+        if (cancelled || (err instanceof Error && err.message === PROCESSING_CANCELLED_TOKEN)) {
+          throw err;
+        }
       }
       if (!blob) {
         blob = file.slice(0, file.size, 'application/pdf');
@@ -902,6 +919,7 @@ export async function unlockPdfDiskSlicedEngine(
   }
 
   // Path B: Genuinely Encrypted PDF -> Verify password & stream-decrypt every object/stream via file.slice()!
+  checkCancelled();
   onProgress?.(16, 'Verifying password & deriving decryption key...');
   const sec = await resolveSecurityContext(doc, options?.password || '');
 
@@ -964,6 +982,7 @@ export async function unlockPdfDiskSlicedEngine(
   const BFS_BATCH = 64;
 
   while (qHead < bfsQueue.length) {
+    checkCancelled();
     const batchIds = bfsQueue.slice(qHead, Math.min(bfsQueue.length, qHead + BFS_BATCH));
     qHead += batchIds.length;
 
@@ -1059,6 +1078,7 @@ export async function unlockPdfDiskSlicedEngine(
       let pos = fileStart;
       const end = Math.min(file.size, fileStart + encLen);
       while (pos < end) {
+        checkCancelled();
         const step = Math.min(CHUNK_CAP, end - pos);
         const encChunk = await seqReader.readRange(pos, step);
         await writer.writeBytes(rc4.process(encChunk));
@@ -1077,6 +1097,7 @@ export async function unlockPdfDiskSlicedEngine(
     let offset = 0;
 
     while (offset < alignedBodyLen) {
+      checkCancelled();
       const remaining = alignedBodyLen - offset;
       const isFinal = remaining <= CHUNK_CAP;
       const step = isFinal ? remaining : CHUNK_CAP;
@@ -1115,6 +1136,7 @@ export async function unlockPdfDiskSlicedEngine(
     let emitted = 0;
 
     for (let idx = 0; idx < totalToEmit; idx++) {
+      if (idx % 16 === 0) checkCancelled();
       const { oldNum, newId } = emitOrder[idx];
       const parsed = parsedCache.get(oldNum);
       parsedCache.delete(oldNum);
@@ -1247,6 +1269,7 @@ export async function unlockPdfDiskSlicedEngine(
       await writer.writeAscii(chunk);
     }
 
+    checkCancelled();
     await writer.writeAscii(`trailer\n<< /Size ${nextObjId} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`);
     const blob = await writer.finish('application/pdf');
 
@@ -1261,5 +1284,8 @@ export async function unlockPdfDiskSlicedEngine(
   } finally {
     seqReader.release();
     doc.clearReadCache();
+  }
+  } finally {
+    unregisterCancel();
   }
 }

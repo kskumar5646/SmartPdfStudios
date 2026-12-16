@@ -41,7 +41,7 @@ export const Hero: React.FC<HeroProps> = React.memo(({
   };
 
   return (
-    <section className="relative overflow-x-clip bg-gradient-to-br from-[#04183a] via-[#0a3885] to-[#041b42] pt-6 pb-8 sm:pt-8 sm:pb-10 lg:pt-12 lg:pb-12 text-white">
+    <section className="relative overflow-x-clip bg-[#04183a] bg-gradient-to-br from-[#04183a] via-[#0a3885] to-[#041b42] pt-6 pb-8 sm:pt-8 sm:pb-10 lg:pt-12 lg:pb-12 text-white">
       {/* Subtle sweeping blue wave ribbons matching mockup */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
         <svg

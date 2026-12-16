@@ -15,6 +15,7 @@ import {
 import {
   canUseQpdfWasmForBytes,
   isProcessingCancelledError,
+  PROCESSING_CANCELLED_TOKEN,
   runQpdfDecryptWasm,
 } from '../../qpdfWasmEngine';
 import {
@@ -29,7 +30,7 @@ import {
   isLowMemoryMobileDevice,
   StreamingPdf14ImageBuilder,
 } from './heavyStreamUtils';
-import { isIsolatedWorkerAvailable, runIsolatedHeavyWorker } from './workerRegistry';
+import { isIsolatedWorkerAvailable, registerCancelableTask, runIsolatedHeavyWorker } from './workerRegistry';
 import { watermarkPdfDiskSlicedEngine } from './diskSlicePdfOverlay';
 import { DiskSliceEncryptedPdfError } from './diskSlicePdfSplitter';
 import { unlockPdfDiskSlicedEngine } from './diskSlicePdfUnlock';
@@ -100,30 +101,42 @@ async function watermarkPdfRangeTransportStreaming(
     borderStyle: NonNullable<WatermarkPdfOptions['borderStyle']>;
     fontStyle: NonNullable<WatermarkPdfOptions['fontStyle']>;
     tileDensity: NonNullable<WatermarkPdfOptions['tileDensity']>;
+    onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
-  const pdfjsLib = await getPdfJs();
-  const opened = await openPdfJsDocumentFromFile(pdfjsLib, file);
-  const pdf = opened.pdf;
-  const mobile = isLowMemoryMobileDevice();
-  const desiredScale = mobile ? 1.5 : 1.8;
-  const maxDim = mobile ? 2000 : 2500;
-  const maxPixels = mobile ? 3_800_000 : 6_200_000;
-  const jpegQuality = mobile ? 0.86 : 0.9;
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
 
   let logoImg: HTMLImageElement | null = null;
   let logoObjUrl: string | null = null;
-  if (options.type === 'image' && options.logoFile) {
-    logoObjUrl = URL.createObjectURL(options.logoFile);
-    logoImg = await new Promise<HTMLImageElement | null>((resolve) => {
-      const im = new Image();
-      im.onload = () => resolve(im);
-      im.onerror = () => resolve(null);
-      im.src = logoObjUrl!;
-    });
-  }
+  let opened: Awaited<ReturnType<typeof openPdfJsDocumentFromFile>> | null = null;
 
   try {
+    checkCancelled();
+    const pdfjsLib = await getPdfJs();
+    opened = await openPdfJsDocumentFromFile(pdfjsLib, file);
+    const pdf = opened.pdf;
+    const mobile = isLowMemoryMobileDevice();
+    const desiredScale = mobile ? 1.5 : 1.8;
+    const maxDim = mobile ? 2000 : 2500;
+    const maxPixels = mobile ? 3_800_000 : 6_200_000;
+    const jpegQuality = mobile ? 0.86 : 0.9;
+
+    if (options.type === 'image' && options.logoFile) {
+      logoObjUrl = URL.createObjectURL(options.logoFile);
+      logoImg = await new Promise<HTMLImageElement | null>((resolve) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => resolve(null);
+        im.src = logoObjUrl!;
+      });
+    }
+
     const totalPages = pdf.numPages;
     let customSet: Set<number> | null = null;
     if (options.pageScope === 'custom' && options.customPageRange?.trim()) {
@@ -155,6 +168,11 @@ async function watermarkPdfRangeTransportStreaming(
     const builder = new StreamingPdf14ImageBuilder();
 
     for (let pNum = 1; pNum <= totalPages; pNum++) {
+      checkCancelled();
+      options.onProgress?.(
+        Math.min(95, 12 + Math.round((pNum / Math.max(1, totalPages)) * 82)),
+        `Stamping watermark on page ${pNum}/${totalPages}...`
+      );
       const idx = pNum - 1;
       const shouldStamp = !(
         (options.pageScope === 'first' && idx !== 0) ||
@@ -303,10 +321,12 @@ async function watermarkPdfRangeTransportStreaming(
       await yieldToMain();
     }
 
+    checkCancelled();
     return builder.finish();
   } finally {
+    unregisterCancel();
     if (logoObjUrl) URL.revokeObjectURL(logoObjUrl);
-    await opened.cleanup();
+    if (opened) await opened.cleanup();
   }
 }
 
@@ -341,6 +361,14 @@ export async function watermarkPdfFileEngine(
   const tryLosslessEmptyPasswordDecrypt = async (srcFile: File): Promise<File | null> => {
     try {
       onProgress?.(6, 'Removing owner-level PDF restrictions losslessly...');
+      if (srcFile.size >= 35 * 1024 * 1024) {
+        const { runUltraScaleUnlockPdfEngine } = await import('./ultraScaleSecurityEngine');
+        const unlocked = await runUltraScaleUnlockPdfEngine(srcFile, {
+          password: '',
+          mode: 'smart',
+        });
+        return new File([unlocked.blob], srcFile.name, { type: 'application/pdf' });
+      }
       const unlocked = await unlockPdfDiskSlicedEngine(srcFile, {
         password: '',
         mode: 'smart',
@@ -374,34 +402,45 @@ export async function watermarkPdfFileEngine(
     }
   }
 
-  // Tier 0 (ALL sizes, small & heavy up to 10 GB): True Lossless ISO 32000-1 Incremental Update!
-  // Leaves 100% of original PDF bytes (every embedded font, CIDFont, /ToUnicode CMap, and content stream)
-  // untouched byte-for-byte, preventing pdf-lib re-serialization from turning page text into symbols.
-  const runDiskSlicedWatermark = async (targetFile: File) =>
-    watermarkPdfDiskSlicedEngine(
-      targetFile,
-      label,
-      subLineText,
-      {
-        type: options?.type || 'text',
-        logoFile: options?.logoFile,
-        logoScalePercent: options?.logoScalePercent || 32,
-        fontSize,
-        opacity,
-        colorHex,
-        rotation,
-        position,
-        pageScope,
-        customPageRange: options?.customPageRange,
-        borderStyle,
-        fontStyle: fontChoice,
-        tileDensity,
-      },
-      onProgress
-    );
+  // Tier 0 (ALL sizes up to 10 GB & 1,000,000+ pages): Isolated Zero-Copy Ultra-Scale Incremental Watermark Engine!
+  // Uses O(log N) lazy /Pages seeking, Sync-Hot OPFS tail streaming, single-object inline /Resources, 64-bit XRef,
+  // and 0-byte base file copy (leaves 100% of original PDF bytes untouched!).
+  const overlayOpts = {
+    type: options?.type || 'text',
+    logoFile: options?.logoFile,
+    logoScalePercent: options?.logoScalePercent || 32,
+    fontSize,
+    opacity,
+    colorHex,
+    rotation,
+    position,
+    pageScope,
+    customPageRange: options?.customPageRange,
+    borderStyle,
+    fontStyle: fontChoice,
+    tileDensity,
+  } as const;
+
+  const runWatermarkPrimary = async (targetFile: File) => {
+    try {
+      const { runUltraScaleWatermarkPdfEngine } = await import('./ultraScaleOverlayEngine');
+      return await runUltraScaleWatermarkPdfEngine(targetFile, label, subLineText, overlayOpts, onProgress);
+    } catch (ultraErr) {
+      if (isProcessingCancelledError(ultraErr) || ultraErr instanceof DiskSliceEncryptedPdfError) {
+        throw ultraErr;
+      }
+      const uMsg = ultraErr instanceof Error ? ultraErr.message : '';
+      if (/Not enough free browser storage/i.test(uMsg)) throw ultraErr;
+      // Graceful fallback to standard disk-sliced watermark for PDFs with missing/corrupt /Pages /Count
+      if (targetFile.size <= 250 * 1024 * 1024) {
+        return await watermarkPdfDiskSlicedEngine(targetFile, label, subLineText, overlayOpts, onProgress);
+      }
+      throw ultraErr;
+    }
+  };
 
   try {
-    return await runDiskSlicedWatermark(workingFile);
+    return await runWatermarkPrimary(workingFile);
   } catch (err) {
     if (isProcessingCancelledError(err)) throw err;
     if (err instanceof DiskSliceEncryptedPdfError) {
@@ -410,7 +449,7 @@ export async function watermarkPdfFileEngine(
       if (decrypted) {
         workingFile = decrypted;
         try {
-          return await runDiskSlicedWatermark(workingFile);
+          return await runWatermarkPrimary(workingFile);
         } catch (retryErr) {
           if (isProcessingCancelledError(retryErr)) throw retryErr;
         }
@@ -420,6 +459,8 @@ export async function watermarkPdfFileEngine(
         );
       }
     }
+    const errMsg = err instanceof Error ? err.message : '';
+    if (/Not enough free browser storage/i.test(errMsg)) throw err;
     const pdfJsSafeCap = (isLowMemoryMobileDevice() ? 300 : 850) * 1024 * 1024;
     if (workingFile.size > pdfJsSafeCap) {
       throw err instanceof Error ? err : new Error('Unable to watermark this heavy PDF via zero-copy disk slicing.');
@@ -519,5 +560,6 @@ export async function watermarkPdfFileEngine(
     borderStyle,
     fontStyle: fontChoice,
     tileDensity,
+    onProgress,
   });
 }

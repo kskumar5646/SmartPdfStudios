@@ -70,6 +70,8 @@ export interface UltraImagesToPdfOptions {
   qualityMode?: ImageToPdfQualityMode;
   jpegQuality?: number;
   sortMode?: ImageSortMode;
+  /** Optional clockwise rotation override per input file (0 | 90 | 180 | 270) */
+  rotations?: number[];
   safetyMode?: UltraSplitSafetyMode;
   /** Desktop Chrome/Edge direct single-file output handle (0 MB OPFS quota for 10 GB+ PDFs!) */
   directFileHandle?: FileSystemFileHandle;
@@ -626,15 +628,40 @@ function fmtNum(n: number): string {
   return Number.isInteger(rounded) ? String(rounded) : String(rounded);
 }
 
+function rotateExifClockwise90(orient: number): number {
+  switch (orient) {
+    case 1: return 6;
+    case 6: return 3;
+    case 3: return 8;
+    case 8: return 1;
+    case 2: return 7;
+    case 7: return 4;
+    case 4: return 5;
+    case 5: return 2;
+    default: return 6;
+  }
+}
+
+function composeExifWithUserRotation(exifOrientation: number, extraDeg: number): number {
+  const steps = ((((Math.round((extraDeg || 0) / 90) * 90) % 360) + 360) % 360) / 90;
+  let o = exifOrientation >= 1 && exifOrientation <= 8 ? exifOrientation : 1;
+  for (let s = 0; s < steps; s++) {
+    o = rotateExifClockwise90(o);
+  }
+  return o;
+}
+
 function buildPageLayoutAndContentStream(
   rawWidth: number,
   rawHeight: number,
   exifOrientation: number,
   pageSize: 'a4' | 'letter' | 'fit',
   orientation: 'portrait' | 'landscape' | 'auto',
-  marginPoints: number
+  marginPoints: number,
+  extraRotationDeg = 0
 ): { pageW: number; pageH: number; contentAscii: string } {
-  const swapsAxes = exifOrientation >= 5 && exifOrientation <= 8;
+  const effectiveExif = composeExifWithUserRotation(exifOrientation, extraRotationDeg);
+  const swapsAxes = effectiveExif >= 5 && effectiveExif <= 8;
   const visW = swapsAxes ? rawHeight : rawWidth;
   const visH = swapsAxes ? rawWidth : rawHeight;
 
@@ -675,7 +702,7 @@ function buildPageLayoutAndContentStream(
   let e: number;
   let f: number;
 
-  switch (exifOrientation) {
+  switch (effectiveExif) {
     case 2: // Flip H
       a = -dw; b = 0; c = 0; d = dh; e = dx + dw; f = dy;
       break;
@@ -838,12 +865,19 @@ export async function runUltraScaleImagesToPdfEngine(
   }
 
   const sortMode: ImageSortMode = options?.sortMode ?? 'as-selected';
-  const orderedFiles =
+  const rawRotations = options?.rotations;
+  const indexedInput = inputFiles.map((file, idx) => ({
+    file,
+    rot: rawRotations ? (rawRotations[idx] || 0) : 0,
+  }));
+  const orderedEntries =
     sortMode === 'natural-asc'
-      ? [...inputFiles].sort(compareFileNamesNatural)
+      ? [...indexedInput].sort((a, b) => compareFileNamesNatural(a.file, b.file))
       : sortMode === 'natural-desc'
-        ? [...inputFiles].sort((a, b) => compareFileNamesNatural(b, a))
-        : inputFiles;
+        ? [...indexedInput].sort((a, b) => compareFileNamesNatural(b.file, a.file))
+        : indexedInput;
+  const orderedFiles = orderedEntries.map((e) => e.file);
+  const orderedRotations = orderedEntries.map((e) => e.rot);
 
   const totalInputFiles = orderedFiles.length;
   let totalInputBytes = 0;
@@ -1053,6 +1087,7 @@ export async function runUltraScaleImagesToPdfEngine(
         checkCancelled();
 
         // Build a RAM-budgeted micro-batch (2–8 files, <= maxBatchBytes) so OS file reads overlap in parallel!
+        const batchStartCursor = cursor;
         const batchFiles: File[] = [];
         let batchBytes = 0;
         while (cursor < totalInputFiles && batchFiles.length < maxBatchFiles) {
@@ -1132,14 +1167,16 @@ export async function runUltraScaleImagesToPdfEngine(
           const pImgClose = writeBytesFast(BYTES_STREAM_CLOSE);
           if (pImgClose) await pImgClose;
 
-          // 2. Emit Page Content Stream (exact CTM for page size + margins + EXIF orientation!)
+          // 2. Emit Page Content Stream (exact CTM for page size + margins + EXIF + user rotation!)
+          const userRotDeg = orderedRotations[batchStartCursor + b] || 0;
           const { pageW, pageH, contentAscii } = buildPageLayoutAndContentStream(
             item.width,
             item.height,
             item.exifOrientation,
             pageSize,
             orientation,
-            marginPoints
+            marginPoints,
+            userRotDeg
           );
 
           offsets.set(contentObjId, writer.byteCursor);

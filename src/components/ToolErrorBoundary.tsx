@@ -51,6 +51,12 @@ const ERROR_UI_TEXT: Record<SupportedLanguage, { title: string; desc: string; re
     retry: 'Tentar novamente',
     home: 'Voltar ao início',
   },
+  id: {
+    title: 'Terjadi kesalahan saat memuat alat ini',
+    desc: 'File Anda tetap aman di perangkat Anda. Coba muat ulang atau kembali ke beranda.',
+    retry: 'Coba Lagi',
+    home: 'Kembali ke Beranda',
+  },
   ru: {
     title: 'Произошла ошибка при загрузке инструмента',
     desc: 'Ваши файлы в безопасности на вашем устройстве. Попробуйте снова или вернитесь на главную.',

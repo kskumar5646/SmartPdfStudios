@@ -6,8 +6,17 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense } from 'react';
 import { TOOLS, POPULAR_TOOL_IDS } from './tools/toolRegistry';
 import { ToolDefinition, ToolCategory, SupportedLanguage, SitePageId } from './types';
-import { TRANSLATIONS, SUPPORTED_LANGUAGES, getLocalizedTool } from './translations';
-import { SITE_PAGES, resolveSitePageFromLocation } from './data/sitePages';
+import {
+  SUPPORTED_LANGUAGES,
+  ensureAllLocaleBundlesLoaded,
+  getDictionary,
+  getLocalizedTool,
+} from './translations';
+import { ensureUiPhrasesLoaded } from './translations/workspaceUiPhrases';
+import {
+  getLocalizedSitePageMeta,
+  resolveSitePageFromLocation,
+} from './data/sitePageMeta';
 import { ToolIconDefs } from './icons/ToolIcons';
 import { Header } from './components/Header';
 import { Hero } from './components/Hero';
@@ -23,22 +32,26 @@ import { ToolErrorBoundary } from './components/ToolErrorBoundary';
 import { protectBlobOpfsSegments } from './utilities/processors/shared';
 import { getAppBaseOrigin, stripBasePath, withBasePath } from './utilities/basePath';
 import {
+  buildLocalizedPath,
+  parseLocalizedPath,
+  resolveInitialLanguage,
+} from './utilities/localeRouting';
+import {
   DEFAULT_ROBOTS,
-  HOME_DESCRIPTION,
-  HOME_KEYWORDS,
-  HOME_TITLE,
   NOINDEX_ROBOTS,
   OG_IMAGE_ALT,
   OG_IMAGE_PATH,
   OG_LOCALE_BY_LANG,
   SITE_NAME,
   buildHomeJsonLd,
+  buildHreflangAlternates,
   buildSitePageJsonLd,
   buildSitemapJsonLd,
   buildToolJsonLd,
   buildToolSeoDescription,
   buildToolSeoKeywords,
   buildToolSeoTitle,
+  getLocalizedHomeSeo,
 } from './utilities/seoMeta';
 
 const CHUNK_RELOAD_GUARD_KEY = 'smart_pdf_chunk_reload_at';
@@ -130,7 +143,8 @@ function loadSavedIdList(key: string): string[] {
 
 function resolveIsSitemapFromLocation(): boolean {
   if (typeof window === 'undefined') return false;
-  const cleanPath = stripBasePath(window.location.pathname).replace(/\/+$/, '').toLowerCase();
+  const { routePath } = parseLocalizedPath(window.location.pathname);
+  const cleanPath = routePath.replace(/\/+$/, '').toLowerCase();
   if (cleanPath === '/sitemap') return true;
   try {
     const params = new URLSearchParams(window.location.search);
@@ -142,7 +156,8 @@ function resolveIsSitemapFromLocation(): boolean {
 
 function resolveToolFromLocation(): ToolDefinition | null {
   if (typeof window === 'undefined') return null;
-  const cleanPath = stripBasePath(window.location.pathname).replace(/\/+$/, '');
+  const { routePath } = parseLocalizedPath(window.location.pathname);
+  const cleanPath = routePath.replace(/\/+$/, '');
   const match = cleanPath.match(/^\/tool\/([^/]+)$/i);
   if (match?.[1]) {
     return TOOLS.find((item) => item.id === decodeURIComponent(match[1])) || null;
@@ -168,10 +183,17 @@ const TEMP_QUERY_KEYS = ['blob', 'file', 'tmp', 'temp', 'download', 'preview_id'
 function resolveIsBlockedOrNotFoundRoute(): boolean {
   if (typeof window === 'undefined') return false;
   const rawPath = stripBasePath(window.location.pathname || '/');
-  const cleanPath = rawPath.replace(/\/+$/, '') || '/';
+  const rawClean = rawPath.replace(/\/+$/, '') || '/';
+  const { routePath } = parseLocalizedPath(window.location.pathname || '/');
+  const cleanPath = routePath.replace(/\/+$/, '') || '/';
 
   // Block deep-linking directly to temporary paths or transient file extensions
-  if (TEMP_PATH_PATTERN.test(cleanPath) || TEMP_FILE_EXT_PATTERN.test(cleanPath)) {
+  if (
+    TEMP_PATH_PATTERN.test(rawClean) ||
+    TEMP_FILE_EXT_PATTERN.test(rawClean) ||
+    TEMP_PATH_PATTERN.test(cleanPath) ||
+    TEMP_FILE_EXT_PATTERN.test(cleanPath)
+  ) {
     return true;
   }
 
@@ -190,7 +212,7 @@ function resolveIsBlockedOrNotFoundRoute(): boolean {
     // Ignore malformed query string
   }
 
-  // Valid homepage paths
+  // Valid homepage paths (including localized homepages like /pt, /es, /id, /hi)
   if (cleanPath === '/' || cleanPath.toLowerCase() === '/index.html') {
     return false;
   }
@@ -254,13 +276,28 @@ function saveTabToolSession(toolId: string | null) {
 }
 
 export default function App() {
-  const [currentLang, setCurrentLang] = useState<SupportedLanguage>(() => {
-    const saved = localStorage.getItem('smart_pdf_lang');
-    if (saved && ['en', 'hi', 'de', 'es', 'fr', 'pt', 'ru', 'ar', 'zh', 'ja'].includes(saved)) {
-      return saved as SupportedLanguage;
+  const initialLangResolutionRef = useRef<{
+    lang: SupportedLanguage;
+    autoDetected: boolean;
+    hasUrlPrefix: boolean;
+  } | null>(null);
+  if (!initialLangResolutionRef.current) {
+    let savedLang: string | null = null;
+    try {
+      savedLang = localStorage.getItem('smart_pdf_lang');
+    } catch {
+      savedLang = null;
     }
-    return 'en';
-  });
+    initialLangResolutionRef.current = resolveInitialLanguage(
+      typeof window !== 'undefined' ? window.location.pathname : '/',
+      savedLang
+    );
+  }
+  const [currentLang, setCurrentLang] = useState<SupportedLanguage>(
+    () => initialLangResolutionRef.current!.lang
+  );
+  const currentLangRef = useRef<SupportedLanguage>(currentLang);
+  currentLangRef.current = currentLang;
 
   const [isDark, setIsDark] = useState<boolean>(() => {
     const saved = localStorage.getItem('smart_pdf_theme');
@@ -322,7 +359,25 @@ export default function App() {
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
   const dragCounterRef = useRef<number>(0);
 
-  const t = TRANSLATIONS[currentLang] || TRANSLATIONS.en;
+  const [localeTick, setLocaleTick] = useState<number>(0);
+
+  useEffect(() => {
+    if (currentLang === 'en') return;
+    let cancelled = false;
+    Promise.all([
+      ensureAllLocaleBundlesLoaded(currentLang),
+      ensureUiPhrasesLoaded(currentLang),
+    ]).then(([bundleLoaded, phrasesLoaded]) => {
+      if (!cancelled && (bundleLoaded || phrasesLoaded)) {
+        setLocaleTick((n) => n + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentLang]);
+
+  const t = useMemo(() => getDictionary(currentLang), [currentLang, localeTick]);
   const currentLangObj = SUPPORTED_LANGUAGES.find((l) => l.code === currentLang);
   const isRtl = currentLangObj?.dir === 'rtl';
 
@@ -340,6 +395,37 @@ export default function App() {
     }
   }, [isDark, isRtl, currentLang]);
 
+  // SEO-safe initial URL sync: if a first-time human visitor's browser language or saved preference
+  // resolved to a non-English language on an unprefixed URL, reflect the localized URL cleanly
+  // (e.g. "/" -> "/pt") without reloading. Explicit language URLs & search bots are untouched.
+  useEffect(() => {
+    const init = initialLangResolutionRef.current;
+    if (!init || isNotFoundRoute) return;
+    const { lang: explicitUrlLang, routePath } = parseLocalizedPath(window.location.pathname);
+    if (explicitUrlLang === 'en') {
+      // Normalize explicit "/en/..." to canonical clean root URL
+      const cleanCanonical = withBasePath(buildLocalizedPath(routePath, 'en'));
+      if (window.location.pathname !== cleanCanonical) {
+        window.history.replaceState(
+          window.history.state,
+          '',
+          `${cleanCanonical}${window.location.search}`
+        );
+      }
+      return;
+    }
+    if (!init.hasUrlPrefix && init.lang !== 'en') {
+      const targetLocalized = withBasePath(buildLocalizedPath(routePath, init.lang));
+      if (window.location.pathname !== targetLocalized) {
+        window.history.replaceState(
+          window.history.state,
+          '',
+          `${targetLocalized}${window.location.search}`
+        );
+      }
+    }
+  }, [isNotFoundRoute]);
+
   // Ensure manual refresh opens Homepage, while preserving active tool across Chrome tab switches
   // (even if browser discards/reloads background tab) and supporting Browser Back/Forward via popstate
   useEffect(() => {
@@ -348,6 +434,12 @@ export default function App() {
     }
 
     const handlePopState = (event: PopStateEvent) => {
+      const { lang: poppedUrlLang } = parseLocalizedPath(window.location.pathname);
+      const nextLang: SupportedLanguage = poppedUrlLang || 'en';
+      if (nextLang !== currentLangRef.current) {
+        setCurrentLang(nextLang);
+      }
+
       const urlTool = resolveToolFromLocation();
       const toolId = event.state?.toolId || urlTool?.id;
       const statePageId = event.state?.pageId as SitePageId | undefined;
@@ -378,9 +470,9 @@ export default function App() {
       } else if (statePageId || urlPageId) {
         setIsNotFoundRoute(false);
         setActiveTool(null);
+        setActivePage(statePageId || urlPageId || null);
         setShowSitemap(false);
         saveTabToolSession(null);
-        setActivePage(statePageId || urlPageId || null);
       } else {
         setIsNotFoundRoute(false);
         setActiveTool(null);
@@ -461,6 +553,115 @@ export default function App() {
     };
     window.addEventListener('keydown', handleShortcut);
     return () => window.removeEventListener('keydown', handleShortcut);
+  }, []);
+
+  // PWA Share Target (Android / ChromeOS) & Desktop File Handler ("Open with Smart PDF Studio")
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const openIncomingFilesPicker = (incoming: File[]) => {
+      const validFiles = incoming.filter((f) => f && f.size > 0);
+      if (validFiles.length === 0) return;
+      setIsNotFoundRoute(false);
+      setActiveTool(null);
+      setActivePage(null);
+      setShowSitemap(false);
+      setInitialWorkspaceFiles([]);
+      saveTabToolSession(null);
+      setDroppedFiles(validFiles);
+    };
+
+    const consumeShareInbox = async () => {
+      try {
+        if (!('indexedDB' in window)) return;
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = window.indexedDB.open('sps_share_inbox', 1);
+          req.onupgradeneeded = () => {
+            const database = req.result;
+            if (!database.objectStoreNames.contains('inbox')) {
+              database.createObjectStore('inbox', { keyPath: 'id' });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+
+        const files = await new Promise<File[]>((resolve) => {
+          try {
+            const tx = db.transaction('inbox', 'readwrite');
+            const store = tx.objectStore('inbox');
+            const getReq = store.get('latest');
+            getReq.onsuccess = () => {
+              const record = getReq.result as { files?: File[] } | undefined;
+              const shared = Array.isArray(record?.files) ? record.files : [];
+              try {
+                store.delete('latest');
+              } catch {
+                // ignore delete error
+              }
+              resolve(shared);
+            };
+            getReq.onerror = () => resolve([]);
+          } catch {
+            resolve([]);
+          }
+        });
+        db.close();
+        if (files.length > 0) {
+          openIncomingFilesPicker(files);
+        }
+      } catch {
+        // Ignore IndexedDB unavailability
+      }
+    };
+
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('sps_share') === '1') {
+        params.delete('sps_share');
+        const nextSearch = params.toString();
+        const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
+        window.history.replaceState(window.history.state, '', cleanUrl);
+        void consumeShareInbox();
+      }
+    } catch {
+      // ignore URL error
+    }
+
+    const handleSwMessage = (ev: MessageEvent) => {
+      if (ev.data && typeof ev.data === 'object' && ev.data.type === 'SPS_SHARED_FILES_READY') {
+        void consumeShareInbox();
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
+    type LaunchQueueWindow = Window & {
+      launchQueue?: {
+        setConsumer: (
+          consumer: (launchParams: {
+            files?: Array<{ getFile: () => Promise<File> }>;
+          }) => void | Promise<void>
+        ) => void;
+      };
+    };
+    const lqWin = window as LaunchQueueWindow;
+    if (lqWin.launchQueue && typeof lqWin.launchQueue.setConsumer === 'function') {
+      lqWin.launchQueue.setConsumer(async (launchParams) => {
+        if (!Array.isArray(launchParams?.files) || launchParams.files.length === 0) return;
+        const resolved = await Promise.all(
+          launchParams.files.map((handle) => handle.getFile().catch(() => null))
+        );
+        openIncomingFilesPicker(resolved.filter((f): f is File => Boolean(f)));
+      });
+    }
+
+    return () => {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
   }, []);
 
   // Global Homepage File Drag-and-Drop (disabled while inside ToolWorkspace, Trust/Legal Page, Sitemap, or 404)
@@ -550,7 +751,24 @@ export default function App() {
 
   const handleLanguageChange = useCallback((lang: SupportedLanguage) => {
     setCurrentLang(lang);
-    localStorage.setItem('smart_pdf_lang', lang);
+    currentLangRef.current = lang;
+    try {
+      localStorage.setItem('smart_pdf_lang', lang);
+    } catch {
+      // Ignore storage access restrictions
+    }
+    // Keep current route intact while updating the localized URL (e.g. /tool/merge-pdf -> /pt/tool/merge-pdf)
+    if (typeof window !== 'undefined' && !resolveIsBlockedOrNotFoundRoute()) {
+      const { routePath } = parseLocalizedPath(window.location.pathname);
+      const nextUrl = withBasePath(buildLocalizedPath(routePath, lang));
+      if (window.location.pathname !== nextUrl) {
+        window.history.replaceState(
+          window.history.state,
+          '',
+          `${nextUrl}${window.location.search}`
+        );
+      }
+    }
   }, []);
 
   const handleThemeToggle = useCallback(() => {
@@ -570,7 +788,7 @@ export default function App() {
     setInitialWorkspaceFiles([]);
     saveTabToolSession(null);
     setActivePage(pageId);
-    const targetPath = withBasePath(`/${pageId}`);
+    const targetPath = withBasePath(buildLocalizedPath(`/${pageId}`, currentLangRef.current));
     if (window.location.pathname !== targetPath || window.location.search) {
       window.history.pushState({ pageId }, '', targetPath);
     }
@@ -586,7 +804,7 @@ export default function App() {
     setInitialWorkspaceFiles([]);
     saveTabToolSession(null);
     setShowSitemap(true);
-    const sitemapUrl = withBasePath('/sitemap');
+    const sitemapUrl = withBasePath(buildLocalizedPath('/sitemap', currentLangRef.current));
     if (window.location.pathname !== sitemapUrl || window.location.search) {
       window.history.pushState({ sitemap: true }, '', sitemapUrl);
     }
@@ -605,7 +823,7 @@ export default function App() {
       setActiveTool(tool);
       saveTabToolSession(tool.id);
       recordRecentTool(tool.id);
-      const toolUrl = withBasePath(`/tool/${tool.id}`);
+      const toolUrl = withBasePath(buildLocalizedPath(`/tool/${tool.id}`, currentLangRef.current));
       if (window.location.pathname !== toolUrl || window.location.search) {
         window.history.pushState({ toolId: tool.id }, '', toolUrl);
       }
@@ -622,7 +840,7 @@ export default function App() {
     updateChainedOpfsProtection([]);
     setInitialWorkspaceFiles([]);
     saveTabToolSession(null);
-    const homeUrl = withBasePath('/');
+    const homeUrl = withBasePath(buildLocalizedPath('/', currentLangRef.current));
     if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
       window.history.pushState(null, '', homeUrl);
     }
@@ -646,7 +864,7 @@ export default function App() {
       setShowSitemap(false);
       setInitialWorkspaceFiles([]);
       saveTabToolSession(null);
-      const homeUrl = withBasePath('/');
+      const homeUrl = withBasePath(buildLocalizedPath('/', currentLangRef.current));
       if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
         window.history.pushState(null, '', homeUrl);
       }
@@ -674,7 +892,7 @@ export default function App() {
       setShowSitemap(false);
       setInitialWorkspaceFiles([]);
       saveTabToolSession(null);
-      const homeUrl = withBasePath('/');
+      const homeUrl = withBasePath(buildLocalizedPath('/', currentLangRef.current));
       if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
         window.history.pushState(null, '', homeUrl);
       }
@@ -694,7 +912,7 @@ export default function App() {
       setShowSitemap(false);
       setInitialWorkspaceFiles([]);
       saveTabToolSession(null);
-      const homeUrl = withBasePath('/');
+      const homeUrl = withBasePath(buildLocalizedPath('/', currentLangRef.current));
       if (window.location.pathname !== homeUrl || window.location.search || window.history.state) {
         window.history.pushState(null, '', homeUrl);
       }
@@ -721,12 +939,12 @@ export default function App() {
 
   const localizedTools = useMemo(
     () => TOOLS.map((tool) => getLocalizedTool(tool, currentLang)),
-    [currentLang]
+    [currentLang, localeTick]
   );
 
   const localizedActiveTool = useMemo(
     () => (activeTool ? getLocalizedTool(activeTool, currentLang) : null),
-    [activeTool, currentLang]
+    [activeTool, currentLang, localeTick]
   );
 
   const popularTools = useMemo(
@@ -748,34 +966,39 @@ export default function App() {
       .filter((item): item is ToolDefinition => Boolean(item));
   }, [localizedTools, recentIds]);
 
-  // Sync document title, meta description, OpenGraph, Twitter Cards, canonical URL, and Schema.org JSON-LD
+  // Sync document title, meta description, OpenGraph, Twitter Cards, canonical URL, hreflang alternates, and Schema.org JSON-LD
   useEffect(() => {
-    let nextTitle = HOME_TITLE;
-    let nextDesc = HOME_DESCRIPTION;
-    let nextKeywords = HOME_KEYWORDS;
-    let nextPath = '/';
+    const homeSeo = getLocalizedHomeSeo(currentLang);
+    let nextTitle = homeSeo.title;
+    let nextDesc = homeSeo.description;
+    let nextKeywords = homeSeo.keywords;
+    let baseRoutePath = '/';
     let robotsDirective = DEFAULT_ROBOTS;
 
     if (isNotFoundRoute) {
       nextTitle = `Page Not Found | ${SITE_NAME}`;
       nextDesc = `The requested page or temporary file could not be found on ${SITE_NAME}.`;
-      nextPath = window.location.pathname || '/404';
+      baseRoutePath = window.location.pathname || '/404';
       robotsDirective = NOINDEX_ROBOTS;
     } else if (showSitemap) {
       nextTitle = `Sitemap – All ${TOOLS.length} PDF & Image Tools | ${SITE_NAME}`;
       nextDesc = `Complete HTML & XML sitemap directory covering all ${TOOLS.length} browser PDF and image tools, Trust pages, and Legal policies for ${SITE_NAME}.`;
-      nextPath = '/sitemap';
+      baseRoutePath = '/sitemap';
     } else if (activePage) {
-      const pageDoc = SITE_PAGES[activePage];
+      const pageDoc = getLocalizedSitePageMeta(activePage, currentLang);
       nextTitle = pageDoc.metaTitle;
       nextDesc = pageDoc.metaDescription;
-      nextPath = pageDoc.slug;
+      baseRoutePath = pageDoc.slug;
     } else if (localizedActiveTool) {
-      nextTitle = buildToolSeoTitle(localizedActiveTool.name);
-      nextDesc = buildToolSeoDescription(localizedActiveTool);
-      nextKeywords = buildToolSeoKeywords(localizedActiveTool);
-      nextPath = `/tool/${localizedActiveTool.id}`;
+      nextTitle = buildToolSeoTitle(localizedActiveTool.name, currentLang);
+      nextDesc = buildToolSeoDescription(localizedActiveTool, currentLang);
+      nextKeywords = buildToolSeoKeywords(localizedActiveTool, currentLang);
+      baseRoutePath = `/tool/${localizedActiveTool.id}`;
     }
+
+    const localizedPath = isNotFoundRoute
+      ? baseRoutePath
+      : buildLocalizedPath(baseRoutePath, currentLang);
 
     document.title = nextTitle;
 
@@ -800,7 +1023,7 @@ export default function App() {
     };
 
     const origin = getAppBaseOrigin();
-    const fullUrl = `${origin}${nextPath}`;
+    const fullUrl = `${origin}${localizedPath}`;
     const absoluteOgImage = `${origin}${OG_IMAGE_PATH}`;
     const ogLocale = OG_LOCALE_BY_LANG[currentLang] || 'en_US';
 
@@ -819,6 +1042,7 @@ export default function App() {
     setMeta('meta[name="twitter:image"]', absoluteOgImage);
     setMeta('meta[name="twitter:image:alt"]', localizedActiveTool ? `${localizedActiveTool.name} – ${SITE_NAME}` : OG_IMAGE_ALT);
 
+    // Sync canonical link
     let canonical = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
     if (isNotFoundRoute) {
       if (canonical) canonical.remove();
@@ -831,7 +1055,24 @@ export default function App() {
       canonical.setAttribute('href', fullUrl);
     }
 
-    // Dynamic Schema.org JSON-LD (@graph) per active route
+    // Sync reciprocal hreflang alternate tags (+ x-default) for international SEO
+    document
+      .querySelectorAll('link[rel="alternate"][hreflang]')
+      .forEach((node) => node.remove());
+    if (!isNotFoundRoute) {
+      const alternates = buildHreflangAlternates(origin, baseRoutePath);
+      const frag = document.createDocumentFragment();
+      for (const alt of alternates) {
+        const linkEl = document.createElement('link');
+        linkEl.setAttribute('rel', 'alternate');
+        linkEl.setAttribute('hreflang', alt.hreflang);
+        linkEl.setAttribute('href', alt.href);
+        frag.appendChild(linkEl);
+      }
+      document.head.appendChild(frag);
+    }
+
+    // Dynamic Schema.org JSON-LD (@graph) per active route & language
     let ldScript = document.getElementById('dynamic-route-jsonld') as HTMLScriptElement | null;
     if (isNotFoundRoute) {
       if (ldScript) ldScript.textContent = '';
@@ -849,11 +1090,11 @@ export default function App() {
         buildToolJsonLd(localizedActiveTool, origin, currentLang)
       );
     } else if (activePage) {
-      ldScript.textContent = JSON.stringify(buildSitePageJsonLd(activePage, origin));
+      ldScript.textContent = JSON.stringify(buildSitePageJsonLd(activePage, origin, currentLang));
     } else if (showSitemap) {
-      ldScript.textContent = JSON.stringify(buildSitemapJsonLd(origin));
+      ldScript.textContent = JSON.stringify(buildSitemapJsonLd(origin, currentLang));
     } else {
-      ldScript.textContent = JSON.stringify(buildHomeJsonLd(origin));
+      ldScript.textContent = JSON.stringify(buildHomeJsonLd(origin, currentLang));
     }
   }, [activePage, showSitemap, localizedActiveTool, isNotFoundRoute, currentLang]);
 

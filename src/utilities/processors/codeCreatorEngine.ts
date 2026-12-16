@@ -6,7 +6,131 @@ import {
   loadImageElement,
   wrapCanvasLines,
   parseHexRgbTuple,
+  canvasToBlobAsync,
+  releaseCanvas,
+  clampCanvasDimensions,
+  hasNonWinAnsiUnicode,
 } from './shared';
+
+function isMobileCodeDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+  return /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(ua) || (typeof mem === 'number' && mem > 0 && mem <= 4);
+}
+
+// Safari < 15.4 compatible rounded-rectangle path helper (never crashes when ctx.roundRect is absent)
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number
+): void {
+  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+interface NormalizedPdfEmbedImage {
+  dataUrl: string;
+  format: 'PNG' | 'JPEG';
+  width: number;
+  height: number;
+  aspectRatio: number;
+}
+
+// Decodes ANY image (including WebP/SVG/GIF/oversized photos) into jsPDF-safe PNG/JPEG with exact aspect ratio
+async function normalizeEmbeddedImageForPdf(
+  dataUrl: string,
+  maxSide = 1200,
+  preserveAlpha = true
+): Promise<NormalizedPdfEmbedImage | null> {
+  if (!dataUrl) return null;
+  try {
+    const img = await loadImageElement(dataUrl);
+    const natW = Math.max(1, img.naturalWidth || img.width || 1);
+    const natH = Math.max(1, img.naturalHeight || img.height || 1);
+    const aspectRatio = natW / natH;
+    const isAlreadyPng = /^data:image\/png;/i.test(dataUrl);
+    const isAlreadyJpg = /^data:image\/jpe?g;/i.test(dataUrl);
+
+    if ((isAlreadyPng || isAlreadyJpg) && Math.max(natW, natH) <= maxSide) {
+      return {
+        dataUrl,
+        format: isAlreadyPng ? 'PNG' : 'JPEG',
+        width: natW,
+        height: natH,
+        aspectRatio,
+      };
+    }
+
+    const safe = clampCanvasDimensions(natW, natH, {
+      maxSide,
+      maxPixels: maxSide * maxSide,
+    });
+    const c = document.createElement('canvas');
+    c.width = safe.width;
+    c.height = safe.height;
+    try {
+      const ctx = c.getContext('2d');
+      if (!ctx) return null;
+      const keepPng = preserveAlpha && (/^data:image\/(png|webp|svg|gif)/i.test(dataUrl));
+      if (!keepPng) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, c.width, c.height);
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      const outMime = keepPng ? 'image/png' : 'image/jpeg';
+      const outDataUrl = c.toDataURL(outMime, 0.92);
+      return {
+        dataUrl: outDataUrl,
+        format: keepPng ? 'PNG' : 'JPEG',
+        width: c.width,
+        height: c.height,
+        aspectRatio,
+      };
+    } finally {
+      releaseCanvas(c);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function fitImageInBox(aspectRatio: number, maxW: number, maxH: number): { w: number; h: number; ox: number; oy: number } {
+  const safeAr = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1;
+  let w = maxW;
+  let h = w / safeAr;
+  if (h > maxH) {
+    h = maxH;
+    w = h * safeAr;
+  }
+  return { w, h, ox: (maxW - w) / 2, oy: (maxH - h) / 2 };
+}
+
+function anyTextHasUnicode(parts: Array<string | undefined | null>): boolean {
+  for (const p of parts) {
+    if (p && hasNonWinAnsiUnicode(p)) return true;
+  }
+  return false;
+}
+
+const UNICODE_SANS_STACK = '"Noto Sans Devanagari", "Noto Sans", "Segoe UI", system-ui, -apple-system, sans-serif';
+const UNICODE_SERIF_STACK = '"Noto Serif Devanagari", "Noto Serif", Georgia, "Times New Roman", serif';
+const UNICODE_MONO_STACK = '"Courier New", "Noto Sans Mono", monospace';
 
 
 // 12. Real Scannable QR Code Generator on Canvas + SVG + Multi-Format Export
@@ -72,6 +196,16 @@ export async function generateQrCodeCanvas(
   return canvas;
 }
 
+function escapeXmlAttr(value: string): string {
+  return value.replace(/[&"'<>]/g, (ch) => {
+    if (ch === '&') return '&amp;';
+    if (ch === '"') return '&quot;';
+    if (ch === "'") return '&#39;';
+    if (ch === '<') return '&lt;';
+    return '&gt;';
+  });
+}
+
 export async function generateQrCodeOutput(
   text: string,
   options: QrCodeRenderOptions & { format?: 'png' | 'jpg' | 'webp' | 'svg' }
@@ -84,33 +218,62 @@ export async function generateQrCodeOutput(
   const format = options.format ?? 'png';
 
   const canvas = await generateQrCodeCanvas(payload, { ...options, size });
-  const previewDataUrl = canvas.toDataURL('image/png');
+  try {
+    const previewDataUrl = canvas.toDataURL('image/png');
 
-  if (format === 'svg') {
-    const svgString = await QRCode.toString(payload, {
-      type: 'svg',
-      width: size,
-      margin: options.margin ?? 3,
-      errorCorrectionLevel: ecLevel,
-      color: {
-        dark: options.darkColor || '#0f172a',
-        light: options.lightColor || '#ffffff',
-      },
-    });
-    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
-    return { blob, previewDataUrl, svgString, version: qr.version, size };
+    if (format === 'svg') {
+      const darkColor = escapeXmlAttr(options.darkColor || '#0f172a');
+      const lightColor = escapeXmlAttr(options.lightColor || '#ffffff');
+      const quietModules = Math.max(1, Math.min(8, options.margin ?? 3));
+      let svgString: string;
+
+      if (options.moduleStyle === 'dots') {
+        const modules = qr.modules;
+        const totalCount = modules.size + quietModules * 2;
+        const cell = size / totalCount;
+        const shapes: string[] = [];
+        for (let row = 0; row < modules.size; row++) {
+          for (let col = 0; col < modules.size; col++) {
+            if (!modules.get(row, col)) continue;
+            const x = (col + quietModules) * cell;
+            const y = (row + quietModules) * cell;
+            const inTopLeft = row < 7 && col < 7;
+            const inTopRight = row < 7 && col >= modules.size - 7;
+            const inBottomLeft = row >= modules.size - 7 && col < 7;
+            if (!inTopLeft && !inTopRight && !inBottomLeft) {
+              shapes.push(
+                `<circle cx="${(x + cell / 2).toFixed(2)}" cy="${(y + cell / 2).toFixed(2)}" r="${(cell * 0.43).toFixed(2)}" fill="${darkColor}"/>`
+              );
+            } else {
+              shapes.push(
+                `<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${(cell + 0.2).toFixed(2)}" height="${(cell + 0.2).toFixed(2)}" fill="${darkColor}"/>`
+              );
+            }
+          }
+        }
+        svgString = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" shape-rendering="geometricPrecision"><rect width="100%" height="100%" fill="${lightColor}"/>${shapes.join('')}</svg>`;
+      } else {
+        svgString = await QRCode.toString(payload, {
+          type: 'svg',
+          width: size,
+          margin: quietModules,
+          errorCorrectionLevel: ecLevel,
+          color: {
+            dark: options.darkColor || '#0f172a',
+            light: options.lightColor || '#ffffff',
+          },
+        });
+      }
+      const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+      return { blob, previewDataUrl, svgString, version: qr.version, size };
+    }
+
+    const mime = format === 'jpg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+    const blob = await canvasToBlobAsync(canvas, mime, 0.95);
+    return { blob, previewDataUrl, version: qr.version, size };
+  } finally {
+    releaseCanvas(canvas);
   }
-
-  const mime = format === 'jpg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Failed to encode QR image.'))),
-      mime,
-      0.95
-    );
-  });
-
-  return { blob, previewDataUrl, version: qr.version, size };
 }
 
 // 13. Real Scannable Barcode Generator via JsBarcode (Code 128, EAN-13, UPC-A, Code 39, ITF)
@@ -156,6 +319,7 @@ export async function generateBarcodeCanvas(
       textMargin: 6,
     });
   } catch (err) {
+    releaseCanvas(canvas);
     const msg =
       format === 'EAN13'
         ? 'EAN-13 requires 12 or 13 digits (numbers only, valid check digit).'
@@ -177,44 +341,42 @@ export async function generateBarcodeOutput(
 ): Promise<{ blob: Blob; previewDataUrl: string; svgString?: string }> {
   const JsBarcode = await getJsBarcode();
   const canvas = await generateBarcodeCanvas(text, options);
-  const previewDataUrl = canvas.toDataURL('image/png');
-  const outFmt = options.outputFormat || 'png';
-  const format = options.format || 'CODE128';
-  let value = (text || '').trim();
-  if (!value) {
-    value = format === 'EAN13' ? '5901234123457' : format === 'UPC' ? '123456789012' : format === 'ITF' ? '12345678' : '123456789012';
-  }
+  try {
+    const previewDataUrl = canvas.toDataURL('image/png');
+    const outFmt = options.outputFormat || 'png';
+    const format = options.format || 'CODE128';
+    let value = (text || '').trim();
+    if (!value) {
+      value = format === 'EAN13' ? '5901234123457' : format === 'UPC' ? '123456789012' : format === 'ITF' ? '12345678' : '123456789012';
+    }
 
-  if (outFmt === 'svg') {
-    const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    JsBarcode(svgEl, value, {
-      format,
-      width: options.barWidth ?? 2,
-      height: options.barHeight ?? 110,
-      displayValue: options.displayValue ?? true,
-      fontSize: options.fontSize ?? 16,
-      lineColor: options.lineColor || '#0f172a',
-      background: options.background || '#ffffff',
-      margin: options.margin ?? 16,
-      textMargin: 6,
-    });
-    const svgString = new XMLSerializer().serializeToString(svgEl);
-    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
-    return { blob, previewDataUrl, svgString };
-  }
+    if (outFmt === 'svg') {
+      const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      JsBarcode(svgEl, value, {
+        format,
+        width: options.barWidth ?? 2,
+        height: options.barHeight ?? 110,
+        displayValue: options.displayValue ?? true,
+        fontSize: options.fontSize ?? 16,
+        lineColor: options.lineColor || '#0f172a',
+        background: options.background || '#ffffff',
+        margin: options.margin ?? 16,
+        textMargin: 6,
+      });
+      const svgString = new XMLSerializer().serializeToString(svgEl);
+      const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+      return { blob, previewDataUrl, svgString };
+    }
 
-  const mime = outFmt === 'jpg' ? 'image/jpeg' : 'image/png';
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Failed to export barcode image.'))),
-      mime,
-      0.95
-    );
-  });
-  return { blob, previewDataUrl };
+    const mime = outFmt === 'jpg' ? 'image/jpeg' : 'image/png';
+    const blob = await canvasToBlobAsync(canvas, mime, 0.95);
+    return { blob, previewDataUrl };
+  } finally {
+    releaseCanvas(canvas);
+  }
 }
 
-// 14. Professional Invoice Generator with jsPDF (Logo, Discount, Shipping, Paid Stamp, GST/Tax, Signer)
+// 14. Professional Invoice Generator (Full Unicode/Hindi/₹ INR Canvas Mode + Crisp Vector Mode, WebP-Safe Logo & Pagination)
 export async function generateInvoicePdf(data: {
   invoiceNumber: string;
   docTypeLabel?: string;
@@ -241,23 +403,356 @@ export async function generateInvoicePdf(data: {
   logoDataUrl?: string;
 }): Promise<Blob> {
   const jsPDF = await getJsPDF();
-  const doc = new jsPDF();
   const currency = data.currencySymbol || '$';
-  const hex = (data.accentColor || '#0284c7').replace('#', '');
-  const r = parseInt(hex.substring(0, 2), 16) || 2;
-  const g = parseInt(hex.substring(2, 4), 16) || 132;
-  const b = parseInt(hex.substring(4, 6), 16) || 199;
+  const [r, g, b] = parseHexRgbTuple(data.accentColor, [2, 132, 199]);
+  const accentHex = rgbTupleToHex(r, g, b);
+
+  const normalizedLogo = data.logoDataUrl
+    ? await normalizeEmbeddedImageForPdf(data.logoDataUrl, 600, true)
+    : null;
+
+  const needsUnicode = anyTextHasUnicode([
+    currency,
+    data.invoiceNumber,
+    data.docTypeLabel,
+    data.companyName,
+    data.companyAddress,
+    data.companyEmail,
+    data.companyPhone,
+    data.companyTaxId,
+    data.clientName,
+    data.clientAddress,
+    data.clientEmail,
+    data.date,
+    data.dueDate,
+    data.paymentTerms,
+    data.authorizedSigner,
+    ...data.items.map((it) => it.description),
+  ]);
+
+  // Crisp Unicode / Devanagari / ₹ INR Multi-Page Canvas Renderer
+  if (needsUnicode) {
+    const mmW = 210;
+    const mmH = 297;
+    const scale = isMobileCodeDevice() ? 5.2 : 6.2;
+    const W = Math.round(mmW * scale);
+    const H = Math.round(mmH * scale);
+    const s = (mm: number) => mm * scale;
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+    let pageIdx = 0;
+    let curCanvas: HTMLCanvasElement | null = null;
+    let ctx: CanvasRenderingContext2D | null = null;
+    let logoImg: HTMLImageElement | null = null;
+    if (normalizedLogo) {
+      try {
+        logoImg = await loadImageElement(normalizedLogo.dataUrl);
+      } catch {
+        logoImg = null;
+      }
+    }
+
+    const flushPage = () => {
+      if (!curCanvas || !ctx) return;
+      // Footer line on every page
+      ctx.font = `400 ${s(2.9)}px ${UNICODE_SANS_STACK}`;
+      ctx.fillStyle = '#94a3b8';
+      ctx.textAlign = 'center';
+      ctx.fillText('Generated with Smart PDF Studio • Client-Side Document Platform', W / 2, s(285));
+      if (pageIdx > 0) doc.addPage('a4', 'portrait');
+      doc.addImage(curCanvas.toDataURL('image/jpeg', 0.93), 'JPEG', 0, 0, mmW, mmH, undefined, 'FAST');
+      releaseCanvas(curCanvas);
+      curCanvas = null;
+      ctx = null;
+      pageIdx++;
+    };
+
+    const startNewPage = () => {
+      flushPage();
+      const c = document.createElement('canvas');
+      c.width = W;
+      c.height = H;
+      const cx = c.getContext('2d')!;
+      cx.fillStyle = '#ffffff';
+      cx.fillRect(0, 0, W, H);
+      cx.textBaseline = 'alphabetic';
+      curCanvas = c;
+      ctx = cx;
+    };
+
+    try {
+      startNewPage();
+      const c = ctx!;
+
+      // Header Banner
+      c.fillStyle = accentHex;
+      c.fillRect(0, 0, W, s(30));
+      let titleX = 16;
+      if (logoImg && normalizedLogo) {
+        c.fillStyle = '#ffffff';
+        drawRoundedRectPath(c, s(14), s(5), s(20), s(20), s(2));
+        c.fill();
+        const fit = fitImageInBox(normalizedLogo.aspectRatio, 18, 18);
+        c.drawImage(logoImg, s(15 + fit.ox), s(6 + fit.oy), s(fit.w), s(fit.h));
+        titleX = 39;
+      }
+
+      c.fillStyle = '#ffffff';
+      c.font = `700 ${s(6.8)}px ${UNICODE_SANS_STACK}`;
+      c.textAlign = 'left';
+      c.fillText((data.docTypeLabel || 'INVOICE').toUpperCase(), s(titleX), s(19.2), s(110));
+
+      c.textAlign = 'right';
+      c.font = `700 ${s(3.4)}px ${UNICODE_SANS_STACK}`;
+      c.fillText(`NO: ${data.invoiceNumber || 'INV-2026-001'}`, s(194), s(14), s(72));
+      c.font = `400 ${s(3.3)}px ${UNICODE_SANS_STACK}`;
+      c.fillText(`Date: ${data.date || '2026-10-25'}`, s(194), s(21), s(72));
+
+      // Company & Client Info
+      c.textAlign = 'left';
+      c.fillStyle = '#0f172a';
+      c.font = `700 ${s(4.3)}px ${UNICODE_SANS_STACK}`;
+      c.fillText(data.companyName || 'Smart Business Corp', s(16), s(42), s(96));
+
+      c.fillStyle = '#64748b';
+      c.font = `400 ${s(3.15)}px ${UNICODE_SANS_STACK}`;
+      const compLinesRaw = [
+        data.companyEmail || 'billing@company.com',
+        data.companyPhone ? `Tel: ${data.companyPhone}` : '',
+        data.companyAddress || '100 Business Parkway',
+        data.companyTaxId ? `Tax / GST ID: ${data.companyTaxId}` : '',
+        data.dueDate ? `Due Date: ${data.dueDate}` : '',
+      ].filter(Boolean);
+      let cy = 48;
+      for (const line of compLinesRaw) {
+        const wrapped = wrapCanvasLines(c, line, s(96));
+        for (const wl of wrapped) {
+          c.fillText(wl, s(16), s(cy));
+          cy += 4.3;
+        }
+      }
+
+      c.fillStyle = '#0f172a';
+      c.font = `700 ${s(3.9)}px ${UNICODE_SANS_STACK}`;
+      c.fillText('BILLED TO:', s(120), s(42));
+      c.font = `700 ${s(3.35)}px ${UNICODE_SANS_STACK}`;
+      c.fillText(data.clientName || 'Valued Client', s(120), s(48), s(74));
+
+      c.fillStyle = '#64748b';
+      c.font = `400 ${s(3.15)}px ${UNICODE_SANS_STACK}`;
+      const clientLinesRaw = [
+        data.clientAddress || 'Client Operations Office',
+        data.clientEmail || 'finance@client.com',
+      ].filter(Boolean);
+      let bly = 53;
+      for (const line of clientLinesRaw) {
+        const wrapped = wrapCanvasLines(c, line, s(74));
+        for (const wl of wrapped) {
+          c.fillText(wl, s(120), s(bly));
+          bly += 4.3;
+        }
+      }
+
+      // Payment Status Stamp Badge
+      if (data.paymentStatus && data.paymentStatus !== 'NONE') {
+        const stampHex =
+          data.paymentStatus === 'PAID'
+            ? '#059669'
+            : data.paymentStatus === 'PARTIAL'
+            ? '#d97706'
+            : '#dc2626';
+        c.save();
+        c.strokeStyle = stampHex;
+        c.lineWidth = s(0.9);
+        drawRoundedRectPath(c, s(160), s(62), s(34), s(9), s(2));
+        c.stroke();
+        c.fillStyle = stampHex;
+        c.font = `700 ${s(3.1)}px ${UNICODE_SANS_STACK}`;
+        c.textAlign = 'center';
+        c.fillText(data.paymentStatus, s(177), s(67.8));
+        c.restore();
+      }
+
+      const drawTableHeader = (topY: number) => {
+        const cx = ctx!;
+        cx.fillStyle = '#f1f5f9';
+        cx.fillRect(s(16), s(topY), s(178), s(8.5));
+        cx.fillStyle = '#0f172a';
+        cx.font = `700 ${s(3.25)}px ${UNICODE_SANS_STACK}`;
+        cx.textAlign = 'left';
+        cx.fillText('Description', s(20), s(topY + 5.6));
+        cx.fillText('Qty', s(122), s(topY + 5.6));
+        cx.fillText(`Rate (${currency})`, s(143), s(topY + 5.6));
+        cx.textAlign = 'right';
+        cx.fillText(`Amount (${currency})`, s(190), s(topY + 5.6));
+      };
+
+      const tableStartY = Math.max(78, cy + 4, bly + 4);
+      drawTableHeader(tableStartY);
+      let y = tableStartY + 15;
+      let subtotal = 0;
+
+      for (const item of data.items) {
+        ctx!.font = `400 ${s(3.25)}px ${UNICODE_SANS_STACK}`;
+        const descLines = wrapCanvasLines(ctx!, item.description || 'Service Item', s(95));
+        const rowHeight = Math.max(10, descLines.length * 4.8 + 5);
+        if (y + rowHeight > 266) {
+          startNewPage();
+          drawTableHeader(16);
+          y = 31;
+          ctx!.font = `400 ${s(3.25)}px ${UNICODE_SANS_STACK}`;
+        }
+        const total = item.qty * item.rate;
+        subtotal += total;
+
+        const cx = ctx!;
+        cx.fillStyle = '#334155';
+        cx.textAlign = 'left';
+        descLines.forEach((ln, li) => {
+          cx.fillText(ln, s(20), s(y + li * 4.8));
+        });
+        cx.fillText(String(item.qty), s(122), s(y));
+        cx.fillText(`${currency}${item.rate.toFixed(2)}`, s(143), s(y));
+        cx.textAlign = 'right';
+        cx.fillText(`${currency}${total.toFixed(2)}`, s(190), s(y));
+
+        cx.strokeStyle = '#e2e8f0';
+        cx.lineWidth = s(0.3);
+        cx.beginPath();
+        cx.moveTo(s(16), s(y + rowHeight - 5.5));
+        cx.lineTo(s(194), s(y + rowHeight - 5.5));
+        cx.stroke();
+        y += rowHeight;
+      }
+
+      const discountPct = Math.max(0, Math.min(100, data.discountPercent || 0));
+      const discountAmt = (subtotal * discountPct) / 100;
+      const taxable = Math.max(0, subtotal - discountAmt);
+      const tax = (taxable * (data.taxRate || 0)) / 100;
+      const shipping = Math.max(0, data.shippingCost || 0);
+      const grandTotal = taxable + tax + shipping;
+      const paidAmt = Math.max(0, data.amountPaid || 0);
+      const balanceDue = Math.max(0, grandTotal - paidAmt);
+
+      if (y > 220) {
+        startNewPage();
+        y = 24;
+      }
+
+      const tcx = ctx!;
+      y += 4;
+      tcx.font = `400 ${s(3.4)}px ${UNICODE_SANS_STACK}`;
+      tcx.fillStyle = '#64748b';
+      tcx.textAlign = 'left';
+      tcx.fillText('Subtotal:', s(132), s(y));
+      tcx.textAlign = 'right';
+      tcx.fillText(`${currency}${subtotal.toFixed(2)}`, s(190), s(y));
+
+      if (discountAmt > 0) {
+        y += 6.5;
+        tcx.fillStyle = '#059669';
+        tcx.textAlign = 'left';
+        tcx.fillText(`Discount (${discountPct}%):`, s(132), s(y));
+        tcx.textAlign = 'right';
+        tcx.fillText(`-${currency}${discountAmt.toFixed(2)}`, s(190), s(y));
+      }
+
+      y += 6.5;
+      tcx.fillStyle = '#64748b';
+      tcx.textAlign = 'left';
+      tcx.fillText(`Tax / GST (${data.taxRate}%):`, s(132), s(y));
+      tcx.textAlign = 'right';
+      tcx.fillText(`${currency}${tax.toFixed(2)}`, s(190), s(y));
+
+      if (shipping > 0) {
+        y += 6.5;
+        tcx.textAlign = 'left';
+        tcx.fillText('Shipping / Extra Fee:', s(132), s(y));
+        tcx.textAlign = 'right';
+        tcx.fillText(`${currency}${shipping.toFixed(2)}`, s(190), s(y));
+      }
+
+      y += 8;
+      tcx.fillStyle = '#f8fafc';
+      tcx.fillRect(s(128), s(y - 5.2), s(66), s(9.5));
+      tcx.font = `700 ${s(4.1)}px ${UNICODE_SANS_STACK}`;
+      tcx.fillStyle = accentHex;
+      tcx.textAlign = 'left';
+      tcx.fillText('Grand Total:', s(132), s(y + 1));
+      tcx.textAlign = 'right';
+      tcx.fillText(`${currency}${grandTotal.toFixed(2)}`, s(190), s(y + 1));
+
+      if (paidAmt > 0) {
+        y += 9.5;
+        tcx.font = `400 ${s(3.25)}px ${UNICODE_SANS_STACK}`;
+        tcx.fillStyle = '#475569';
+        tcx.textAlign = 'left';
+        tcx.fillText('Amount Paid:', s(132), s(y));
+        tcx.textAlign = 'right';
+        tcx.fillText(`${currency}${paidAmt.toFixed(2)}`, s(190), s(y));
+        y += 6;
+        tcx.font = `700 ${s(3.35)}px ${UNICODE_SANS_STACK}`;
+        tcx.fillStyle = '#0f172a';
+        tcx.textAlign = 'left';
+        tcx.fillText('Balance Due:', s(132), s(y));
+        tcx.textAlign = 'right';
+        tcx.fillText(`${currency}${balanceDue.toFixed(2)}`, s(190), s(y));
+      }
+
+      let footerStartY = Math.max(y + 14, 224);
+      if (footerStartY > 250) {
+        startNewPage();
+        footerStartY = 24;
+      }
+      const fcx = ctx!;
+      if (data.paymentTerms?.trim()) {
+        fcx.textAlign = 'left';
+        fcx.font = `700 ${s(3.15)}px ${UNICODE_SANS_STACK}`;
+        fcx.fillStyle = '#475569';
+        fcx.fillText('Payment Terms & Bank Details:', s(16), s(footerStartY));
+        fcx.font = `400 ${s(3.05)}px ${UNICODE_SANS_STACK}`;
+        fcx.fillStyle = '#64748b';
+        const termsLines = wrapCanvasLines(fcx, data.paymentTerms.trim(), s(112));
+        termsLines.slice(0, 6).forEach((ln, li) => {
+          fcx.fillText(ln, s(16), s(footerStartY + 5 + li * 4.3));
+        });
+      }
+
+      if (data.authorizedSigner?.trim()) {
+        fcx.strokeStyle = '#94a3b8';
+        fcx.lineWidth = s(0.35);
+        fcx.beginPath();
+        fcx.moveTo(s(142), s(footerStartY + 12));
+        fcx.lineTo(s(192), s(footerStartY + 12));
+        fcx.stroke();
+        fcx.textAlign = 'center';
+        fcx.font = `700 ${s(3.15)}px ${UNICODE_SANS_STACK}`;
+        fcx.fillStyle = '#0f172a';
+        fcx.fillText(data.authorizedSigner.trim(), s(167), s(footerStartY + 17), s(52));
+        fcx.font = `400 ${s(2.75)}px ${UNICODE_SANS_STACK}`;
+        fcx.fillStyle = '#64748b';
+        fcx.fillText('Authorized Signatory', s(167), s(footerStartY + 21), s(52));
+      }
+
+      flushPage();
+      return doc.output('blob');
+    } finally {
+      if (curCanvas) releaseCanvas(curCanvas);
+    }
+  }
+
+  // Standard Vector jsPDF Invoice (WinAnsi English/Latin)
+  const doc = new jsPDF();
 
   // Header branding
   doc.setFillColor(r, g, b);
   doc.rect(0, 0, 210, 30, 'F');
   let titleX = 16;
-  if (data.logoDataUrl) {
+  if (normalizedLogo) {
     try {
-      const fmt = data.logoDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
       doc.setFillColor(255, 255, 255);
       doc.roundedRect(14, 5, 20, 20, 2, 2, 'F');
-      doc.addImage(data.logoDataUrl, fmt, 15, 6, 18, 18);
+      const fit = fitImageInBox(normalizedLogo.aspectRatio, 18, 18);
+      doc.addImage(normalizedLogo.dataUrl, normalizedLogo.format, 15 + fit.ox, 6 + fit.oy, fit.w, fit.h);
       titleX = 39;
     } catch {
       // skip invalid logo
@@ -363,7 +858,7 @@ export async function generateInvoicePdf(data: {
   const paidAmt = Math.max(0, data.amountPaid || 0);
   const balanceDue = Math.max(0, grandTotal - paidAmt);
 
-  if (y > 225) {
+  if (y > 220) {
     doc.addPage();
     y = 24;
   }
@@ -417,8 +912,12 @@ export async function generateInvoicePdf(data: {
     doc.text(`${currency}${balanceDue.toFixed(2)}`, 190, y, { align: 'right' });
   }
 
-  // Payment terms & Authorized Signature
-  const footerStartY = Math.max(y + 16, 226);
+  // Payment terms & Authorized Signature (auto-paginate if close to footer watermark)
+  let footerStartY = Math.max(y + 14, 224);
+  if (footerStartY > 250) {
+    doc.addPage();
+    footerStartY = 24;
+  }
   if (data.paymentTerms) {
     doc.setFontSize(8.5);
     doc.setFont('helvetica', 'bold');
@@ -453,7 +952,7 @@ export async function generateInvoicePdf(data: {
   return doc.output('blob');
 }
 
-// 15. Multi-Template Resume Builder with jsPDF (Modern, Classic, Minimal, Two-Column Sidebar, Photo & Projects)
+// 15. Multi-Template Resume Builder (Unicode/Hindi Canvas Mode + Vector Mode, WebP-Safe Photo & True Multi-Page Sidebar)
 export async function generateResumePdf(data: {
   fullName: string;
   jobTitle: string;
@@ -476,13 +975,14 @@ export async function generateResumePdf(data: {
   includeDeclaration?: boolean;
 }): Promise<Blob> {
   const jsPDF = await getJsPDF();
-  const doc = new jsPDF();
-  const hex = (data.themeColor || '#0284c7').replace('#', '');
-  const r = parseInt(hex.substring(0, 2), 16) || 2;
-  const g = parseInt(hex.substring(2, 4), 16) || 132;
-  const b = parseInt(hex.substring(4, 6), 16) || 199;
+  const [r, g, b] = parseHexRgbTuple(data.themeColor, [2, 132, 199]);
+  const accentHex = rgbTupleToHex(r, g, b);
   const template = data.template || 'modern';
   const bodyFontSize = data.fontSize || 9.5;
+
+  const normalizedPhoto = data.photoDataUrl
+    ? await normalizeEmbeddedImageForPdf(data.photoDataUrl, 600, false)
+    : null;
 
   const contactParts = [
     data.email || 'alex@example.com',
@@ -492,15 +992,237 @@ export async function generateResumePdf(data: {
     data.portfolio || '',
   ].filter(Boolean);
 
-  if (template === 'sidebar') {
-    // Two-column professional resume
-    doc.setFillColor(15, 23, 42);
-    doc.rect(0, 0, 68, 297, 'F');
-    let sy = 18;
-    if (data.photoDataUrl) {
+  const needsUnicode = anyTextHasUnicode([
+    data.fullName,
+    data.jobTitle,
+    data.email,
+    data.phone,
+    data.location,
+    data.linkedin,
+    data.portfolio,
+    data.summary,
+    data.skills,
+    data.experience,
+    data.projects,
+    data.education,
+    data.certifications,
+    data.languages,
+  ]);
+
+  // Crisp Unicode / Devanagari Multi-Page Canvas Resume Renderer
+  if (needsUnicode) {
+    const mmW = 210;
+    const mmH = 297;
+    const scale = isMobileCodeDevice() ? 5.0 : 6.0;
+    const W = Math.round(mmW * scale);
+    const H = Math.round(mmH * scale);
+    const s = (mm: number) => mm * scale;
+    const fontStack = template === 'classic' ? UNICODE_SERIF_STACK : UNICODE_SANS_STACK;
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+    let pageIdx = 0;
+    let curCanvas: HTMLCanvasElement | null = null;
+    let ctx: CanvasRenderingContext2D | null = null;
+    let photoImg: HTMLImageElement | null = null;
+    if (normalizedPhoto) {
       try {
-        const fmt = data.photoDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
-        doc.addImage(data.photoDataUrl, fmt, 18, sy, 32, 32);
+        photoImg = await loadImageElement(normalizedPhoto.dataUrl);
+      } catch {
+        photoImg = null;
+      }
+    }
+
+    const flushPage = () => {
+      if (!curCanvas) return;
+      if (pageIdx > 0) doc.addPage('a4', 'portrait');
+      doc.addImage(curCanvas.toDataURL('image/jpeg', 0.93), 'JPEG', 0, 0, mmW, mmH, undefined, 'FAST');
+      releaseCanvas(curCanvas);
+      curCanvas = null;
+      ctx = null;
+      pageIdx++;
+    };
+
+    const startNewPage = (withSidebarBg = false) => {
+      flushPage();
+      const c = document.createElement('canvas');
+      c.width = W;
+      c.height = H;
+      const cx = c.getContext('2d')!;
+      cx.fillStyle = '#ffffff';
+      cx.fillRect(0, 0, W, H);
+      if (withSidebarBg) {
+        cx.fillStyle = '#0f172a';
+        cx.fillRect(0, 0, s(68), H);
+      }
+      cx.textBaseline = 'alphabetic';
+      curCanvas = c;
+      ctx = cx;
+    };
+
+    try {
+      const isSidebar = template === 'sidebar';
+      startNewPage(isSidebar);
+      let y = 20;
+
+      if (isSidebar) {
+        const c = ctx!;
+        let sy = 18;
+        if (photoImg && normalizedPhoto) {
+          const fit = fitImageInBox(normalizedPhoto.aspectRatio, 32, 32);
+          c.drawImage(photoImg, s(18 + fit.ox), s(sy + fit.oy), s(fit.w), s(fit.h));
+          sy += 38;
+        }
+        c.fillStyle = '#ffffff';
+        c.font = `700 ${s(5)}px ${fontStack}`;
+        for (const nl of wrapCanvasLines(c, data.fullName || 'Alex Morgan', s(56))) {
+          c.fillText(nl, s(8), s(sy));
+          sy += 6;
+        }
+        sy += 2;
+        c.fillStyle = accentHex;
+        c.font = `600 ${s(3.4)}px ${fontStack}`;
+        for (const rl of wrapCanvasLines(c, data.jobTitle || 'Senior Engineer', s(56))) {
+          c.fillText(rl, s(8), s(sy));
+          sy += 5;
+        }
+        sy += 6;
+
+        const addSidebarBlock = (lbl: string, txt: string) => {
+          if (!txt.trim() || sy > 272) return;
+          c.fillStyle = accentHex;
+          c.font = `700 ${s(3.1)}px ${fontStack}`;
+          c.fillText(lbl.toUpperCase(), s(8), s(sy));
+          sy += 4.8;
+          c.fillStyle = '#e2e8f0';
+          c.font = `400 ${s(2.9)}px ${fontStack}`;
+          for (const line of wrapCanvasLines(c, txt, s(54))) {
+            if (sy > 286) break;
+            c.fillText(line, s(8), s(sy));
+            sy += 4.2;
+          }
+          sy += 6;
+        };
+
+        addSidebarBlock('Contact', contactParts.join('\n'));
+        addSidebarBlock('Core Skills', data.skills);
+        if (data.languages) addSidebarBlock('Languages', data.languages);
+        if (data.certifications) addSidebarBlock('Certifications', data.certifications);
+      } else if (template === 'classic' || template === 'minimal') {
+        const c = ctx!;
+        if (photoImg && normalizedPhoto) {
+          const fit = fitImageInBox(normalizedPhoto.aspectRatio, 26, 26);
+          c.drawImage(photoImg, s(166 + fit.ox), s(12 + fit.oy), s(fit.w), s(fit.h));
+        }
+        c.fillStyle = '#0f172a';
+        c.font = `700 ${s(7.6)}px ${fontStack}`;
+        c.fillText(data.fullName || 'Alex Morgan', s(18), s(20), s(photoImg ? 142 : 174));
+        c.fillStyle = accentHex;
+        c.font = `400 ${s(4.3)}px ${fontStack}`;
+        c.fillText(data.jobTitle || 'Senior Software Engineer', s(18), s(27.5), s(photoImg ? 142 : 174));
+        c.fillStyle = '#64748b';
+        c.font = `400 ${s(3.1)}px ${fontStack}`;
+        let cy = 34;
+        for (const cl of wrapCanvasLines(c, contactParts.join('  |  '), s(photoImg ? 142 : 174))) {
+          c.fillText(cl, s(18), s(cy));
+          cy += 4.2;
+        }
+        c.strokeStyle = accentHex;
+        c.lineWidth = s(template === 'classic' ? 0.9 : 0.4);
+        c.beginPath();
+        c.moveTo(s(18), s(Math.max(42, cy + 2)));
+        c.lineTo(s(192), s(Math.max(42, cy + 2)));
+        c.stroke();
+        y = Math.max(50, cy + 10);
+      } else {
+        const c = ctx!;
+        c.fillStyle = '#07152b';
+        c.fillRect(0, 0, W, s(44));
+        if (photoImg && normalizedPhoto) {
+          const fit = fitImageInBox(normalizedPhoto.aspectRatio, 26, 26);
+          c.drawImage(photoImg, s(170 + fit.ox), s(8 + fit.oy), s(fit.w), s(fit.h));
+        }
+        c.fillStyle = '#ffffff';
+        c.font = `700 ${s(7.6)}px ${fontStack}`;
+        c.fillText(data.fullName || 'Alex Morgan', s(18), s(18), s(photoImg ? 146 : 174));
+        c.fillStyle = accentHex;
+        c.font = `400 ${s(4.3)}px ${fontStack}`;
+        c.fillText(data.jobTitle || 'Senior Software Engineer', s(18), s(26), s(photoImg ? 146 : 174));
+        c.fillStyle = '#cbd5e1';
+        c.font = `400 ${s(2.95)}px ${fontStack}`;
+        c.fillText(contactParts.join('  •  '), s(18), s(36), s(photoImg ? 146 : 174));
+        y = 56;
+      }
+
+      const mainX = isSidebar ? 76 : 18;
+      const mainW = isSidebar ? 120 : 174;
+      const lineStepMm = bodyFontSize * 0.5 + 0.5;
+
+      const addCanvasSection = (title: string, content: string) => {
+        if (!content.trim()) return;
+        if (y > 262) {
+          startNewPage(isSidebar);
+          y = 20;
+        }
+        ctx!.font = `700 ${s(4.0)}px ${fontStack}`;
+        ctx!.fillStyle = accentHex;
+        ctx!.fillText(title.toUpperCase(), s(mainX), s(y));
+        ctx!.strokeStyle = accentHex;
+        ctx!.lineWidth = s(0.65);
+        ctx!.beginPath();
+        ctx!.moveTo(s(mainX), s(y + 2));
+        ctx!.lineTo(s(mainX + mainW), s(y + 2));
+        ctx!.stroke();
+        y += 8.2;
+
+        ctx!.font = `400 ${s(bodyFontSize * 0.36)}px ${fontStack}`;
+        ctx!.fillStyle = '#334155';
+        const lines = wrapCanvasLines(ctx!, content, s(mainW));
+        for (const line of lines) {
+          if (y > 278) {
+            startNewPage(isSidebar);
+            y = 20;
+            ctx!.font = `400 ${s(bodyFontSize * 0.36)}px ${fontStack}`;
+            ctx!.fillStyle = '#334155';
+          }
+          ctx!.fillText(line, s(mainX), s(y));
+          y += lineStepMm;
+        }
+        y += 6.5;
+      };
+
+      addCanvasSection('Professional Summary', data.summary || 'Results-driven professional with deep experience in delivering scalable software solutions.');
+      if (!isSidebar) {
+        addCanvasSection('Core Skills & Competencies', data.skills || 'TypeScript, React, Node.js, Architecture, Security.');
+      }
+      addCanvasSection(isSidebar ? 'Work Experience' : 'Professional Experience', data.experience || 'Lead Architect — Tech Enterprises (2022 - Present)');
+      if (data.projects) addCanvasSection('Key Projects & Achievements', data.projects);
+      addCanvasSection('Education', data.education || 'B.S. in Computer Science — University of Technology');
+      if (!isSidebar && data.certifications) addCanvasSection('Certifications & Awards', data.certifications);
+      if (!isSidebar && data.languages) addCanvasSection('Languages', data.languages);
+      if (data.includeDeclaration) {
+        addCanvasSection('Declaration', 'I hereby declare that all information provided above is accurate and true to the best of my knowledge.');
+      }
+
+      flushPage();
+      return doc.output('blob');
+    } finally {
+      if (curCanvas) releaseCanvas(curCanvas);
+    }
+  }
+
+  // Standard Vector jsPDF Resume (English/Latin)
+  const doc = new jsPDF();
+
+  if (template === 'sidebar') {
+    const drawSidebarBackdrop = () => {
+      doc.setFillColor(15, 23, 42);
+      doc.rect(0, 0, 68, 297, 'F');
+    };
+    drawSidebarBackdrop();
+    let sy = 18;
+    if (normalizedPhoto) {
+      try {
+        const fit = fitImageInBox(normalizedPhoto.aspectRatio, 32, 32);
+        doc.addImage(normalizedPhoto.dataUrl, normalizedPhoto.format, 18 + fit.ox, sy + fit.oy, fit.w, fit.h);
         sy += 38;
       } catch {
         // skip
@@ -519,7 +1241,7 @@ export async function generateResumePdf(data: {
     sy += roleL.length * 5 + 8;
 
     const addSidebarBlock = (lbl: string, txt: string) => {
-      if (!txt.trim()) return;
+      if (!txt.trim() || sy > 272) return;
       doc.setTextColor(r, g, b);
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8.5);
@@ -529,8 +1251,12 @@ export async function generateResumePdf(data: {
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8);
       const lines = doc.splitTextToSize(txt, 54);
-      doc.text(lines, 8, sy);
-      sy += lines.length * 4 + 7;
+      for (const line of lines) {
+        if (sy > 286) break;
+        doc.text(line, 8, sy);
+        sy += 4;
+      }
+      sy += 7;
     };
 
     addSidebarBlock('Contact', contactParts.join('\n'));
@@ -538,12 +1264,13 @@ export async function generateResumePdf(data: {
     if (data.languages) addSidebarBlock('Languages', data.languages);
     if (data.certifications) addSidebarBlock('Certifications', data.certifications);
 
-    // Main right column
+    // Main right column with true line-by-line pagination & continued sidebar backdrop
     let ry = 20;
     const addMainSection = (title: string, content: string) => {
       if (!content.trim()) return;
       if (ry > 260) {
         doc.addPage();
+        drawSidebarBackdrop();
         ry = 20;
       }
       doc.setFontSize(11);
@@ -557,8 +1284,19 @@ export async function generateResumePdf(data: {
       doc.setFont('helvetica', 'normal');
       doc.setTextColor(51, 65, 85);
       const splitText = doc.splitTextToSize(content, 120);
-      doc.text(splitText, 76, ry);
-      ry += splitText.length * (bodyFontSize * 0.48) + 8;
+      for (const line of splitText) {
+        if (ry > 278) {
+          doc.addPage();
+          drawSidebarBackdrop();
+          ry = 20;
+          doc.setFontSize(bodyFontSize);
+          doc.setFont('helvetica', 'normal');
+          doc.setTextColor(51, 65, 85);
+        }
+        doc.text(line, 76, ry);
+        ry += bodyFontSize * 0.48 + 0.4;
+      }
+      ry += 7;
     };
 
     addMainSection('Professional Summary', data.summary);
@@ -574,11 +1312,11 @@ export async function generateResumePdf(data: {
   let y = 56;
   if (template === 'classic' || template === 'minimal') {
     const isClassic = template === 'classic';
-    let textX = 18;
-    if (data.photoDataUrl) {
+    const textX = 18;
+    if (normalizedPhoto) {
       try {
-        const fmt = data.photoDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
-        doc.addImage(data.photoDataUrl, fmt, 166, 12, 26, 26);
+        const fit = fitImageInBox(normalizedPhoto.aspectRatio, 26, 26);
+        doc.addImage(normalizedPhoto.dataUrl, normalizedPhoto.format, 166 + fit.ox, 12 + fit.oy, fit.w, fit.h);
       } catch {
         // skip
       }
@@ -593,7 +1331,7 @@ export async function generateResumePdf(data: {
     doc.text(data.jobTitle || 'Senior Software Engineer', textX, 27);
     doc.setTextColor(100, 116, 139);
     doc.setFontSize(8.5);
-    doc.text(contactParts.join('  |  '), textX, 34, { maxWidth: data.photoDataUrl ? 142 : 174 });
+    doc.text(contactParts.join('  |  '), textX, 34, { maxWidth: normalizedPhoto ? 142 : 174 });
     doc.setDrawColor(r, g, b);
     doc.setLineWidth(isClassic ? 1.0 : 0.4);
     doc.line(18, 42, 192, 42);
@@ -602,10 +1340,10 @@ export async function generateResumePdf(data: {
     // Modern top dark banner
     doc.setFillColor(7, 21, 43);
     doc.rect(0, 0, 210, 44, 'F');
-    if (data.photoDataUrl) {
+    if (normalizedPhoto) {
       try {
-        const fmt = data.photoDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
-        doc.addImage(data.photoDataUrl, fmt, 170, 8, 26, 26);
+        const fit = fitImageInBox(normalizedPhoto.aspectRatio, 26, 26);
+        doc.addImage(normalizedPhoto.dataUrl, normalizedPhoto.format, 170 + fit.ox, 8 + fit.oy, fit.w, fit.h);
       } catch {
         // skip
       }
@@ -620,7 +1358,7 @@ export async function generateResumePdf(data: {
     doc.text(data.jobTitle || 'Senior Software Engineer', 18, 26);
     doc.setFontSize(8.2);
     doc.setTextColor(203, 213, 225);
-    doc.text(contactParts.join('  •  '), 18, 36, { maxWidth: data.photoDataUrl ? 145 : 174 });
+    doc.text(contactParts.join('  •  '), 18, 36, { maxWidth: normalizedPhoto ? 145 : 174 });
   }
 
   const addSection = (title: string, content: string) => {
@@ -730,9 +1468,15 @@ export async function analyzeCertificateDesignImage(dataUrl: string): Promise<Ce
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
-  const ctx = c.getContext('2d')!;
-  ctx.drawImage(img, 0, 0, size, size);
-  const { data } = ctx.getImageData(0, 0, size, size);
+  let data: Uint8ClampedArray;
+  try {
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas unavailable');
+    ctx.drawImage(img, 0, 0, size, size);
+    data = ctx.getImageData(0, 0, size, size).data;
+  } finally {
+    releaseCanvas(c);
+  }
 
   const buckets = new Map<string, { count: number; score: number; r: number; g: number; b: number }>();
   let centerLumSum = 0;
@@ -1207,8 +1951,7 @@ export async function renderCertificateToCanvas(
     const pillH = s(6.2);
     ctx.save();
     ctx.fillStyle = primaryHex;
-    ctx.beginPath();
-    ctx.roundRect(cx - pillW / 2, cursorY, pillW, pillH, s(3.1));
+    drawRoundedRectPath(ctx, cx - pillW / 2, cursorY, pillW, pillH, s(3.1));
     ctx.fill();
     ctx.fillStyle = '#ffffff';
     ctx.textAlign = 'center';
@@ -1309,7 +2052,7 @@ export async function renderCertificateToCanvas(
   const recFontSize = s(orientation === 'landscape' ? 13.8 : 11.4);
   const recItalic = isCalligraphic || recStyle === 'italic-flourish' ? 'italic ' : '';
   ctx.font = `${recItalic}800 ${recFontSize}px ${headingFont}`;
-  const recText = (data.recipientName || 'Jordan Lee').trim();
+  const recText = (data.recipientName || 'Recipient Name').trim();
   const measuredRecW = Math.min(contentMaxW * 0.88, ctx.measureText(recText).width + s(16));
 
   if (recStyle === 'highlight-pill') {
@@ -1317,8 +2060,7 @@ export async function renderCertificateToCanvas(
     ctx.fillStyle = `rgba(${pr}, ${pg}, ${pb}, 0.11)`;
     ctx.strokeStyle = `rgba(${ar}, ${ag}, ${ab}, 0.5)`;
     ctx.lineWidth = s(0.5);
-    ctx.beginPath();
-    ctx.roundRect(cx - measuredRecW / 2, cursorY - s(1.5), measuredRecW, recFontSize * 1.38, s(3));
+    drawRoundedRectPath(ctx, cx - measuredRecW / 2, cursorY - s(1.5), measuredRecW, recFontSize * 1.38, s(3));
     ctx.fill();
     ctx.stroke();
     ctx.restore();
@@ -1586,18 +2328,23 @@ export async function generateCertificatePdf(data: CertificateDesignData): Promi
   const orientation = data.orientation || 'landscape';
   const mmW = orientation === 'landscape' ? 297 : 210;
   const mmH = orientation === 'landscape' ? 210 : 297;
-  const canvas = await renderCertificateToCanvas(data, { scale: 7.2 });
+  const renderScale = isMobileCodeDevice() ? 5.2 : 6.4;
+  const canvas = await renderCertificateToCanvas(data, { scale: renderScale });
 
-  const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4', compress: true });
-  doc.setProperties({
-    title: data.title || 'Certificate',
-    creator: 'Smart PDF Studio',
-  });
-  doc.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, mmW, mmH, undefined, 'FAST');
-  return doc.output('blob');
+  try {
+    const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4', compress: true });
+    doc.setProperties({
+      title: data.title || 'Certificate',
+      creator: 'Smart PDF Studio',
+    });
+    doc.addImage(canvas.toDataURL('image/jpeg', 0.94), 'JPEG', 0, 0, mmW, mmH, undefined, 'FAST');
+    return doc.output('blob');
+  } finally {
+    releaseCanvas(canvas);
+  }
 }
 
-// 26. Formal Letter to PDF (Logo, Reference No, Font Family, Template Styles, Accent Color & Signature Line)
+// 26. Formal Letter to PDF (Unicode/Hindi Canvas Mode + Vector Mode, WebP-Safe Logo & Aspect Ratio Preservation)
 export async function generateBusinessLetterPdf(data: {
   sender: string;
   recipient: string;
@@ -1617,14 +2364,202 @@ export async function generateBusinessLetterPdf(data: {
   includeSignatureLine?: boolean;
 }): Promise<Blob> {
   const jsPDF = await getJsPDF();
-  const doc = new jsPDF();
   const fontFam = data.fontFamily || 'helvetica';
   const bodySize = data.fontSize || 10.5;
   const style = data.templateStyle || 'executive';
-  const hex = (data.accentColor || '#0284c7').replace('#', '');
-  const r = parseInt(hex.substring(0, 2), 16) || 2;
-  const g = parseInt(hex.substring(2, 4), 16) || 132;
-  const b = parseInt(hex.substring(4, 6), 16) || 199;
+  const [r, g, b] = parseHexRgbTuple(data.accentColor, [2, 132, 199]);
+  const accentHex = rgbTupleToHex(r, g, b);
+
+  const normalizedLogo = data.logoDataUrl
+    ? await normalizeEmbeddedImageForPdf(data.logoDataUrl, 600, true)
+    : null;
+
+  const needsUnicode = anyTextHasUnicode([
+    data.sender,
+    data.recipient,
+    data.date,
+    data.refNumber,
+    data.salutation,
+    data.subject,
+    data.body,
+    data.closingLabel,
+    data.signoff,
+    data.signerTitle,
+  ]);
+
+  if (needsUnicode) {
+    const mmW = 210;
+    const mmH = 297;
+    const scale = isMobileCodeDevice() ? 5.0 : 6.0;
+    const W = Math.round(mmW * scale);
+    const H = Math.round(mmH * scale);
+    const s = (mm: number) => mm * scale;
+    const fontStack =
+      fontFam === 'times' ? UNICODE_SERIF_STACK : fontFam === 'courier' ? UNICODE_MONO_STACK : UNICODE_SANS_STACK;
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+    let pageIdx = 0;
+    let curCanvas: HTMLCanvasElement | null = null;
+    let ctx: CanvasRenderingContext2D | null = null;
+    let logoImg: HTMLImageElement | null = null;
+    if (normalizedLogo) {
+      try {
+        logoImg = await loadImageElement(normalizedLogo.dataUrl);
+      } catch {
+        logoImg = null;
+      }
+    }
+
+    const flushPage = () => {
+      if (!curCanvas) return;
+      if (pageIdx > 0) doc.addPage('a4', 'portrait');
+      doc.addImage(curCanvas.toDataURL('image/jpeg', 0.93), 'JPEG', 0, 0, mmW, mmH, undefined, 'FAST');
+      releaseCanvas(curCanvas);
+      curCanvas = null;
+      ctx = null;
+      pageIdx++;
+    };
+
+    const startNewPage = () => {
+      flushPage();
+      const c = document.createElement('canvas');
+      c.width = W;
+      c.height = H;
+      const cx = c.getContext('2d')!;
+      cx.fillStyle = '#ffffff';
+      cx.fillRect(0, 0, W, H);
+      if (style === 'executive' && pageIdx === 0) {
+        cx.fillStyle = accentHex;
+        cx.fillRect(0, 0, W, s(9));
+      } else if (style === 'formal') {
+        cx.strokeStyle = accentHex;
+        cx.lineWidth = s(0.7);
+        cx.strokeRect(s(10), s(10), s(190), s(277));
+      }
+      cx.textBaseline = 'alphabetic';
+      curCanvas = c;
+      ctx = cx;
+    };
+
+    try {
+      startNewPage();
+      const c = ctx!;
+      if (logoImg && normalizedLogo) {
+        const fit = fitImageInBox(normalizedLogo.aspectRatio, 24, 24);
+        c.drawImage(logoImg, s(20 + fit.ox), s(18 + fit.oy), s(fit.w), s(fit.h));
+      }
+
+      c.font = `400 ${s(3.25)}px ${fontStack}`;
+      c.fillStyle = '#64748b';
+      c.textAlign = 'right';
+      let sy = 24;
+      for (const sl of wrapCanvasLines(c, data.sender || 'Sender Name\nAddress Line\nCity, Country', s(82))) {
+        c.fillText(sl, s(190), s(sy));
+        sy += 4.6;
+      }
+
+      c.textAlign = 'left';
+      let leftY = logoImg ? 48 : 32;
+      if (data.refNumber?.trim()) {
+        c.font = `700 ${s(3.25)}px ${fontStack}`;
+        c.fillStyle = '#475569';
+        c.fillText(`Ref: ${data.refNumber.trim()}`, s(20), s(leftY));
+        leftY += 6;
+      }
+      c.font = `400 ${s(3.25)}px ${fontStack}`;
+      c.fillStyle = '#64748b';
+      c.fillText(`Date: ${data.date || new Date().toLocaleDateString()}`, s(20), s(leftY));
+      leftY += 10;
+
+      c.fillStyle = '#0f172a';
+      c.font = `700 ${s(3.4)}px ${fontStack}`;
+      c.fillText('To:', s(20), s(leftY));
+      leftY += 5.5;
+      c.font = `400 ${s(3.3)}px ${fontStack}`;
+      for (const rl of wrapCanvasLines(c, data.recipient || 'Recipient Name\nOrganization\nDepartment', s(100))) {
+        c.fillText(rl, s(20), s(leftY));
+        leftY += 4.8;
+      }
+
+      let y = Math.max(leftY + 10, sy + 8, 84);
+      c.font = `700 ${s(4.1)}px ${fontStack}`;
+      c.fillStyle = accentHex;
+      const subjLines = wrapCanvasLines(c, `SUBJECT: ${(data.subject || 'OFFICIAL CORRESPONDENCE').toUpperCase()}`, s(170));
+      for (const sl of subjLines) {
+        c.fillText(sl, s(20), s(y));
+        y += 5.6;
+      }
+      c.strokeStyle = accentHex;
+      c.lineWidth = s(0.5);
+      c.beginPath();
+      c.moveTo(s(20), s(y - 2.5));
+      c.lineTo(s(190), s(y - 2.5));
+      c.stroke();
+      y += 8.5;
+
+      if (data.salutation?.trim()) {
+        c.font = `700 ${s(bodySize * 0.36)}px ${fontStack}`;
+        c.fillStyle = '#0f172a';
+        c.fillText(data.salutation.trim(), s(20), s(y));
+        y += 8;
+      }
+
+      const bodyStepMm = bodySize * 0.56;
+      ctx!.font = `400 ${s(bodySize * 0.36)}px ${fontStack}`;
+      ctx!.fillStyle = '#334155';
+      const bodyLines = wrapCanvasLines(
+        ctx!,
+        data.body || 'Please accept this formal business letter as confirmation of our mutual agreement.',
+        s(170)
+      );
+      for (const line of bodyLines) {
+        if (y > 268) {
+          startNewPage();
+          y = 25;
+          ctx!.font = `400 ${s(bodySize * 0.36)}px ${fontStack}`;
+          ctx!.fillStyle = '#334155';
+          ctx!.textAlign = 'left';
+        }
+        ctx!.fillText(line, s(20), s(y));
+        y += bodyStepMm;
+      }
+
+      y += 14;
+      if (y > 252) {
+        startNewPage();
+        y = 25;
+      }
+      const fcx = ctx!;
+      fcx.textAlign = 'left';
+      fcx.font = `400 ${s(bodySize * 0.36)}px ${fontStack}`;
+      fcx.fillStyle = '#475569';
+      fcx.fillText(data.closingLabel?.trim() || 'Sincerely,', s(20), s(y));
+      y += data.includeSignatureLine ? 16 : 10;
+      if (data.includeSignatureLine) {
+        fcx.strokeStyle = '#94a3b8';
+        fcx.lineWidth = s(0.35);
+        fcx.beginPath();
+        fcx.moveTo(s(20), s(y - 4));
+        fcx.lineTo(s(72), s(y - 4));
+        fcx.stroke();
+      }
+      fcx.font = `700 ${s(bodySize * 0.36)}px ${fontStack}`;
+      fcx.fillStyle = '#0f172a';
+      fcx.fillText(data.signoff || 'Executive Director', s(20), s(y));
+      if (data.signerTitle?.trim()) {
+        fcx.font = `400 ${s(3.35)}px ${fontStack}`;
+        fcx.fillStyle = '#64748b';
+        fcx.fillText(data.signerTitle.trim(), s(20), s(y + 5.5));
+      }
+
+      flushPage();
+      return doc.output('blob');
+    } finally {
+      if (curCanvas) releaseCanvas(curCanvas);
+    }
+  }
+
+  // Standard Vector jsPDF Letter
+  const doc = new jsPDF();
 
   if (style === 'executive') {
     doc.setFillColor(r, g, b);
@@ -1635,10 +2570,10 @@ export async function generateBusinessLetterPdf(data: {
     doc.rect(10, 10, 190, 277);
   }
 
-  if (data.logoDataUrl) {
+  if (normalizedLogo) {
     try {
-      const fmt = data.logoDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
-      doc.addImage(data.logoDataUrl, fmt, 20, 18, 22, 22);
+      const fit = fitImageInBox(normalizedLogo.aspectRatio, 24, 24);
+      doc.addImage(normalizedLogo.dataUrl, normalizedLogo.format, 20 + fit.ox, 18 + fit.oy, fit.w, fit.h);
     } catch {
       // ignore invalid logo
     }
@@ -1650,7 +2585,7 @@ export async function generateBusinessLetterPdf(data: {
   const senderLines = doc.splitTextToSize(data.sender || 'Sender Name\nAddress Line\nCity, Country', 82);
   doc.text(senderLines, 190, 24, { align: 'right' });
 
-  let leftY = data.logoDataUrl ? 46 : 32;
+  let leftY = normalizedLogo ? 46 : 32;
   if (data.refNumber?.trim()) {
     doc.setFont(fontFam, 'bold');
     doc.setTextColor(71, 85, 105);
@@ -1730,7 +2665,7 @@ export async function generateBusinessLetterPdf(data: {
   return doc.output('blob');
 }
 
-// 27. Event Poster to PDF (Themes, Landscape/Portrait, Optional Hero Image, Scannable QR & Custom CTA)
+// 27. Event Poster to PDF (Unicode/Hindi Canvas Mode + Vector Mode, WebP-Safe Hero Banner & Aspect Ratio Preservation)
 export async function generateEventPosterPdf(data: {
   headline: string;
   subtitle: string;
@@ -1748,17 +2683,149 @@ export async function generateEventPosterPdf(data: {
 }): Promise<Blob> {
   const jsPDF = await getJsPDF();
   const orientation = data.orientation || 'portrait';
-  const doc = new jsPDF({ orientation });
   const pageW = orientation === 'landscape' ? 297 : 210;
   const pageH = orientation === 'landscape' ? 210 : 297;
   const cx = pageW / 2;
 
-  const hex = (data.themeColor || '#0284c7').replace('#', '');
-  const r = parseInt(hex.substring(0, 2), 16) || 2;
-  const g = parseInt(hex.substring(2, 4), 16) || 132;
-  const b = parseInt(hex.substring(4, 6), 16) || 199;
-
+  const [r, g, b] = parseHexRgbTuple(data.themeColor, [2, 132, 199]);
+  const accentHex = rgbTupleToHex(r, g, b);
   const isLight = data.bgStyle === 'light';
+
+  const normalizedBanner = data.bannerImageUrl
+    ? await normalizeEmbeddedImageForPdf(data.bannerImageUrl, 1200, false)
+    : null;
+
+  const needsUnicode = anyTextHasUnicode([
+    data.headline,
+    data.subtitle,
+    data.date,
+    data.venue,
+    data.details,
+    data.ctaText,
+    data.organizerContact,
+    data.qrCaption,
+  ]);
+
+  if (needsUnicode) {
+    const scale = isMobileCodeDevice() ? 5.2 : 6.2;
+    const W = Math.round(pageW * scale);
+    const H = Math.round(pageH * scale);
+    const s = (mm: number) => mm * scale;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    try {
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle =
+        data.bgStyle === 'light'
+          ? '#f8fafc'
+          : data.bgStyle === 'crimson'
+          ? '#2d0a14'
+          : data.bgStyle === 'emerald'
+          ? '#06241d'
+          : '#07152b';
+      ctx.fillRect(0, 0, W, H);
+
+      const headerH = orientation === 'landscape' ? 46 : 58;
+      ctx.fillStyle = accentHex;
+      ctx.fillRect(0, 0, W, s(headerH));
+
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = `800 ${s(orientation === 'landscape' ? 8.5 : 9.6)}px ${UNICODE_SANS_STACK}`;
+      ctx.fillText(data.headline || 'GRAND ANNOUNCEMENT', s(cx), s(orientation === 'landscape' ? 23 : 31), s(pageW - 28));
+
+      ctx.fillStyle = '#f1f5f9';
+      ctx.font = `400 ${s(4.6)}px ${UNICODE_SANS_STACK}`;
+      ctx.fillText(data.subtitle || 'Special Presentation & Workshop', s(cx), s(orientation === 'landscape' ? 37 : 46), s(pageW - 36));
+
+      let y = headerH + 14;
+      if (normalizedBanner) {
+        try {
+          const bImg = await loadImageElement(normalizedBanner.dataUrl);
+          const maxW = orientation === 'landscape' ? 110 : 140;
+          const maxH = orientation === 'landscape' ? 48 : 58;
+          const fit = fitImageInBox(normalizedBanner.aspectRatio, maxW, maxH);
+          ctx.drawImage(bImg, s(cx - fit.w / 2), s(y + fit.oy), s(fit.w), s(fit.h));
+          y += fit.h + 10;
+        } catch {
+          // ignore
+        }
+      }
+
+      const cardW = Math.min(180, pageW - 44);
+      ctx.fillStyle = isLight ? '#ffffff' : '#0f2240';
+      drawRoundedRectPath(ctx, s(cx - cardW / 2), s(y), s(cardW), s(38), s(4));
+      ctx.fill();
+      ctx.strokeStyle = accentHex;
+      ctx.lineWidth = s(0.9);
+      ctx.stroke();
+
+      ctx.fillStyle = isLight ? '#0f172a' : '#ffffff';
+      ctx.font = `700 ${s(4.6)}px ${UNICODE_SANS_STACK}`;
+      ctx.fillText(`DATE: ${data.date || 'Saturday, October 25, 2026'}`, s(cx), s(y + 15), s(cardW - 14));
+      ctx.fillStyle = accentHex;
+      ctx.font = `700 ${s(4.1)}px ${UNICODE_SANS_STACK}`;
+      ctx.fillText(`VENUE: ${data.venue || 'Civic Center Auditorium'}`, s(cx), s(y + 27), s(cardW - 14));
+
+      y += 50;
+      ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
+      ctx.font = `400 ${s(3.9)}px ${UNICODE_SANS_STACK}`;
+      const detailLines = wrapCanvasLines(
+        ctx,
+        data.details || 'Join industry leaders and innovators for an unforgettable event.',
+        s(pageW - 56)
+      );
+      const bottomAreaY = pageH - 52;
+      for (const dl of detailLines) {
+        if (y > bottomAreaY - 10) break;
+        ctx.fillText(dl, s(cx), s(y));
+        y += 5.4;
+      }
+
+      if (data.qrDataUrl) {
+        try {
+          const qrImg = await loadImageElement(data.qrDataUrl);
+          const qrSizeMm = 32;
+          const qrX = pageW - 52;
+          ctx.fillStyle = '#ffffff';
+          drawRoundedRectPath(ctx, s(qrX - 3), s(bottomAreaY - 3), s(qrSizeMm + 6), s(qrSizeMm + 11), s(2));
+          ctx.fill();
+          ctx.drawImage(qrImg, s(qrX), s(bottomAreaY), s(qrSizeMm), s(qrSizeMm));
+          ctx.fillStyle = '#0f172a';
+          ctx.font = `700 ${s(2.7)}px ${UNICODE_SANS_STACK}`;
+          ctx.fillText(data.qrCaption || 'Scan for Details', s(qrX + qrSizeMm / 2), s(bottomAreaY + qrSizeMm + 5), s(qrSizeMm + 4));
+        } catch {
+          // ignore
+        }
+      }
+
+      const ctaCenterX = data.qrDataUrl ? cx - 20 : cx;
+      ctx.fillStyle = accentHex;
+      drawRoundedRectPath(ctx, s(ctaCenterX - 50), s(bottomAreaY + 4), s(100), s(15), s(7));
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 ${s(4.3)}px ${UNICODE_SANS_STACK}`;
+      ctx.fillText((data.ctaText || 'ADMISSION OPEN').toUpperCase(), s(ctaCenterX), s(bottomAreaY + 13.5), s(92));
+
+      if (data.organizerContact?.trim()) {
+        ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
+        ctx.font = `400 ${s(3.4)}px ${UNICODE_SANS_STACK}`;
+        ctx.fillText(data.organizerContact.trim(), s(ctaCenterX), s(bottomAreaY + 28), s(140));
+      }
+
+      const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4', compress: true });
+      doc.addImage(canvas.toDataURL('image/jpeg', 0.94), 'JPEG', 0, 0, pageW, pageH, undefined, 'FAST');
+      return doc.output('blob');
+    } finally {
+      releaseCanvas(canvas);
+    }
+  }
+
+  // Standard Vector jsPDF Poster
+  const doc = new jsPDF({ orientation });
+
   if (data.bgStyle === 'light') {
     doc.setFillColor(248, 250, 252);
   } else if (data.bgStyle === 'crimson') {
@@ -1791,13 +2858,13 @@ export async function generateEventPosterPdf(data: {
   });
 
   let y = headerH + 14;
-  if (data.bannerImageUrl) {
+  if (normalizedBanner) {
     try {
-      const fmt = data.bannerImageUrl.includes('image/png') ? 'PNG' : 'JPEG';
-      const imgW = orientation === 'landscape' ? 95 : 130;
-      const imgH = orientation === 'landscape' ? 48 : 56;
-      doc.addImage(data.bannerImageUrl, fmt, cx - imgW / 2, y, imgW, imgH);
-      y += imgH + 10;
+      const maxW = orientation === 'landscape' ? 110 : 140;
+      const maxH = orientation === 'landscape' ? 48 : 58;
+      const fit = fitImageInBox(normalizedBanner.aspectRatio, maxW, maxH);
+      doc.addImage(normalizedBanner.dataUrl, normalizedBanner.format, cx - fit.w / 2, y + fit.oy, fit.w, fit.h);
+      y += fit.h + 10;
     } catch {
       // skip invalid image
     }
@@ -1861,4 +2928,188 @@ export async function generateEventPosterPdf(data: {
   }
 
   return doc.output('blob');
+}
+
+// 28. Printable QR Code Sheet to PDF (Single / 4-Up / 6-Up, Unicode/Hindi Title & Footer Safe, Canvas Memory-Safe)
+export async function generateQrCodePdf(
+  qrText: string,
+  options: QrCodeRenderOptions & {
+    pageSize?: 'a4' | 'letter';
+    layout?: 'single' | 'grid-4' | 'grid-6';
+    title?: string;
+    subtitle?: string;
+    showCutGuides?: boolean;
+    showTextFooter?: boolean;
+  }
+): Promise<{ blob: Blob; previewDataUrl: string }> {
+  const jsPDF = await getJsPDF();
+  const pageSize = options.pageSize === 'letter' ? 'letter' : 'a4';
+  const layout = options.layout || 'single';
+  const pageW = pageSize === 'letter' ? 215.9 : 210;
+  const pageH = pageSize === 'letter' ? 279.4 : 297;
+  const cx = pageW / 2;
+  const titleStr = (options.title || '').trim() || 'Smart PDF Studio — Printable QR Code';
+  const subStr = (options.subtitle || '').trim();
+  const footerSingle = `Encoded: ${(qrText || '').slice(0, 110)}`;
+  const footerGrid = (qrText || '').slice(0, 38);
+
+  const qrCanvas = await generateQrCodeCanvas(qrText, {
+    ...options,
+    size: Math.max(420, Math.min(1200, options.size ?? 420)),
+  });
+
+  try {
+    const imgData = qrCanvas.toDataURL('image/png');
+    const needsUnicode = anyTextHasUnicode([
+      titleStr,
+      subStr,
+      options.showTextFooter ? qrText : '',
+    ]);
+
+    if (needsUnicode) {
+      const scale = isMobileCodeDevice() ? 5.2 : 6.2;
+      const W = Math.round(pageW * scale);
+      const H = Math.round(pageH * scale);
+      const s = (mm: number) => mm * scale;
+      const sheet = document.createElement('canvas');
+      sheet.width = W;
+      sheet.height = H;
+      try {
+        const ctx = sheet.getContext('2d')!;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, W, H);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'alphabetic';
+
+        ctx.fillStyle = '#0f172a';
+        ctx.font = `700 ${s(6.0)}px ${UNICODE_SANS_STACK}`;
+        ctx.fillText(titleStr, s(cx), s(22), s(pageW - 28));
+
+        if (subStr) {
+          ctx.fillStyle = '#64748b';
+          ctx.font = `400 ${s(3.7)}px ${UNICODE_SANS_STACK}`;
+          ctx.fillText(subStr, s(cx), s(29.5), s(pageW - 32));
+        }
+
+        if (layout === 'single') {
+          const boxSize = 112;
+          const qrX = cx - boxSize / 2;
+          const qrY = 54;
+          if (options.showCutGuides) {
+            ctx.strokeStyle = '#cbd5e1';
+            ctx.lineWidth = s(0.5);
+            drawRoundedRectPath(ctx, s(qrX - 8), s(qrY - 8), s(boxSize + 16), s(boxSize + 16), s(4));
+            ctx.stroke();
+          }
+          ctx.drawImage(qrCanvas, s(qrX), s(qrY), s(boxSize), s(boxSize));
+          if (options.showTextFooter) {
+            ctx.fillStyle = '#475569';
+            ctx.font = `400 ${s(3.4)}px ${UNICODE_SANS_STACK}`;
+            const fLines = wrapCanvasLines(ctx, footerSingle, s(pageW - 40));
+            fLines.slice(0, 3).forEach((ln, li) => {
+              ctx.fillText(ln, s(cx), s(qrY + boxSize + 18 + li * 4.8));
+            });
+          }
+        } else {
+          const cols = 2;
+          const rows = layout === 'grid-6' ? 3 : 2;
+          const marginX = 18;
+          const startY = 38;
+          const cellW = (pageW - marginX * 2) / cols;
+          const cellH = (pageH - startY - 18) / rows;
+          const qrDim = Math.min(cellW - 22, cellH - 22, 68);
+
+          for (let rIdx = 0; rIdx < rows; rIdx++) {
+            for (let cIdx = 0; cIdx < cols; cIdx++) {
+              const cellX = marginX + cIdx * cellW;
+              const cellY = startY + rIdx * cellH;
+              if (options.showCutGuides) {
+                ctx.save();
+                ctx.strokeStyle = '#cbd5e1';
+                ctx.lineWidth = s(0.4);
+                ctx.setLineDash([s(2), s(2)]);
+                ctx.strokeRect(s(cellX + 2), s(cellY + 2), s(cellW - 4), s(cellH - 4));
+                ctx.restore();
+              }
+              const qx = cellX + (cellW - qrDim) / 2;
+              const qy = cellY + (cellH - qrDim) / 2 - (options.showTextFooter ? 4 : 0);
+              ctx.drawImage(qrCanvas, s(qx), s(qy), s(qrDim), s(qrDim));
+              if (options.showTextFooter) {
+                ctx.fillStyle = '#475569';
+                ctx.font = `400 ${s(2.7)}px ${UNICODE_SANS_STACK}`;
+                ctx.fillText(footerGrid, s(cellX + cellW / 2), s(qy + qrDim + 6), s(cellW - 10));
+              }
+            }
+          }
+        }
+
+        const doc = new jsPDF({ format: pageSize, unit: 'mm', compress: true });
+        doc.addImage(sheet.toDataURL('image/jpeg', 0.94), 'JPEG', 0, 0, pageW, pageH, undefined, 'FAST');
+        return { blob: doc.output('blob'), previewDataUrl: imgData };
+      } finally {
+        releaseCanvas(sheet);
+      }
+    }
+
+    const doc = new jsPDF({ format: pageSize });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(17);
+    doc.setTextColor(15, 23, 42);
+    doc.text(titleStr, cx, 22, { align: 'center', maxWidth: pageW - 28 });
+    if (subStr) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(10.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text(subStr, cx, 29, { align: 'center', maxWidth: pageW - 32 });
+    }
+
+    if (layout === 'single') {
+      const boxSize = 112;
+      const qrX = cx - boxSize / 2;
+      const qrY = 54;
+      if (options.showCutGuides) {
+        doc.setDrawColor(203, 213, 225);
+        doc.roundedRect(qrX - 8, qrY - 8, boxSize + 16, boxSize + 16, 4, 4, 'D');
+      }
+      doc.addImage(imgData, 'PNG', qrX, qrY, boxSize, boxSize);
+      if (options.showTextFooter) {
+        doc.setFontSize(9.5);
+        doc.setTextColor(71, 85, 105);
+        doc.text(footerSingle, cx, qrY + boxSize + 18, { align: 'center', maxWidth: pageW - 40 });
+      }
+    } else {
+      const cols = 2;
+      const rows = layout === 'grid-6' ? 3 : 2;
+      const marginX = 18;
+      const startY = 38;
+      const cellW = (pageW - marginX * 2) / cols;
+      const cellH = (pageH - startY - 18) / rows;
+      const qrDim = Math.min(cellW - 22, cellH - 22, 68);
+
+      for (let rIdx = 0; rIdx < rows; rIdx++) {
+        for (let cIdx = 0; cIdx < cols; cIdx++) {
+          const cellX = marginX + cIdx * cellW;
+          const cellY = startY + rIdx * cellH;
+          if (options.showCutGuides) {
+            doc.setDrawColor(203, 213, 225);
+            doc.setLineDashPattern([2, 2], 0);
+            doc.rect(cellX + 2, cellY + 2, cellW - 4, cellH - 4);
+            doc.setLineDashPattern([], 0);
+          }
+          const qx = cellX + (cellW - qrDim) / 2;
+          const qy = cellY + (cellH - qrDim) / 2 - (options.showTextFooter ? 4 : 0);
+          doc.addImage(imgData, 'PNG', qx, qy, qrDim, qrDim);
+          if (options.showTextFooter) {
+            doc.setFontSize(7.5);
+            doc.setTextColor(71, 85, 105);
+            doc.text(footerGrid, cellX + cellW / 2, qy + qrDim + 6, { align: 'center' });
+          }
+        }
+      }
+    }
+
+    return { blob: doc.output('blob'), previewDataUrl: imgData };
+  } finally {
+    releaseCanvas(qrCanvas);
+  }
 }

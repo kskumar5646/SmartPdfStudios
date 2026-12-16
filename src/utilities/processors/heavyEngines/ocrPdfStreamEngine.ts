@@ -33,6 +33,7 @@ import {
 import { isProcessingCancelledError, PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
 import { isLowMemoryMobileDevice } from './heavyStreamUtils';
 import { parseOrderedPagesInput } from './pdfHeavyShared';
+import { OpfsDiskStreamWriter } from './opfsDiskStreamWriter';
 import { registerCancelableTask } from './workerRegistry';
 
 export type OcrPdfOutputFormat = 'txt' | 'md' | 'json' | 'pdf' | 'searchable-pdf';
@@ -57,6 +58,7 @@ export interface StreamOcrPdfOptions {
   forceOcr?: boolean;
   preprocess?: OcrPreprocessMode;
   layoutMode?: OcrLayoutMode;
+  directFileHandle?: FileSystemFileHandle;
   onProgress?: (pct: number, msg: string) => void;
 }
 
@@ -70,6 +72,7 @@ export interface StreamOcrPdfResult {
   averageConfidence: number | null;
   wordCount: number;
   lineCount: number;
+  savedDirectlyToDisk?: boolean;
 }
 
 interface ProcessedOcrPage {
@@ -430,10 +433,7 @@ function encodeUtf16BeHex(text: string): string {
 
 class StreamingSearchablePdfBuilder {
   private encoder = new TextEncoder();
-  private parts: BlobPart[] = [];
-  private stageBuf = new Uint8Array(4 * 1024 * 1024);
-  private stagePos = 0;
-  private byteCursor = 0;
+  private writer: OpfsDiskStreamWriter;
   private objOffsets: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
   // Fixed shared font objects:
   // 1 = Catalog, 2 = Pages, 3 = /F1 Helvetica (WinAnsi),
@@ -441,45 +441,44 @@ class StreamingSearchablePdfBuilder {
   // 5 = CIDFontType2 descendant, 6 = FontDescriptor, 7 = ToUnicode UCS CMap
   private nextObjId = 8;
   private pageObjIds: number[] = [];
+  private initialized = false;
 
-  constructor() {
-    this.writeBytes(
+  constructor(options?: { expectedBytes?: number; directFileHandle?: FileSystemFileHandle }) {
+    this.writer = new OpfsDiskStreamWriter({
+      expectedBytes: options?.expectedBytes || 0,
+      useSyncWorker: true,
+      allowZeroCopyFallback: true,
+      directFileHandle: options?.directFileHandle,
+    });
+  }
+
+  get savedToDirectFile(): boolean {
+    return this.writer.savedToDirectFile;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+    await this.writeBytes(
       new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a])
     );
-    this.writeSharedFontObjects();
+    await this.writeSharedFontObjects();
   }
 
-  private flushStage() {
-    if (this.stagePos > 0) {
-      this.parts.push(new Blob([this.stageBuf.slice(0, this.stagePos)]));
-      this.stagePos = 0;
-    }
+  private async writeBytes(bytes: Uint8Array): Promise<void> {
+    if (bytes.byteLength === 0) return;
+    await this.writer.writeBytes(bytes);
   }
 
-  private writeBytes(bytes: Uint8Array) {
-    const len = bytes.byteLength;
-    if (len === 0) return;
-    this.byteCursor += len;
-    if (len >= this.stageBuf.byteLength) {
-      this.flushStage();
-      this.parts.push(new Blob([bytes as unknown as BlobPart]));
-      return;
-    }
-    if (this.stagePos + len > this.stageBuf.byteLength) {
-      this.flushStage();
-    }
-    this.stageBuf.set(bytes, this.stagePos);
-    this.stagePos += len;
+  private async writeAscii(text: string): Promise<void> {
+    if (!text) return;
+    await this.writer.writeAscii(text);
   }
 
-  private writeAscii(text: string) {
-    this.writeBytes(this.encoder.encode(text));
-  }
-
-  private writeSharedFontObjects() {
+  private async writeSharedFontObjects(): Promise<void> {
     // 3: Standard WinAnsi Helvetica for crisp ASCII/Latin searchable text
-    this.objOffsets[3] = this.byteCursor;
-    this.writeAscii(
+    this.objOffsets[3] = this.writer.byteCursor;
+    await this.writeAscii(
       '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n'
     );
 
@@ -503,48 +502,49 @@ class StreamingSearchablePdfBuilder {
       'end',
     ].join('\n');
     const cmapBytes = this.encoder.encode(cmapStream);
-    this.objOffsets[7] = this.byteCursor;
-    this.writeAscii(`7 0 obj\n<< /Length ${cmapBytes.byteLength} >>\nstream\n`);
-    this.writeBytes(cmapBytes);
-    this.writeAscii('\nendstream\nendobj\n');
+    this.objOffsets[7] = this.writer.byteCursor;
+    await this.writeAscii(`7 0 obj\n<< /Length ${cmapBytes.byteLength} >>\nstream\n`);
+    await this.writeBytes(cmapBytes);
+    await this.writeAscii('\nendstream\nendobj\n');
 
     // 6: Minimal valid FontDescriptor for invisible Type0 CIDFont
-    this.objOffsets[6] = this.byteCursor;
-    this.writeAscii(
+    this.objOffsets[6] = this.writer.byteCursor;
+    await this.writeAscii(
       '6 0 obj\n<< /Type /FontDescriptor /FontName /OCRUnicodeInvisible /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>\nendobj\n'
     );
 
-    // 5: Descendant CIDFontType2 with Identity CIDToGIDMap & 500 default glyph advance
-    this.objOffsets[5] = this.byteCursor;
-    this.writeAscii(
+    // 5: Descendant CIDFontType2 with Identity CIDToGIDMap & 550 default glyph advance
+    this.objOffsets[5] = this.writer.byteCursor;
+    await this.writeAscii(
       '5 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /OCRUnicodeInvisible /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 6 0 R /DW 550 /CIDToGIDMap /Identity >>\nendobj\n'
     );
 
     // 4: Type0 Identity-H composite font pointing to DescendantFont 5 + ToUnicode 7
-    this.objOffsets[4] = this.byteCursor;
-    this.writeAscii(
+    this.objOffsets[4] = this.writer.byteCursor;
+    await this.writeAscii(
       '4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /OCRUnicodeInvisible /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 7 0 R >>\nendobj\n'
     );
   }
 
-  addSearchablePage(
+  async addSearchablePage(
     jpegBytes: Uint8Array,
     pixelW: number,
     pixelH: number,
     pageWidthPt: number,
     pageHeightPt: number,
     lines: OcrLineRecord[]
-  ): void {
+  ): Promise<void> {
+    if (!this.initialized) await this.init();
     const imgObjId = this.nextObjId++;
     const contentObjId = this.nextObjId++;
     const pageObjId = this.nextObjId++;
 
-    this.objOffsets[imgObjId] = this.byteCursor;
-    this.writeAscii(
+    this.objOffsets[imgObjId] = this.writer.byteCursor;
+    await this.writeAscii(
       `${imgObjId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${Math.max(1, Math.round(pixelW))} /Height ${Math.max(1, Math.round(pixelH))} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.byteLength} >>\nstream\n`
     );
-    this.writeBytes(jpegBytes);
-    this.writeAscii('\nendstream\nendobj\n');
+    await this.writeBytes(jpegBytes);
+    await this.writeAscii('\nendstream\nendobj\n');
 
     const pw = Number(pageWidthPt.toFixed(2));
     const ph = Number(pageHeightPt.toFixed(2));
@@ -574,60 +574,64 @@ class StreamingSearchablePdfBuilder {
     }
 
     const contentBytes = this.encoder.encode(cmds.join(''));
-    this.objOffsets[contentObjId] = this.byteCursor;
-    this.writeAscii(`${contentObjId} 0 obj\n<< /Length ${contentBytes.byteLength} >>\nstream\n`);
-    this.writeBytes(contentBytes);
-    this.writeAscii('\nendstream\nendobj\n');
+    this.objOffsets[contentObjId] = this.writer.byteCursor;
+    await this.writeAscii(`${contentObjId} 0 obj\n<< /Length ${contentBytes.byteLength} >>\nstream\n`);
+    await this.writeBytes(contentBytes);
+    await this.writeAscii('\nendstream\nendobj\n');
 
-    this.objOffsets[pageObjId] = this.byteCursor;
-    this.writeAscii(
+    this.objOffsets[pageObjId] = this.writer.byteCursor;
+    await this.writeAscii(
       `${pageObjId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Im0 ${imgObjId} 0 R >> /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentObjId} 0 R >>\nendobj\n`
     );
     this.pageObjIds.push(pageObjId);
   }
 
-  finish(title?: string): Blob {
+  async finish(title?: string): Promise<Blob> {
+    if (!this.initialized) await this.init();
     let infoObjId = 0;
     if (title && title.trim()) {
       infoObjId = this.nextObjId++;
-      this.objOffsets[infoObjId] = this.byteCursor;
+      this.objOffsets[infoObjId] = this.writer.byteCursor;
       const safeTitle = title.replace(/[()\\]/g, '').replace(/[^\x20-\x7e]/g, ' ').trim();
-      this.writeAscii(
+      await this.writeAscii(
         `${infoObjId} 0 obj\n<< /Title (${safeTitle}) /Creator (Smart PDF Studio OCR) >>\nendobj\n`
       );
     }
 
-    this.objOffsets[1] = this.byteCursor;
-    this.writeAscii('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+    this.objOffsets[1] = this.writer.byteCursor;
+    await this.writeAscii('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
 
-    this.objOffsets[2] = this.byteCursor;
-    this.writeAscii(
+    this.objOffsets[2] = this.writer.byteCursor;
+    await this.writeAscii(
       `2 0 obj\n<< /Type /Pages /Kids [${this.pageObjIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${this.pageObjIds.length} >>\nendobj\n`
     );
 
-    const xrefStart = this.byteCursor;
-    this.writeAscii(`xref\n0 ${this.nextObjId}\n0000000000 65535 f \n`);
+    const xrefStart = this.writer.byteCursor;
+    await this.writeAscii(`xref\n0 ${this.nextObjId}\n0000000000 65535 f \n`);
     for (let start = 1; start < this.nextObjId; start += 2000) {
       const end = Math.min(this.nextObjId, start + 2000);
       let chunk = '';
       for (let id = start; id < end; id++) {
         chunk += `${String(this.objOffsets[id] || 0).padStart(10, '0')} 00000 n \n`;
       }
-      this.writeAscii(chunk);
+      await this.writeAscii(chunk);
     }
 
     const infoPart = infoObjId > 0 ? ` /Info ${infoObjId} 0 R` : '';
-    this.writeAscii(
+    await this.writeAscii(
       `trailer\n<< /Size ${this.nextObjId} /Root 1 0 R${infoPart} >>\nstartxref\n${xrefStart}\n%%EOF\n`
     );
-    this.flushStage();
-    return new Blob(this.parts, { type: 'application/pdf' });
+    return this.writer.finish('application/pdf');
+  }
+
+  async abort(): Promise<void> {
+    await this.writer.abort();
   }
 }
 
 /**
  * Renders a clean Unicode/Hindi text page onto a high-DPI canvas and streams it into
- * StreamingSearchablePdfBuilder (used for huge 80+ page Clean Text PDFs so RAM stays bounded!).
+ * StreamingSearchablePdfBuilder (used for Clean Text PDFs so RAM stays bounded & zero lines are ever dropped!).
  */
 async function renderCleanTextPageToSearchableBuilder(
   builder: StreamingSearchablePdfBuilder,
@@ -647,16 +651,19 @@ async function renderCleanTextPageToSearchableBuilder(
   const maxTextW = pageW - marginX * 2;
   const lineH = 16.5;
 
-  const displayLines: string[] = [];
+  const displayLines: Array<{ text: string; isHeader: boolean; preWrapped?: boolean }> = [];
   if (includeHeader) {
-    displayLines.push(`Page ${pageNumber}${ocrApplied ? ' (OCR Line-by-Line)' : ''}`);
-    displayLines.push('');
+    displayLines.push({
+      text: `Page ${pageNumber}${ocrApplied ? ' (OCR Line-by-Line)' : ''}`,
+      isHeader: true,
+    });
+    displayLines.push({ text: '', isHeader: false });
   }
   if (lines.length === 0) {
-    displayLines.push('[Blank page or no recognizable text detected]');
+    displayLines.push({ text: '[Blank page or no recognizable text detected]', isHeader: false });
   } else {
     for (const ln of lines) {
-      displayLines.push(ln.text);
+      displayLines.push({ text: ln.text, isHeader: false });
     }
   }
 
@@ -675,10 +682,12 @@ async function renderCleanTextPageToSearchableBuilder(
 
       let y = marginTop;
       const pageOverlayLines: OcrLineRecord[] = [];
+      let drewAnyOnThisPage = false;
 
       while (cursor < displayLines.length && y + lineH <= pageH - marginBottom) {
-        const rawLine = displayLines[cursor];
-        const isHeaderLine = includeHeader && cursor === 0;
+        const entry = displayLines[cursor];
+        const rawLine = entry.text;
+        const isHeaderLine = entry.isHeader;
         cursor++;
 
         if (!rawLine) {
@@ -693,25 +702,40 @@ async function renderCleanTextPageToSearchableBuilder(
         ctx.fillStyle = isHeaderLine ? '#072a66' : '#0f172a';
 
         // Word-wrap long lines cleanly while keeping logical line boundaries
-        const words = rawLine.split(/\s+/);
-        let cur = '';
-        const wrapped: string[] = [];
-        for (const w of words) {
-          const candidate = cur ? `${cur} ${w}` : w;
-          if (cur && ctx.measureText(candidate).width > maxTextW) {
-            wrapped.push(cur);
-            cur = w;
-          } else {
-            cur = candidate;
+        let wrapped: string[];
+        if (entry.preWrapped) {
+          wrapped = [rawLine];
+        } else {
+          const words = rawLine.split(/\s+/);
+          let cur = '';
+          wrapped = [];
+          for (const w of words) {
+            const candidate = cur ? `${cur} ${w}` : w;
+            if (cur && ctx.measureText(candidate).width > maxTextW) {
+              wrapped.push(cur);
+              cur = w;
+            } else {
+              cur = candidate;
+            }
           }
+          if (cur) wrapped.push(cur);
         }
-        if (cur) wrapped.push(cur);
 
-        for (const wLine of wrapped) {
-          if (y + lineH > pageH - marginBottom) {
+        for (let wIdx = 0; wIdx < wrapped.length; wIdx++) {
+          const wLine = wrapped[wIdx];
+          if (y + lineH > pageH - marginBottom && drewAnyOnThisPage) {
+            // Preserve all remaining wrapped sub-lines onto the next page — NEVER drop lines!
+            const leftover = wrapped.slice(wIdx).map((t) => ({
+              text: t,
+              isHeader: isHeaderLine,
+              preWrapped: true,
+            }));
+            displayLines.splice(cursor, 0, ...leftover);
+            y = pageH; // break outer page loop cleanly
             break;
           }
           ctx.fillText(wLine, marginX, y, maxTextW);
+          drewAnyOnThisPage = true;
           pageOverlayLines.push({
             lineNumber: pageOverlayLines.length + 1,
             text: wLine,
@@ -733,7 +757,7 @@ async function renderCleanTextPageToSearchableBuilder(
         );
       });
       const jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
-      builder.addSearchablePage(jpgBytes, cw, ch, pageW, pageH, pageOverlayLines);
+      await builder.addSearchablePage(jpgBytes, cw, ch, pageW, pageH, pageOverlayLines);
     } finally {
       releaseCanvas(canvas);
     }
@@ -815,9 +839,18 @@ export async function runStreamingLineByLineOcrPdf(
           logger:
             w === 0
               ? (m) => {
-                  if (m.status === 'loading language traineddata' && typeof m.progress === 'number') {
+                  if (isCancelled) return;
+                  if (
+                    (m.status === 'loading tesseract core' || m.status === 'initializing tesseract') &&
+                    typeof m.progress === 'number'
+                  ) {
                     options?.onProgress?.(
-                      10 + Math.round(m.progress * 6),
+                      8 + Math.round(m.progress * 3),
+                      `Loading OCR engine core (${Math.round(m.progress * 100)}%)...`
+                    );
+                  } else if (m.status === 'loading language traineddata' && typeof m.progress === 'number') {
+                    options?.onProgress?.(
+                      11 + Math.round(m.progress * 6),
                       `Downloading ${lang.toUpperCase()} OCR language pack (${Math.round(m.progress * 100)}%)...`
                     );
                   }
@@ -841,7 +874,15 @@ export async function runStreamingLineByLineOcrPdf(
   const mdBlobParts: BlobPart[] = [];
   const jsonBlobParts: BlobPart[] = [];
   const searchablePdfBuilder =
-    fmt === 'searchable-pdf' || fmt === 'pdf' ? new StreamingSearchablePdfBuilder() : null;
+    fmt === 'searchable-pdf' || fmt === 'pdf'
+      ? new StreamingSearchablePdfBuilder({
+          expectedBytes: Math.max(file.size, totalTarget * 180 * 1024),
+          directFileHandle: options?.directFileHandle,
+        })
+      : null;
+  if (searchablePdfBuilder) {
+    await searchablePdfBuilder.init();
+  }
 
   if (fmt === 'md') {
     mdBlobParts.push(`# ${title}\n\n`);
@@ -1067,7 +1108,7 @@ export async function runStreamingLineByLineOcrPdf(
       jsonHasFirstPage = true;
     } else if (fmt === 'searchable-pdf' && searchablePdfBuilder) {
       if (res.jpegBytes && res.pixelW && res.pixelH) {
-        searchablePdfBuilder.addSearchablePage(
+        await searchablePdfBuilder.addSearchablePage(
           res.jpegBytes,
           res.pixelW,
           res.pixelH,
@@ -1164,6 +1205,9 @@ export async function runStreamingLineByLineOcrPdf(
     }
     await flushReadyInOrder();
   } catch (err) {
+    if (searchablePdfBuilder) {
+      await searchablePdfBuilder.abort().catch(() => {});
+    }
     if (isProcessingCancelledError(err)) throw err;
     throw err;
   } finally {
@@ -1221,7 +1265,7 @@ export async function runStreamingLineByLineOcrPdf(
   }
 
   if ((fmt === 'searchable-pdf' || fmt === 'pdf') && searchablePdfBuilder) {
-    const blob = searchablePdfBuilder.finish(title);
+    const blob = await searchablePdfBuilder.finish(title);
     return {
       blob,
       previewText: finalPreview,
@@ -1232,6 +1276,7 @@ export async function runStreamingLineByLineOcrPdf(
       averageConfidence,
       wordCount: totalWords,
       lineCount: totalLines,
+      savedDirectlyToDisk: searchablePdfBuilder.savedToDirectFile,
     };
   }
 

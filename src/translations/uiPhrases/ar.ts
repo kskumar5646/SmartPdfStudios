@@ -646,7 +646,7 @@ export const UI_PHRASES_AR: Record<string, string> = {
   'Exact Stretch': 'تمديد دقيق',
   'Fit Inside (Pad)': 'ملاءمة بالداخل (حشو)',
   'Fill & Crop': 'ملء وقص',
-  'Instagram (1080×1080)': 'إنستغرام (1080×1080)',
+  'Square Social Post (1080×1080)': 'منشور اجتماعي مربع (1080×1080)',
   'Story (1080×1920)': 'قصة (1080×1920)',
   'Full HD (1920×1080)': 'دقة Full HD (1920×1080)',
   'Avatar (400×400)': 'صورة شخصية (400×400)',

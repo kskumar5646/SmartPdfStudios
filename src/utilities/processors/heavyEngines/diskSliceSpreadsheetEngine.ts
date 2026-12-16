@@ -11,6 +11,10 @@
  */
 
 import { createYieldController, OpfsDiskStreamWriter } from './opfsDiskStreamWriter';
+import { isLowMemoryMobileDevice } from './heavyStreamUtils';
+import { canvasToBlobAsync, releaseCanvas, wrapCanvasLines } from '../shared';
+import { PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import { registerCancelableTask } from './workerRegistry';
 
 const ASCII_ENCODER = new TextEncoder();
 
@@ -735,6 +739,11 @@ export async function streamDelimitedFileToPdfOpfs(
   const builder = new OpfsVectorTablePdfBuilder(Math.min(256 * 1024 * 1024, Math.max(4 * 1024 * 1024, file.size * 2)));
   const pageCounterRef = { count: 0 };
   const sheetName = file.name.replace(/\.[^/.]+$/, '').slice(0, 32) || 'Sheet1';
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+    void builder.abort().catch(() => {});
+  });
 
   try {
     await builder.init();
@@ -745,6 +754,7 @@ export async function streamDelimitedFileToPdfOpfs(
       options.skipEmptyRows !== false,
       options.rowLimit,
       (bytesRead) => {
+        if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
         const pct = Math.min(92, 12 + Math.round((bytesRead / Math.max(1, file.size)) * 80));
         if (pct > lastBytesPct) {
           lastBytesPct = pct;
@@ -761,6 +771,7 @@ export async function streamDelimitedFileToPdfOpfs(
       { ...options, title: options.title || file.name.replace(/\.[^/.]+$/, '') },
       pageCounterRef,
       (rowsDone) => {
+        if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
         options.onProgress?.(
           Math.min(94, lastBytesPct),
           `Formatted ${rowsDone.toLocaleString()} rows (${pageCounterRef.count + 1} PDF pages)...`
@@ -768,11 +779,296 @@ export async function streamDelimitedFileToPdfOpfs(
       }
     );
 
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
     options.onProgress?.(97, 'Finalizing vector PDF table on disk...');
     return await builder.finish();
   } catch (err) {
     await builder.abort();
     throw err;
+  } finally {
+    unregisterCancel();
+  }
+}
+
+/**
+ * True Zero-RAM Disk-Sliced Unicode CSV/TSV -> PDF Engine (>= 4 MB Hindi/₹/CJK/Arabic CSVs!)
+ * Reads 4 MB chunks via `streamDelimitedFileRows` and renders ONE canvas page at a time straight into OPFS PDF 1.4!
+ */
+export async function streamDelimitedUnicodeCsvToPdfOpfs(
+  file: File,
+  options: StreamingSpreadsheetPdfOptions
+): Promise<Blob> {
+  options.onProgress?.(6, 'Inspecting Unicode CSV columns & formatting...');
+  const sample = await inspectDelimitedFileSample(file, options.csvDelimiter);
+  if (sample.sampleRows.length === 0) {
+    throw new Error('No tabular rows found in this spreadsheet file.');
+  }
+
+  const maxDetectedCols = Math.min(
+    24,
+    Math.max(1, ...sample.sampleRows.map((r) => r.length))
+  );
+  const resolvedOrientation: 'landscape' | 'portrait' =
+    options.orientation === 'auto' || !options.orientation
+      ? maxDetectedCols > 6
+        ? 'landscape'
+        : 'portrait'
+      : options.orientation;
+  const paperDims: Record<string, [number, number]> = {
+    a4: [210, 297],
+    letter: [215.9, 279.4],
+    legal: [215.9, 355.6],
+    a3: [297, 420],
+  };
+  const [baseW, baseH] = paperDims[options.paperSize || 'a4'] || [210, 297];
+  const mmW = resolvedOrientation === 'landscape' ? baseH : baseW;
+  const mmH = resolvedOrientation === 'landscape' ? baseW : baseH;
+  const mobile = isLowMemoryMobileDevice();
+  const pxPerMm = mobile ? 5.2 : 6.4;
+  const W = Math.round(mmW * pxPerMm);
+  const H = Math.round(mmH * pxPerMm);
+  const M = Math.round(11 * pxPerMm);
+  const contentW = W - M * 2;
+  const bottomLimit = H - M - Math.round(10 * pxPerMm);
+  const pagePtW = (mmW * 72) / 25.4;
+  const pagePtH = (mmH * 72) / 25.4;
+  const fontScale = options.fontScale || 'normal';
+  const cellPx = Math.max(
+    11,
+    Math.round(
+      (fontScale === 'compact' ? 2.55 : fontScale === 'large' ? 3.45 : 2.95) *
+        pxPerMm *
+        (maxDetectedCols > 14 ? 0.72 : maxDetectedCols > 10 ? 0.82 : 1)
+    )
+  );
+  const pad = maxDetectedCols > 10 ? 6 : 9;
+  const fontFamily = '"Noto Sans Devanagari", "Noto Sans", "Segoe UI", system-ui, sans-serif';
+  const theme = options.tableTheme || 'classic-blue';
+  const hdrHex =
+    theme === 'slate-dark' ? '#0f172a' : theme === 'emerald' ? '#064e3b' : theme === 'minimal-gray' ? '#334155' : '#072a66';
+  const altHex =
+    theme === 'emerald' ? '#ecfdf5' : theme === 'minimal-gray' ? '#f8fafc' : '#f4f7fc';
+  const showGrid = options.showGrid !== false;
+  const repeatHeader = options.repeatHeader !== false;
+  const hasHeaderRow = options.hasHeaderRow !== false;
+  const includePageNumbers = options.includePageNumbers !== false;
+  const showSheetBanner = options.showSheetBanner !== false;
+
+  // Compute proportional column widths from sample rows
+  const weights = new Array<number>(maxDetectedCols).fill(6);
+  for (const r of sample.sampleRows.slice(0, 60)) {
+    for (let c = 0; c < maxDetectedCols; c++) {
+      weights[c] = Math.min(40, Math.max(weights[c], (r[c] || '').length + 3));
+    }
+  }
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+  const colWidths = weights.map((w) => (w / totalWeight) * contentW);
+
+  const diskWriter = new OpfsDiskStreamWriter({
+    expectedBytes: Math.min(512 * 1024 * 1024, Math.max(8 * 1024 * 1024, file.size * 2)),
+    allowZeroCopyFallback: true,
+  });
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+    void diskWriter.abort().catch(() => {});
+  });
+
+  const offsets: number[] = [0];
+  let nextObjId = 3; // 1 = Catalog, 2 = Pages
+  const pageIds: number[] = [];
+  let headerWritten = false;
+  let canvas: HTMLCanvasElement | null = null;
+  let ctx: CanvasRenderingContext2D | null = null;
+  let y = M;
+  let pageCount = 0;
+  let headerRow: string[] | null = null;
+  const yieldIfNeeded = createYieldController(32);
+
+  const ensurePdfHeader = async () => {
+    if (headerWritten) return;
+    headerWritten = true;
+    await diskWriter.writeAscii('%PDF-1.7\n%\xE2\xE3\xCF\xD3\n');
+  };
+
+  const flushCanvasPage = async () => {
+    if (!canvas || !ctx) return;
+    pageCount++;
+    if (includePageNumbers) {
+      ctx.save();
+      ctx.font = `400 ${Math.max(11, Math.round(pxPerMm * 2.5))}px ${fontFamily}`;
+      ctx.fillStyle = '#94a3b8';
+      ctx.textAlign = 'center';
+      ctx.fillText(`Smart PDF Studio  |  Page ${pageCount}`, W / 2, H - Math.round(5 * pxPerMm));
+      ctx.restore();
+    }
+    const jpgBlob = await canvasToBlobAsync(canvas!, 'image/jpeg', mobile ? 0.82 : 0.88);
+    const cw = canvas.width;
+    const ch = canvas.height;
+    releaseCanvas(canvas);
+    canvas = null;
+    ctx = null;
+
+    await ensurePdfHeader();
+    const imgId = nextObjId++;
+    const contentId = nextObjId++;
+    const pageId = nextObjId++;
+
+    offsets[imgId] = diskWriter.byteCursor;
+    await diskWriter.writeAscii(
+      `${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${cw} /Height ${ch} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpgBlob.size} >>\nstream\n`
+    );
+    await diskWriter.writeBlob(jpgBlob);
+    await diskWriter.writeAscii('\nendstream\nendobj\n');
+
+    const streamStr = `q ${pagePtW.toFixed(2)} 0 0 ${pagePtH.toFixed(2)} 0 0 cm /Im0 Do Q`;
+    offsets[contentId] = diskWriter.byteCursor;
+    await diskWriter.writeAscii(
+      `${contentId} 0 obj\n<< /Length ${streamStr.length} >>\nstream\n${streamStr}\nendstream\nendobj\n`
+    );
+
+    offsets[pageId] = diskWriter.byteCursor;
+    await diskWriter.writeAscii(
+      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pagePtW.toFixed(2)} ${pagePtH.toFixed(2)}] /Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`
+    );
+    pageIds.push(pageId);
+    await yieldIfNeeded();
+  };
+
+  const startNewPage = async (isFirst: boolean) => {
+    await flushCanvasPage();
+    canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, W, H);
+    y = M;
+    if (isFirst && showSheetBanner) {
+      const bannerH = Math.round(9 * pxPerMm);
+      ctx.fillStyle = hdrHex;
+      ctx.fillRect(M, y, contentW, bannerH);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 ${Math.round(3.8 * pxPerMm)}px ${fontFamily}`;
+      ctx.fillText((options.title || file.name.replace(/\.[^/.]+$/, '')).slice(0, 80), M + 12, y + Math.round(6.1 * pxPerMm));
+      y += bannerH + Math.round(3 * pxPerMm);
+    }
+  };
+
+  const drawRowOnCanvas = async (cells: string[], isHeader: boolean, rowIdx: number) => {
+    if (!ctx) await startNewPage(pageCount === 0);
+    const activeCtx = ctx!;
+    const rowFont = `${isHeader ? '700' : '400'} ${cellPx}px ${fontFamily}`;
+    activeCtx.font = rowFont;
+    const wrappedCols: string[][] = [];
+    let maxLines = 1;
+    for (let c = 0; c < maxDetectedCols; c++) {
+      const val = cells[c] ?? '';
+      const lines = wrapCanvasLines(activeCtx, val, Math.max(18, colWidths[c] - pad * 2)).slice(0, 6);
+      wrappedCols.push(lines.length ? lines : ['']);
+      if (lines.length > maxLines) maxLines = lines.length;
+    }
+    const rowH = Math.min(bottomLimit - M - 24, maxLines * cellPx * 1.32 + pad * 2);
+    if (y + rowH > bottomLimit && y > M + 20) {
+      await startNewPage(false);
+      if (!isHeader && repeatHeader && headerRow) {
+        await drawRowOnCanvas(headerRow, true, 0);
+      }
+    }
+    const drawCtx = ctx!;
+    drawCtx.font = rowFont;
+    drawCtx.fillStyle = isHeader ? hdrHex : rowIdx % 2 === 1 ? altHex : '#ffffff';
+    drawCtx.fillRect(M, y, contentW, rowH);
+    if (showGrid) {
+      drawCtx.strokeStyle = '#cbd5e1';
+      drawCtx.lineWidth = 1.4;
+      drawCtx.strokeRect(M, y, contentW, rowH);
+    }
+    let cxPos = M;
+    for (let c = 0; c < maxDetectedCols; c++) {
+      if (showGrid && c > 0) {
+        drawCtx.beginPath();
+        drawCtx.moveTo(cxPos, y);
+        drawCtx.lineTo(cxPos, y + rowH);
+        drawCtx.stroke();
+      }
+      drawCtx.save();
+      drawCtx.beginPath();
+      drawCtx.rect(cxPos + 2, y + 2, Math.max(4, colWidths[c] - 4), Math.max(4, rowH - 4));
+      drawCtx.clip();
+      drawCtx.fillStyle = isHeader ? '#ffffff' : '#1e293b';
+      wrappedCols[c].forEach((ln, li) => {
+        drawCtx.fillText(ln, cxPos + pad, y + pad + cellPx + li * cellPx * 1.32);
+      });
+      drawCtx.restore();
+      cxPos += colWidths[c];
+    }
+    y += rowH;
+  };
+
+  try {
+    await startNewPage(true);
+    let rowIndex = 0;
+    let lastBytesPct = 10;
+    const rowStream = streamDelimitedFileRows(
+      file,
+      sample.delimiter,
+      options.skipEmptyRows !== false,
+      options.rowLimit,
+      (bytesRead) => {
+        if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+        const pct = Math.min(92, 10 + Math.round((bytesRead / Math.max(1, file.size)) * 82));
+        if (pct > lastBytesPct) {
+          lastBytesPct = pct;
+          options.onProgress?.(pct, `Streaming Unicode CSV (${rowIndex.toLocaleString()} rows • ${pageCount + 1} pages)...`);
+        }
+      }
+    );
+
+    for await (const row of rowStream) {
+      if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+      if (rowIndex === 0 && hasHeaderRow) {
+        headerRow = row;
+        await drawRowOnCanvas(row, true, 0);
+      } else {
+        await drawRowOnCanvas(row, false, rowIndex);
+      }
+      rowIndex++;
+      if (rowIndex % 150 === 0) await yieldIfNeeded();
+    }
+
+    await flushCanvasPage();
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+
+    await ensurePdfHeader();
+    offsets[1] = diskWriter.byteCursor;
+    await diskWriter.writeAscii('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+    offsets[2] = diskWriter.byteCursor;
+    await diskWriter.writeAscii(
+      `2 0 obj\n<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>\nendobj\n`
+    );
+
+    const xrefStart = diskWriter.byteCursor;
+    await diskWriter.writeAscii(`xref\n0 ${nextObjId}\n0000000000 65535 f \n`);
+    let block = '';
+    for (let i = 1; i < nextObjId; i++) {
+      block += `${String(Math.floor(offsets[i] || 0)).padStart(10, '0')} 00000 n \n`;
+      if (block.length >= 65536) {
+        await diskWriter.writeAscii(block);
+        block = '';
+      }
+    }
+    if (block) await diskWriter.writeAscii(block);
+    await diskWriter.writeAscii(`trailer\n<< /Size ${nextObjId} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`);
+
+    options.onProgress?.(98, 'Finalizing Unicode CSV PDF on disk...');
+    return await diskWriter.finish('application/pdf');
+  } catch (err) {
+    if (canvas) releaseCanvas(canvas);
+    await diskWriter.abort();
+    throw err;
+  } finally {
+    unregisterCancel();
   }
 }
 
@@ -783,12 +1079,18 @@ export async function streamWorkbookSheetsToPdfOpfs(
   const totalRows = sheets.reduce((sum, s) => sum + s.rows.length, 0);
   const builder = new OpfsVectorTablePdfBuilder(Math.max(4 * 1024 * 1024, totalRows * 450));
   const pageCounterRef = { count: 0 };
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+    void builder.abort().catch(() => {});
+  });
 
   try {
     await builder.init();
     let rowsCompletedBefore = 0;
 
     for (let si = 0; si < sheets.length; si++) {
+      if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
       const sheet = sheets[si];
       if (!sheet.rows || sheet.rows.length === 0) continue;
       const sampleRows = sheet.rows.slice(0, 80);
@@ -801,6 +1103,7 @@ export async function streamWorkbookSheetsToPdfOpfs(
         options,
         pageCounterRef,
         (sheetRowsDone) => {
+          if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
           const done = rowsCompletedBefore + sheetRowsDone;
           const pct = Math.min(94, 15 + Math.round((done / Math.max(1, totalRows)) * 79));
           options.onProgress?.(
@@ -812,10 +1115,13 @@ export async function streamWorkbookSheetsToPdfOpfs(
       rowsCompletedBefore += sheet.rows.length;
     }
 
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
     options.onProgress?.(97, 'Finalizing vector PDF workbook on disk...');
     return await builder.finish();
   } catch (err) {
     await builder.abort();
     throw err;
+  } finally {
+    unregisterCancel();
   }
 }

@@ -1,7 +1,7 @@
 import React from 'react';
 import { BrandLogo } from '../icons/BrandLogo';
 import { TranslationDictionary, VISUAL_CATEGORY_TRANSLATIONS, getLocalizedCategoryName } from '../translations';
-import { Mail, ShieldCheck } from 'lucide-react';
+import { ShieldCheck } from 'lucide-react';
 import { SupportedLanguage, ToolCategory, SitePageId } from '../types';
 
 interface FooterProps {
@@ -55,22 +55,14 @@ export const Footer: React.FC<FooterProps> = React.memo(({
               <BrandLogo size={44} showText={true} subtitle={t.appSubtitle} />
             </a>
 
-            <div className="flex items-center gap-2.5 pt-1">
-              {[
-                { label: 'YouTube', glyph: '▶', title: 'YouTube – Smart PDF Studio Group' },
-                { label: 'Facebook', glyph: 'f', title: 'Facebook – Smart PDF Studio Group' },
-              ].map((soc) => (
-                <a
-                  key={soc.label}
-                  href="/contact"
-                  aria-label={soc.label}
-                  title={soc.title}
-                  onClick={(e) => handlePageLinkClick(e, 'contact')}
-                  className="w-8 h-8 rounded-full bg-[#0d2d63] hover:bg-[#1665d8] border border-blue-400/25 flex items-center justify-center text-white text-[11px] font-bold transition"
-                >
-                  {soc.glyph}
-                </a>
-              ))}
+            <div className="pt-1">
+              <a
+                href="/contact"
+                onClick={(e) => handlePageLinkClick(e, 'contact')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0d2d63] hover:bg-[#1665d8] border border-blue-400/25 text-white text-[11px] font-semibold transition"
+              >
+                <span>{t.navContact}</span>
+              </a>
             </div>
           </div>
 
@@ -203,13 +195,6 @@ export const Footer: React.FC<FooterProps> = React.memo(({
               100% browser-based processing. Your files stay on your device and are never uploaded to external servers.
             </p>
             <div className="space-y-2 pt-1">
-              <a
-                href="mailto:smartpdfstudio2026@gmail.com"
-                className="inline-flex items-center gap-2 text-xs font-medium text-cyan-300 hover:text-cyan-200 transition break-all"
-              >
-                <Mail className="w-3.5 h-3.5 shrink-0" />
-                <span>smartpdfstudio2026@gmail.com</span>
-              </a>
               <div className="flex items-center gap-2 text-[11px] text-emerald-300/90 font-medium">
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                 <span>Zero-Upload Local Processing</span>

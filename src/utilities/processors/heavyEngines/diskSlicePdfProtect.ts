@@ -31,6 +31,8 @@ import {
   createYieldController,
 } from './opfsDiskStreamWriter';
 import type { ProtectPdfOptions } from './securityEngine';
+import { PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import { registerCancelableTask } from './workerRegistry';
 
 const ASCII_ENC = new TextEncoder();
 const UTF8_ENC = new TextEncoder();
@@ -770,10 +772,20 @@ export async function protectPdfDiskSlicedEngine(
   file: File,
   options: ProtectPdfOptions
 ): Promise<{ blob: Blob; algorithmUsed: 'aes-256' | 'rc4-128' }> {
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+  });
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+  try {
+  checkCancelled();
   const onProgress = options.onProgress;
   onProgress?.(4, 'Indexing PDF structure directly from disk...');
 
   const doc: PdfDiskDocument = await getOrIndexDiskDocument(file);
+  checkCancelled();
   const totalPages = doc.pages.length;
   if (totalPages <= 0) {
     throw new Error('Could not find any readable pages in this PDF.');
@@ -1130,6 +1142,7 @@ export async function protectPdfDiskSlicedEngine(
 
     const totalDeps = emitDeps.length;
     for (let idx = 0; idx < totalDeps; idx++) {
+      checkCancelled();
       const { oldNum, newId } = emitDeps[idx];
       const parsed = depParsedCache.get(oldNum);
       depParsedCache.delete(oldNum);
@@ -1203,6 +1216,7 @@ export async function protectPdfDiskSlicedEngine(
     await writer.writePlainObject(catalogObjId, `<< /Type /Catalog /Pages ${pagesObjId} 0 R >>`);
     await writer.writePlainObject(encryptObjId, cryptoCtx.encryptDictString);
 
+    checkCancelled();
     const blob = await writer.finalize(catalogObjId, encryptObjId, infoObjId, cryptoCtx.id0);
     onProgress?.(100, `Encrypted ${selectedPageNums.length} pages with ${cryptoCtx.algorithm.toUpperCase()}!`);
 
@@ -1216,5 +1230,8 @@ export async function protectPdfDiskSlicedEngine(
   } finally {
     seqReader.release();
     doc.clearReadCache();
+  }
+  } finally {
+    unregisterCancel();
   }
 }

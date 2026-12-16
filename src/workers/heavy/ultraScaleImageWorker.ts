@@ -166,26 +166,39 @@ async function inflateNative(raw: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('DecompressionStream unavailable');
   }
-  const run = async (format: 'deflate' | 'deflate-raw'): Promise<Uint8Array> => {
-    const ds = new DecompressionStream(format);
-    const writer = ds.writable.getWriter();
-    const readPromise = new Response(ds.readable).arrayBuffer();
-    try {
-      await writer.write(raw as unknown as BufferSource);
-      await writer.close();
-    } catch {
-      try {
-        await writer.abort();
-      } catch {
-        // ignore
-      }
-    }
-    return new Uint8Array(await readPromise);
+  const run = async (format: 'deflate' | 'deflate-raw', input: Uint8Array): Promise<Uint8Array> => {
+    const part: Uint8Array =
+      input.byteOffset === 0 &&
+      input.byteLength === input.buffer.byteLength &&
+      input.buffer instanceof ArrayBuffer
+        ? input
+        : input.slice();
+    const stream = new Blob([part as unknown as BlobPart]).stream().pipeThrough(new DecompressionStream(format));
+    const ab = await new Response(stream).arrayBuffer();
+    return new Uint8Array(ab);
   };
   try {
-    return await run('deflate');
+    return await run('deflate', raw);
   } catch {
-    return await run('deflate-raw');
+    let trimmedEnd = raw.length;
+    while (
+      trimmedEnd > 2 &&
+      (raw[trimmedEnd - 1] === 0x0a ||
+        raw[trimmedEnd - 1] === 0x0d ||
+        raw[trimmedEnd - 1] === 0x20 ||
+        raw[trimmedEnd - 1] === 0x00)
+    ) {
+      trimmedEnd--;
+    }
+    if (trimmedEnd < raw.length) {
+      try {
+        return await run('deflate', raw.subarray(0, trimmedEnd));
+      } catch {
+        // continue to deflate-raw fallback
+      }
+    }
+    const stripped = raw.length > 2 && (raw[0] & 0x0f) === 8 ? raw.subarray(2, trimmedEnd) : raw.subarray(0, trimmedEnd);
+    return await run('deflate-raw', stripped);
   }
 }
 
@@ -474,6 +487,19 @@ function computeTargetDimensions(
   if (maxDimPx > 0 && maxSide > maxDimPx) {
     scale = Math.min(scale, maxDimPx / maxSide);
   }
+
+  // Protect medium-resolution text pages (640-1850 px longest side) from harsh scaleFactor shrinkage
+  if (maxSide >= 640 && maxSide <= 1850) {
+    const readableTargetPx =
+      maxDimPx > 0
+        ? Math.max(Math.min(720, maxDimPx), Math.round(maxDimPx * 0.85))
+        : 720;
+    const medFloor = Math.min(maxSide, readableTargetPx);
+    if (maxSide * scale < medFloor) {
+      scale = Math.min(1, medFloor / maxSide);
+    }
+  }
+
   const projectedPx = safeW * scale * (safeH * scale);
   if (maxPixelBudget > 0 && projectedPx > maxPixelBudget) {
     scale *= Math.sqrt(maxPixelBudget / projectedPx);
@@ -593,17 +619,20 @@ async function encodeBitmapToJpeg(
   sharpenBoost: boolean,
   maxPixelBudget: number
 ): Promise<{ buffer: ArrayBuffer; colorSpace: 'DeviceRGB' | 'DeviceGray' } | null> {
-  const canTryMoz = (useMozJpeg || crispGrayscalePipeline) && outW * outH <= Math.max(2_400_000, maxPixelBudget);
+  const canTryMoz =
+    (useMozJpeg || crispGrayscalePipeline) &&
+    outW * outH <= Math.max(2_400_000, maxPixelBudget);
   const surface = getCanvas(outW, outH, canTryMoz);
   if (!surface) return null;
   const { canvas, ctx } = surface;
 
   ctx.save();
   ctx.filter = 'none';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, outW, outH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  const sameSize = bmp.width === outW && bmp.height === outH;
+  ctx.imageSmoothingEnabled = !sameSize;
+  if (!sameSize) {
+    ctx.imageSmoothingQuality = 'high';
+  }
 
   if (!crispGrayscalePipeline) {
     const filter = buildFilterString(grayscale, enhanceTextContrast, quality);
@@ -640,7 +669,7 @@ async function encodeBitmapToJpeg(
       }
 
       const moz = await encodeRgbaWithMozJpegWasm(imgData.data, outW, outH, {
-        quality: Math.max(0.18, Math.min(0.92, quality)),
+        quality: Math.max(0.10, Math.min(0.92, quality)),
         grayscale: crispGrayscalePipeline || grayscale,
         ultraFast: true,
       });

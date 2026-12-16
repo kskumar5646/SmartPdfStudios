@@ -644,7 +644,7 @@ export const UI_PHRASES_PT: Record<string, string> = {
   'Exact Stretch': 'Esticar exato',
   'Fit Inside (Pad)': 'Ajustar dentro',
   'Fill & Crop': 'Preencher e cortar',
-  'Instagram (1080×1080)': 'Instagram (1080×1080)',
+  'Square Social Post (1080×1080)': 'Postagem social quadrada (1080×1080)',
   'Story (1080×1920)': 'Story (1080×1920)',
   'Full HD (1920×1080)': 'Full HD (1920×1080)',
   'Avatar (400×400)': 'Avatar (400×400)',

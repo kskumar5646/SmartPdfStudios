@@ -1509,6 +1509,11 @@ export async function ensureGuideLocaleLoaded(lang: SupportedLanguage): Promise<
           bundle = { guides: m.GUIDE_PT, createDocGuide: m.createDocGuidePt, fallbackGuide: m.fallbackGuidePt };
           break;
         }
+        case 'id': {
+          const m = await import('./guideLocales/id');
+          bundle = { guides: m.GUIDE_ID, createDocGuide: m.createDocGuideId, fallbackGuide: m.fallbackGuideId };
+          break;
+        }
         case 'ru': {
           const m = await import('./guideLocales/ru');
           bundle = { guides: m.GUIDE_RU, createDocGuide: m.createDocGuideRu, fallbackGuide: m.fallbackGuideRu };

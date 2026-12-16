@@ -4,19 +4,19 @@ export const PRIVACY_POLICY_PAGE: SitePageDocument = {
   id: 'privacy-policy',
   slug: '/privacy-policy',
   navLabel: 'Privacy Policy',
-  badge: 'India DPDP, GDPR, CCPA & Google AdSense Compliant',
+  badge: 'India DPDP, Indonesia PDP, GDPR, CCPA & Google AdSense Compliant',
   title: 'Privacy Policy',
   subtitle:
-    'Published by Smart PDF Studio Group (India). Clear, honest disclosure of our zero-upload client-side processing, local browser & OPFS storage, Google AdSense advertising cookies, and your privacy rights.',
+    'Published by Smart PDF Studio Group (India). Clear, honest disclosure of our zero-upload client-side processing across all 11 languages (including Indonesian), local browser & OPFS storage, Google AdSense advertising cookies, and your privacy rights.',
   metaTitle: 'Privacy Policy – Smart PDF Studio | Smart PDF Studio Group',
   metaDescription:
-    'Read the Smart PDF Studio Privacy Policy by Smart PDF Studio Group (India): zero-upload local PDF processing, browser/OPFS storage, Google AdSense cookies, and DPDP/GDPR/CCPA rights.',
+    'Read the Smart PDF Studio Privacy Policy by Smart PDF Studio Group (India): zero-upload local PDF processing across 11 languages including Indonesian, browser/OPFS storage, Google AdSense cookies, and DPDP/PDP/GDPR/CCPA rights.',
   edition: 'December 2026',
   highlights: [
     'Publisher: Smart PDF Studio Group (India)',
     'Zero File Uploads — Local RAM & OPFS Sandbox Processing',
     'Complete Google AdSense & Third-Party Cookie Disclosures',
-    'India DPDP Act, GDPR (EEA/UK) & CCPA/CPRA Rights',
+    'India DPDP, Indonesia UU PDP, GDPR & CCPA Rights',
   ],
   sections: [
     {
@@ -30,15 +30,15 @@ export const PRIVACY_POLICY_PAGE: SitePageDocument = {
       bullets: [
         'Data Controller / Publisher: Smart PDF Studio Group, India.',
         'Official Privacy Contact Email: smartpdfstudio2026@gmail.com.',
-        'Applies to all 80 browser tools and informational pages on Smart PDF Studio across desktop, tablet, and mobile browsers.',
+        'Applies to all 80 browser tools and informational pages on Smart PDF Studio across all 11 supported languages (including English, Hindi, and Indonesian / Bahasa Indonesia) on desktop, tablet, and mobile browsers.',
       ],
     },
     {
       id: 'privacy-zero-upload',
       title: '2. Zero-Upload Client-Side Processing Guarantee',
       paragraphs: [
-        'Unlike server-based online PDF websites, Smart PDF Studio does not upload, transmit, mirror, or archive the files you open in any tool workspace to external processing servers. All 80 utilities—including Merge, Split, Compress, PDF-to-Office, Office-to-PDF, OCR, Sign, Redact, Protect, Unlock, and Image tools—execute locally inside your web browser.',
-        'For routine files, data is processed inside your browser’s volatile memory (RAM). For large files (such as multi-hundred-megabyte or gigabyte-scale documents), our heavy-file streaming engines temporarily write intermediate output chunks inside your browser’s private Origin Private File System (OPFS) sandbox on your own device and stream final downloads locally via a local browser Service Worker. At no point do your file contents leave your device.',
+        'Unlike server-based online PDF websites, Smart PDF Studio does not upload, transmit, mirror, or archive the files you open in any tool workspace to external processing servers. All 80 utilities—including Merge, Split, Compress, Repair, Privacy Sanitizer, Clutter Stripper, PDF-to-Office, Office-to-PDF, OCR, Sign, Redact, Protect, Unlock, and batch Image ZIP tools—execute locally inside your web browser.',
+        'For routine files, data is processed inside your browser’s volatile memory (RAM). For large files (such as multi-hundred-megabyte or multi-gigabyte documents and large multi-photo ZIP archives), our heavy-file streaming engines temporarily write intermediate output chunks inside your browser’s private Origin Private File System (OPFS) sandbox on your own device and stream final downloads locally via a local zero-cache download Service Worker. At no point do your file contents leave your device.',
       ],
       callout: {
         title: 'Strict Local-Only Document Lifecycle',
@@ -67,9 +67,9 @@ export const PRIVACY_POLICY_PAGE: SitePageDocument = {
         headers: ['Data Category', 'Where Stored', 'Purpose & Retention', 'Shared With Third Parties?'],
         rows: [
           ['User Document Files', 'Local Browser RAM & Temporary OPFS Sandbox', 'Local file processing & large-file download streaming; automatically cleared on reset/tab close', 'Never uploaded or shared'],
-          ['Interface Preferences', 'Browser localStorage', 'Remembers selected language (smart_pdf_lang) and theme (smart_pdf_theme)', 'No; device-local only'],
+          ['Interface Preferences', 'Browser localStorage', 'Remembers selected language (smart_pdf_lang across 11 languages including Indonesian "id") and theme (smart_pdf_theme)', 'No; device-local only'],
           ['Tool Shortcuts', 'Browser localStorage', 'Remembers starred Favorites and up to 6 Recent Tools locally for quick access', 'No; device-local only'],
-          ['Active Tab Continuity', 'Browser sessionStorage', 'Preserves active tool view during mobile/desktop tab switches; cleared on tab close', 'No; device-local only'],
+          ['Active Tab & Update Continuity', 'Browser sessionStorage', 'Preserves active tool view during tab switches and guards chunk reloads (cleared on tab close)', 'No; device-local only'],
           ['Voluntary Support Emails', 'Official Gmail Inbox (smartpdfstudio2026@gmail.com)', 'Used solely to reply to bug reports, privacy requests, or legal notices you choose to email us', 'Never sold; disclosed only if legally required'],
         ],
       },
@@ -155,10 +155,22 @@ export const PRIVACY_POLICY_PAGE: SitePageDocument = {
       ],
     },
     {
-      id: 'privacy-children',
-      title: '9. Children’s Privacy (COPPA & Underage Protection)',
+      id: 'privacy-indonesia-pdp',
+      title: '9. Indonesian Privacy Rights Under UU PDP (Law No. 27 of 2022)',
       paragraphs: [
-        'Smart PDF Studio is a general-purpose browser utility suite and does not knowingly collect personal information from children under the age of 13 (or the applicable age of digital consent in India, the EEA, or other jurisdictions).',
+        'With our newly introduced Indonesian (Bahasa Indonesia) language experience (/id), visitors accessing Smart PDF Studio from Indonesia are supported under the principles of Indonesia’s Personal Data Protection Law (Undang-Undang Pelindungan Data Pribadi / UU No. 27 Tahun 2022).',
+        'Because document editing, conversion, compression, and batch image processing run strictly inside your own browser without remote file uploads, Smart PDF Studio Group never collects or transfers your personal PDFs or photos.',
+      ],
+      bullets: [
+        'Language Preference Control: Language selection (smart_pdf_lang="id", including automatic mapping for legacy Android "in" tags) is stored purely in local browser storage.',
+        'Access, Correction & Deletion: For any voluntary support or privacy emails sent to smartpdfstudio2026@gmail.com, you may request access, correction, or deletion under UU PDP at any time.',
+      ],
+    },
+    {
+      id: 'privacy-children',
+      title: '10. Children’s Privacy (COPPA & Underage Protection)',
+      paragraphs: [
+        'Smart PDF Studio is a general-purpose browser utility suite and does not knowingly collect personal information from children under the age of 13 (or the applicable age of digital consent in India, Indonesia, the EEA, or other jurisdictions).',
         'Because no account sign-up is required, students can use document tools without sharing personal contact information. If a parent or guardian believes a minor has emailed personal details to us, please write to smartpdfstudio2026@gmail.com so we can delete that correspondence promptly.',
       ],
       bullets: [
@@ -167,10 +179,10 @@ export const PRIVACY_POLICY_PAGE: SitePageDocument = {
     },
     {
       id: 'privacy-security-updates',
-      title: '10. Security, Policy Updates, and Contact Information',
+      title: '11. Security, Policy Updates, and Contact Information',
       paragraphs: [
         'Smart PDF Studio is served over encrypted HTTPS/TLS connections to protect application code integrity in transit. Because documents remain on your own device, protecting your device with a screen lock and up-to-date browser provides direct endpoint security.',
-        'Smart PDF Studio Group may update this Privacy Policy periodically to reflect new tools, regulatory changes, or Google AdSense requirements. The edition date displayed at the top of this page reflects the most recent revision.',
+        'Smart PDF Studio Group may update this Privacy Policy periodically to reflect new tools, languages, regulatory changes, or Google AdSense requirements. The edition date displayed at the top of this page reflects the most recent revision.',
       ],
       bullets: [
         'Publisher: Smart PDF Studio Group (India)',
@@ -231,20 +243,21 @@ export const TERMS_CONDITIONS_PAGE: SitePageDocument = {
       id: 'terms-acceptance',
       title: '1. Acceptance of These Terms',
       paragraphs: [
-        'These Terms and Conditions ("Terms") form a binding agreement between you ("User", "you") and Smart PDF Studio Group, based in India ("we", "us", "our"), governing your use of the Smart PDF Studio web application, all 80 browser utilities, and informational pages (collectively, the "Service").',
+        'These Terms and Conditions ("Terms") form a binding agreement between you ("User", "you") and Smart PDF Studio Group, based in India ("we", "us", "our"), governing your use of the Smart PDF Studio web application, all 80 browser utilities across all 11 supported interface languages (including Indonesian / Bahasa Indonesia), and informational pages (collectively, the "Service").',
         'By accessing any page or running any tool on Smart PDF Studio, you agree to comply with these Terms alongside our Privacy Policy, Disclaimer, and Cookie Policy. If you do not agree with these Terms, please do not use the Service.',
       ],
       bullets: [
-        'Applies to individual visitors, students, freelancers, businesses, and organizations.',
+        'Applies to individual visitors, students, freelancers, businesses, and organizations worldwide.',
         'If you access the Service on behalf of an employer or institution, you confirm authority to accept these Terms for that entity.',
+        'For consistency across our 11 supported languages (including English, Hindi, and Bahasa Indonesia), the English version of these legal notices governs in the event of translation ambiguity.',
       ],
     },
     {
       id: 'terms-service-description',
       title: '2. Description of the Service and Client-Side Execution',
       paragraphs: [
-        'Smart PDF Studio provides 80 browser-based utilities for organizing, converting, compressing, annotating, securing, and creating PDF, Office, and image files directly on your device.',
-        'Because tools execute locally inside your web browser using your device’s CPU, RAM, and local browser OPFS sandbox, processing speed and practical file limits depend on your browser engine and available hardware resources.',
+        'Smart PDF Studio provides 80 browser-based utilities for organizing, converting, compressing, repairing, sanitizing, annotating, securing, and creating PDF, Office, and batch image ZIP files directly on your device.',
+        'Because tools execute locally inside your web browser using your device’s CPU, RAM, and local browser OPFS sandbox (enabling multi-GB streaming on compatible browsers), processing speed and practical file limits depend on your browser engine and available hardware resources.',
       ],
       bullets: [
         'Smart PDF Studio Group may add, update, improve, or discontinue specific tools or options at any time.',
@@ -303,7 +316,8 @@ export const TERMS_CONDITIONS_PAGE: SitePageDocument = {
         ],
       },
       bullets: [
-        'All third-party trademarks referenced for format compatibility (PDF, Word, Excel, PowerPoint, Chrome, Safari) belong to their respective owners.',
+        'All third-party trademarks referenced for format compatibility or user-initiated sharing (PDF, Word, Excel, PowerPoint, Chrome, Safari, WhatsApp) belong to their respective owners.',
+        'Open-Source Credits (Permissive MIT / Apache-2.0 / ISC Licenses): PDF.js (Apache-2.0), pdf-lib (MIT), jsPDF (MIT), DOMPurify (Apache-2.0 option), pako (MIT / Zlib), rgbcolor (MIT), qpdf-run / QPDF (MIT / Apache-2.0), Tesseract.js & traineddata (Apache-2.0), ONNX Runtime Web (MIT), U²-Netp & IS-Net DIS (X. Qin et al., Apache-2.0), JSZip (MIT option), SheetJS xlsx (Apache-2.0), PptxGenJS (MIT), @jsquash/jpeg (Apache-2.0), QRCode (MIT), JsBarcode (MIT), Lucide Icons (ISC), React (MIT), and Tailwind CSS (MIT).',
       ],
     },
     {
@@ -403,7 +417,7 @@ export const DISCLAIMER_PAGE: SitePageDocument = {
       id: 'disclaimer-general',
       title: '1. General Productivity Utility Disclaimer',
       paragraphs: [
-        'All 80 browser tools, templates, how-to guides, and informational pages published by Smart PDF Studio Group on Smart PDF Studio are provided strictly for general productivity, educational, and informational purposes.',
+        'All 80 browser tools, templates, multilingual how-to guides (across 11 languages including English, Hindi, and Indonesian / Bahasa Indonesia), and informational pages published by Smart PDF Studio Group on Smart PDF Studio are provided strictly for general productivity, educational, and informational purposes.',
         'While we strive to engineer reliable client-side PDF, Office, and image utilities, Smart PDF Studio Group makes no guarantee that every automated result will be error-free, pixel-identical to desktop authoring software, or accepted without review in regulated environments.',
       ],
       bullets: [
@@ -424,7 +438,7 @@ export const DISCLAIMER_PAGE: SitePageDocument = {
           ['Invoice Maker', 'Clean formatted PDF invoice template with basic totals', 'Confirm GST/VAT/tax compliance with a qualified accountant'],
           ['Resume Builder', 'Structured visual resume layout', 'Ensure all career claims and dates are truthful and accurate'],
           ['Certificate Maker', 'Visual event or completion certificate layout', 'Does not imply government, university, or institutional accreditation'],
-          ['Sign PDF', 'Visual drawn/typed/image signature overlay', 'Confirm statutory digital signature rules (e.g., Indian IT Act, eIDAS, ESIGN) for legal deeds'],
+          ['Sign PDF', 'Visual drawn/typed/image signature overlay', 'Confirm statutory digital signature rules (e.g., Indian IT Act, Indonesian UU ITE, eIDAS, ESIGN) for legal deeds'],
           ['Protect / Redact PDF', 'Local password encryption and visual redaction', 'Audit confidential legal disclosures independently before filing'],
         ],
       },
@@ -445,7 +459,7 @@ export const DISCLAIMER_PAGE: SitePageDocument = {
         lines: [
           'Always double-check numbers, currency figures, dates, and formulas after running PDF to Excel or OCR.',
           'Review Before/After quality when using aggressive compression or strict KB target sizing.',
-          'For multi-hundred-megabyte or 1 GB+ conversions, keep the browser tab open and ensure adequate local storage space for smooth OPFS streaming.',
+          'For multi-hundred-megabyte or multi-GB conversions, repairs, clutter cleanups, and batch ZIP exports, keep the browser tab open and ensure adequate local storage space for smooth OPFS streaming.',
         ],
       },
       bullets: [
@@ -456,7 +470,7 @@ export const DISCLAIMER_PAGE: SitePageDocument = {
       id: 'disclaimer-portals',
       title: '4. No Guarantee of Government, Exam, or University Portal Acceptance',
       paragraphs: [
-        'Many users rely on Compress PDF, Photo ID Maker, Merge PDF, or Image Compressor before uploading documents to Indian or international government portals, job exam forms, visa applications, or university admissions.',
+        'Many users rely on Compress PDF, Photo ID Maker, Merge PDF, or Image Compressor before uploading documents to Indian, Indonesian, or international government portals, job exam forms, visa applications, or university admissions.',
         'Because external portals change exact KB limits, pixel dimensions, DPI rules, and PDF version policies independently without notice, Smart PDF Studio Group cannot guarantee acceptance by any third-party portal.',
       ],
       bullets: [
@@ -481,7 +495,7 @@ export const DISCLAIMER_PAGE: SitePageDocument = {
       title: '6. Advertising, External Links, and Third-Party Trademarks',
       paragraphs: [
         'Smart PDF Studio may display third-party advertisements via Google AdSense to keep our 80 tools free. Displaying an advertisement does not mean Smart PDF Studio Group endorses, audits, or guarantees any advertised product, service, or external website.',
-        'References to Adobe PDF, Microsoft Word, Excel, PowerPoint, Google Chrome, Apple Safari, and Mozilla Firefox are used solely for descriptive file-compatibility clarity. Smart PDF Studio Group is an independent publisher and is not affiliated with, sponsored by, or endorsed by Adobe Inc., Microsoft Corporation, Google LLC, or Apple Inc.',
+        'References to Adobe PDF, Microsoft Word, Excel, PowerPoint, Google Chrome, Apple Safari, Mozilla Firefox, and WhatsApp are used solely for descriptive file-compatibility or browser-sharing clarity. Smart PDF Studio Group is an independent publisher and is not affiliated with, sponsored by, or endorsed by Adobe Inc., Microsoft Corporation, Google LLC, Apple Inc., or Meta Platforms, Inc.',
       ],
       bullets: [
         'Exercise caution before downloading software or entering personal details on any external advertised site.',
@@ -555,13 +569,14 @@ export const COOKIE_POLICY_PAGE: SitePageDocument = {
         caption: 'First-Party Browser Storage Used Locally on Your Device',
         headers: ['Storage Key / Mechanism', 'Storage Type', 'Purpose', 'Duration'],
         rows: [
-          ['smart_pdf_lang', 'localStorage', 'Remembers your selected interface language (10 languages)', 'Until cleared by user'],
+          ['smart_pdf_lang', 'localStorage', 'Remembers your selected interface language (11 languages, including Indonesian / Bahasa Indonesia)', 'Until cleared by user'],
           ['smart_pdf_theme', 'localStorage', 'Remembers Light or Dark Slate theme choice', 'Until cleared by user'],
           ['smart_pdf_favorites', 'localStorage', 'Stores IDs of tools you starred in Favorites quick access', 'Until cleared by user'],
           ['smart_pdf_recents', 'localStorage', 'Stores up to 6 recently opened tool IDs locally', 'Until cleared by user'],
           ['smart_pdf_tab_tool_id', 'sessionStorage', 'Preserves active tool view during browser tab switching', 'Current tab session'],
           ['smart_pdf_tab_hidden', 'sessionStorage', 'Distinguishes background tab suspension from manual refresh', 'Current tab session'],
-          ['Temporary OPFS Scratch Files', 'Browser OPFS Sandbox', 'Streams large-file (100 MB – 1 GB+) chunks locally without crashing RAM', 'Automatically deleted on reset/close'],
+          ['smart_pdf_chunk_reload_at', 'sessionStorage', 'Prevents repeated reload loops after application updates', 'Current tab session'],
+          ['Temporary OPFS Scratch Files', 'Browser OPFS Sandbox', 'Streams large-file (75 MB – multi-GB) chunks & batch ZIPs locally without crashing RAM', 'Automatically deleted on reset/close'],
         ],
       },
       bullets: [
@@ -601,7 +616,7 @@ export const COOKIE_POLICY_PAGE: SitePageDocument = {
       id: 'cookie-external-resources',
       title: '4. External Assets and Zero Surveillance Scripts',
       paragraphs: [
-        'Smart PDF Studio loads web fonts from Google Fonts to render clear multilingual scripts (including English, Hindi, and Arabic). We do not embed invasive social-media tracking pixels, keyloggers, or session-replay recorders.',
+        'Smart PDF Studio loads web fonts from Google Fonts to render clear multilingual scripts across all 11 supported languages—including English, Hindi, Indonesian (Bahasa Indonesia), Spanish, Portuguese, German, French, Russian, Arabic, Chinese, and Japanese. We do not embed invasive social-media tracking pixels, keyloggers, or session-replay recorders.',
       ],
       bullets: [
         'All 80 document and image utilities execute strictly as local browser JavaScript/WebAssembly modules.',
@@ -627,9 +642,9 @@ export const COOKIE_POLICY_PAGE: SitePageDocument = {
     },
     {
       id: 'cookie-regional-dnt',
-      title: '6. Regional Consent (India DPDP, EEA/UK GDPR, California CCPA) & Signals',
+      title: '6. Regional Consent (India DPDP, Indonesia PDP, EEA/UK GDPR, California CCPA) & Signals',
       paragraphs: [
-        'Smart PDF Studio Group respects regional privacy and consent frameworks across India (DPDP Act, 2023), the European Economic Area and UK (GDPR / ePrivacy), and California (CCPA/CPRA). Where required by law or certified consent mechanisms, optional personalized ad cookies are subject to your consent choice or opt-out signal.',
+        'Smart PDF Studio Group respects regional privacy and consent frameworks across India (DPDP Act, 2023), Indonesia (UU PDP No. 27 of 2022), the European Economic Area and UK (GDPR / ePrivacy), and California (CCPA/CPRA). Where required by law or certified consent mechanisms, optional personalized ad cookies are subject to your consent choice or opt-out signal.',
         'Our own first-party application collects zero cross-site behavioral profiles and operates cleanly alongside browser-level Do Not Track (DNT) and Global Privacy Control (GPC) protections.',
       ],
       bullets: [

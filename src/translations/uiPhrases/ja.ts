@@ -646,7 +646,7 @@ export const UI_PHRASES_JA: Record<string, string> = {
   'Exact Stretch': 'ぴったり引き伸ばし',
   'Fit Inside (Pad)': '枠内に収める（余白あり）',
   'Fill & Crop': '埋めて切り抜き',
-  'Instagram (1080×1080)': 'Instagram (1080×1080)',
+  'Square Social Post (1080×1080)': '正方形SNS投稿 (1080×1080)',
   'Story (1080×1920)': 'ストーリー (1080×1920)',
   'Full HD (1920×1080)': 'フルHD (1920×1080)',
   'Avatar (400×400)': 'アバター (400×400)',

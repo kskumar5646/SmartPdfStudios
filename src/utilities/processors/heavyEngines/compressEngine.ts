@@ -4283,6 +4283,8 @@ async function enforceNeverBiggerThanOriginal(
       detachedOriginalBlob = file.slice(0, file.size, 'application/pdf');
     }
   } else {
+    const { disposeOpfsBlobNow } = await import('./opfsDiskStreamWriter');
+    await disposeOpfsBlobNow(candidate.blob);
     const copyWriter = new OpfsDiskStreamWriter({
       expectedBytes: file.size,
       allowZeroCopyFallback: true,

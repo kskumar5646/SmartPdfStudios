@@ -7,6 +7,9 @@ import {
   yieldToMain,
 } from './shared';
 import type { BgWorkerRequest, BgWorkerResponse } from './bgRemovalWorker';
+import { BgAiModelVariant, runPermissiveOnnxCutout } from './bgOnnxCore';
+import { registerCancelableTask } from './heavyEngines/workerRegistry';
+import { PROCESSING_CANCELLED_TOKEN } from '../qpdfWasmEngine';
 
 export type RemoveBgAlgorithm = 'ai-subject' | 'flood-fill' | 'global';
 export type RemoveBgSampleMode = 'corners' | 'white' | 'black' | 'green' | 'custom';
@@ -705,7 +708,7 @@ function resetBgWorker(): void {
 
 function runWorkerSegmentation(
   imageBlob: Blob,
-  model: 'isnet_quint8' | 'isnet_fp16',
+  model: BgAiModelVariant,
   onProgress?: (percent: number, stageMessage: string) => void
 ): Promise<{ alpha: Uint8Array; width: number; height: number }> {
   return new Promise((resolve, reject) => {
@@ -719,8 +722,8 @@ function runWorkerSegmentation(
 
     const jobId = ++bgJobCounter;
     let settled = false;
-    const INACTIVITY_TIMEOUT_MS = 45_000;
-    const HARD_TIMEOUT_MS = 120_000;
+    const INACTIVITY_TIMEOUT_MS = 95_000;
+    const HARD_TIMEOUT_MS = 240_000;
     let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
     let hardTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -735,8 +738,14 @@ function runWorkerSegmentation(
       }
     };
 
+    let unregisterCancel: (() => void) | null = null;
+
     const cleanup = () => {
       clearTimers();
+      if (unregisterCancel) {
+        unregisterCancel();
+        unregisterCancel = null;
+      }
       worker.removeEventListener('message', handleMessage);
       worker.removeEventListener('error', handleError);
       worker.removeEventListener('messageerror', handleMessageError);
@@ -749,6 +758,10 @@ function runWorkerSegmentation(
       resetBgWorker();
       reject(new Error(message));
     };
+
+    unregisterCancel = registerCancelableTask(() => {
+      failAndReset(PROCESSING_CANCELLED_TOKEN);
+    });
 
     const armInactivityTimer = () => {
       if (inactivityTimer !== null) clearTimeout(inactivityTimer);
@@ -910,48 +923,24 @@ async function applyAlphaMatteToOriginal(
  */
 async function runDirectNeuralSegmentation(
   imageBlob: Blob,
-  model: 'isnet_quint8' | 'isnet_fp16',
+  model: BgAiModelVariant,
   onProgress?: (percent: number, stageMessage: string) => void
 ): Promise<{ alpha: Uint8Array; width: number; height: number }> {
-  const { removeBackground } = await import('@imgly/background-removal');
-  const rgbaBlob = await removeBackground(imageBlob, {
-    model,
-    device: 'cpu',
-    proxyToWorker: false,
-    rescale: false,
-    output: { format: 'image/x-rgba8', quality: 1 },
-    progress: (key: string, current: number, total: number) => {
-      if (!total || total <= 0) return;
-      if (key.startsWith('compute:')) {
-        const ratio = Math.max(0, Math.min(1, current / total));
-        onProgress?.(Math.round(55 + ratio * 30), 'Detecting subject, hair & fine edges...');
-      }
-    },
+  let cancelled = false;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
   });
 
-  const rgbaBytes = new Uint8Array(await rgbaBlob.arrayBuffer());
-  const typeStr = rgbaBlob.type || '';
-  const wMatch = typeStr.match(/width=(\d+)/i);
-  const hMatch = typeStr.match(/height=(\d+)/i);
-  let maskW = wMatch ? parseInt(wMatch[1], 10) : 0;
-  let maskH = hMatch ? parseInt(hMatch[1], 10) : 0;
-
-  if (!maskW || !maskH || maskW * maskH * 4 !== rgbaBytes.byteLength) {
-    const side = Math.round(Math.sqrt(Math.floor(rgbaBytes.byteLength / 4)));
-    if (side * side * 4 === rgbaBytes.byteLength) {
-      maskW = side;
-      maskH = side;
-    } else {
-      throw new Error('Unexpected direct neural cutout buffer size.');
-    }
+  try {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+    const res = await runPermissiveOnnxCutout(imageBlob, model, (percent, stageMessage) => {
+      if (!cancelled) onProgress?.(percent, stageMessage);
+    });
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+    return res;
+  } finally {
+    unregisterCancel();
   }
-
-  const pixelCount = maskW * maskH;
-  const alpha = new Uint8Array(pixelCount);
-  for (let i = 0; i < pixelCount; i++) {
-    alpha[i] = rgbaBytes[i * 4 + 3];
-  }
-  return { alpha, width: maskW, height: maskH };
 }
 
 async function runAiSubjectCutout(
@@ -962,8 +951,8 @@ async function runAiSubjectCutout(
   h: number,
   options: RemoveBackgroundOptions
 ): Promise<boolean> {
-  const model: 'isnet_quint8' | 'isnet_fp16' =
-    options.modelQuality === 'fast' ? 'isnet_quint8' : 'isnet_fp16';
+  const model: BgAiModelVariant =
+    options.modelQuality === 'fast' ? 'u2netp' : 'isnet_q8';
   const cacheKey = `${file.name}|${file.size}|${file.lastModified}|${w}x${h}|${model}`;
 
   // Instant reuse if user only changed replacement backdrop color or Edge Smooth on the same photo!
@@ -1007,6 +996,9 @@ async function runAiSubjectCutout(
     try {
       maskResult = await runWorkerSegmentation(aiBlob, model, options.onProgress);
     } catch (workerErr) {
+      if (workerErr instanceof Error && workerErr.message === PROCESSING_CANCELLED_TOKEN) {
+        throw workerErr;
+      }
       console.warn('Cutout worker failed, retrying direct neural engine:', workerErr);
       options.onProgress?.(35, 'Switching to direct neural cutout engine...');
       maskResult = await runDirectNeuralSegmentation(aiBlob, model, options.onProgress);
@@ -1032,6 +1024,9 @@ async function runAiSubjectCutout(
     );
     return true;
   } catch (err) {
+    if (err instanceof Error && err.message === PROCESSING_CANCELLED_TOKEN) {
+      throw err;
+    }
     console.warn('Neural AI cutout unavailable, falling back to Studio Flood-Fill:', err);
     return false;
   } finally {

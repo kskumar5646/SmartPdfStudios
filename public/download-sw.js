@@ -15,6 +15,9 @@
 
 const DOWNLOAD_PREFIX = '/__sps_download__/';
 const PING_PATH = '/__sps_sw_ping__';
+const SHARE_PATH = '/__sps_share__';
+const SHARE_DB_NAME = 'sps_share_inbox';
+const SHARE_STORE_NAME = 'inbox';
 const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB desktop / 2 MB mobile (configurable per download)
 const STALE_ENTRY_TTL_MS = 30 * 60 * 1000; // 30 minutes max idle token lifetime
 
@@ -477,9 +480,84 @@ function buildDownloadHeaders(entry) {
   return headers;
 }
 
+function openShareDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SHARE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SHARE_STORE_NAME)) {
+        db.createObjectStore(SHARE_STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open share inbox DB'));
+  });
+}
+
+async function saveSharedFilesToInbox(files) {
+  if (!Array.isArray(files) || files.length === 0) return;
+  const db = await openShareDb();
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(SHARE_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(SHARE_STORE_NAME);
+      store.put({ id: 'latest', files, createdAt: Date.now() });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to store shared files'));
+      tx.onabort = () => reject(tx.error || new Error('Aborted storing shared files'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function handleShareTargetRequest(request) {
+  if (request.method !== 'POST') {
+    return Response.redirect('/', 303);
+  }
+  try {
+    const formData = await request.formData();
+    const collected = [];
+    for (const [, value] of formData.entries()) {
+      if (
+        value &&
+        typeof value === 'object' &&
+        typeof value.arrayBuffer === 'function' &&
+        typeof value.name === 'string' &&
+        value.size > 0
+      ) {
+        collected.push(value);
+      }
+    }
+    if (collected.length > 0) {
+      await saveSharedFilesToInbox(collected);
+      const clientList = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of clientList) {
+        try {
+          client.postMessage({ type: 'SPS_SHARED_FILES_READY' });
+        } catch {
+          // ignore closed clients
+        }
+      }
+      return Response.redirect('/?sps_share=1', 303);
+    }
+  } catch {
+    // Fallback cleanly to home on malformed form data
+  }
+  return Response.redirect('/', 303);
+}
+
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+
+  if (url.pathname === SHARE_PATH || url.pathname.endsWith(SHARE_PATH)) {
+    event.respondWith(handleShareTargetRequest(event.request));
+    return;
+  }
 
   if (url.pathname === PING_PATH) {
     event.respondWith(

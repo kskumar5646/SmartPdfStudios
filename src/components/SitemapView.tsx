@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -15,8 +15,8 @@ import {
 } from 'lucide-react';
 import { SitePageId, SupportedLanguage, ToolCategory, ToolDefinition } from '../types';
 import { CATEGORIES, TOOLS } from '../tools/toolRegistry';
-import { getLocalizedCategoryName, getLocalizedTool } from '../translations';
-import { SITE_PAGES, SITE_PAGE_ORDER } from '../data/sitePages';
+import { ensureToolLocaleLoaded, getLocalizedCategoryName, getLocalizedTool } from '../translations';
+import { SITE_PAGE_ORDER, getLocalizedSitePageMeta } from '../data/sitePageMeta';
 import { generateSitemapXml, getSitemapEntries } from '../utilities/sitemapGenerator';
 import { downloadBlob } from '../utilities/pdfProcessors';
 
@@ -41,9 +41,22 @@ export const SitemapView: React.FC<SitemapViewProps> = ({
   const [copiedXml, setCopiedXml] = useState<boolean>(false);
   const [showXmlPreview, setShowXmlPreview] = useState<boolean>(false);
 
+  const [copyTick, setCopyTick] = useState<number>(0);
+
+  useEffect(() => {
+    if (currentLang === 'en') return;
+    let cancelled = false;
+    ensureToolLocaleLoaded(currentLang).then((loaded) => {
+      if (!cancelled && loaded) setCopyTick((n) => n + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentLang]);
+
   const localizedTools = useMemo(
     () => TOOLS.map((tool) => getLocalizedTool(tool, currentLang)),
-    [currentLang]
+    [currentLang, copyTick]
   );
 
   const filteredTools = useMemo(() => {
@@ -248,7 +261,7 @@ export const SitemapView: React.FC<SitemapViewProps> = ({
             </a>
 
             {SITE_PAGE_ORDER.map((pageId) => {
-              const doc = SITE_PAGES[pageId];
+              const doc = getLocalizedSitePageMeta(pageId, currentLang);
               return (
                 <a
                   key={pageId}

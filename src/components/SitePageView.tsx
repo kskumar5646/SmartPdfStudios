@@ -19,7 +19,10 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { SitePageDocument, SitePageId, SupportedLanguage } from '../types';
-import { SITE_PAGES, SITE_PAGE_ORDER } from '../data/sitePages';
+import { SITE_PAGES } from '../data/sitePages';
+import { SITE_PAGE_ORDER, getLocalizedSitePageMeta } from '../data/sitePageMeta';
+import { resolveLocalizedSitePage } from '../data/localizedSitePages';
+import { buildLocalizedPath } from '../utilities/localeRouting';
 
 interface SitePageViewProps {
   pageId: SitePageId;
@@ -47,6 +50,12 @@ const CHROME_LABELS: Record<
     sendButton: string;
     sentTitle: string;
     sentDesc: string;
+    openGmailBtn: string;
+    copyMessageBtn: string;
+    copiedBtn: string;
+    editMessageBtn: string;
+    directEmailLabel: string;
+    bottomCtaNote: string;
   }
 > = {
   en: {
@@ -66,6 +75,12 @@ const CHROME_LABELS: Record<
     sendButton: 'Open in Email App',
     sentTitle: 'Email Draft Ready',
     sentDesc: 'Your email app should open with your message pre-filled. If you use webmail, click the button below or copy the message to send to smartpdfstudio2026@gmail.com.',
+    openGmailBtn: 'Open in Gmail (Web)',
+    copyMessageBtn: 'Copy Message',
+    copiedBtn: 'Copied',
+    editMessageBtn: 'Edit Message',
+    directEmailLabel: 'Direct email:',
+    bottomCtaNote: 'Ready to process your documents privately inside your browser?',
   },
   hi: {
     backToTools: 'सभी टूल्स पर वापस जाएं',
@@ -84,6 +99,12 @@ const CHROME_LABELS: Record<
     sendButton: 'ईमेल ऐप में खोलें',
     sentTitle: 'ईमेल ड्राफ्ट तैयार है',
     sentDesc: 'आपका ईमेल ऐप भरे हुए संदेश के साथ खुल जाना चाहिए। यदि आप वेबमेल उपयोग करते हैं, तो नीचे दिए बटन से खोलें या संदेश कॉपी करके smartpdfstudio2026@gmail.com पर भेजें।',
+    openGmailBtn: 'Gmail (वेब) में खोलें',
+    copyMessageBtn: 'संदेश कॉपी करें',
+    copiedBtn: 'कॉपी हो गया',
+    editMessageBtn: 'संदेश संपादित करें',
+    directEmailLabel: 'सीधा ईमेल:',
+    bottomCtaNote: 'क्या आप अपने दस्तावेज़ों को ब्राउज़र में निजी रूप से प्रोसेस करने के लिए तैयार हैं?',
   },
   de: {
     backToTools: 'Zurück zu allen Tools',
@@ -102,6 +123,12 @@ const CHROME_LABELS: Record<
     sendButton: 'In E-Mail-App öffnen',
     sentTitle: 'E-Mail-Entwurf bereit',
     sentDesc: 'Ihre E-Mail-App sollte sich mit Ihrer Nachricht öffnen. Alternativ können Sie den Text kopieren und an smartpdfstudio2026@gmail.com senden.',
+    openGmailBtn: 'In Gmail (Web) öffnen',
+    copyMessageBtn: 'Nachricht kopieren',
+    copiedBtn: 'Kopiert',
+    editMessageBtn: 'Bearbeiten',
+    directEmailLabel: 'Direkte E-Mail:',
+    bottomCtaNote: 'Bereit, Ihre Dokumente lokal und privat im Browser zu verarbeiten?',
   },
   es: {
     backToTools: 'Volver a todas las herramientas',
@@ -120,6 +147,12 @@ const CHROME_LABELS: Record<
     sendButton: 'Abrir en app de correo',
     sentTitle: 'Borrador de correo listo',
     sentDesc: 'Tu aplicación de correo debería abrirse con el mensaje listo, o puedes copiarlo y enviarlo a smartpdfstudio2026@gmail.com.',
+    openGmailBtn: 'Abrir en Gmail (Web)',
+    copyMessageBtn: 'Copiar mensaje',
+    copiedBtn: 'Copiado',
+    editMessageBtn: 'Editar mensaje',
+    directEmailLabel: 'Correo directo:',
+    bottomCtaNote: '¿Listo para procesar tus documentos de forma privada en tu navegador?',
   },
   fr: {
     backToTools: 'Retour aux outils',
@@ -138,6 +171,12 @@ const CHROME_LABELS: Record<
     sendButton: 'Ouvrir dans la messagerie',
     sentTitle: 'Brouillon d’e-mail prêt',
     sentDesc: 'Votre messagerie devrait s’ouvrir avec le message prérempli, ou copiez-le pour l’envoyer à smartpdfstudio2026@gmail.com.',
+    openGmailBtn: 'Ouvrir dans Gmail (Web)',
+    copyMessageBtn: 'Copier le message',
+    copiedBtn: 'Copié',
+    editMessageBtn: 'Modifier',
+    directEmailLabel: 'E-mail direct :',
+    bottomCtaNote: 'Prêt à traiter vos documents localement et en toute confidentialité ?',
   },
   pt: {
     backToTools: 'Voltar às ferramentas',
@@ -156,6 +195,12 @@ const CHROME_LABELS: Record<
     sendButton: 'Abrir no app de e-mail',
     sentTitle: 'Rascunho de e-mail pronto',
     sentDesc: 'Seu aplicativo de e-mail deve abrir com a mensagem preenchida, ou copie o texto para enviar a smartpdfstudio2026@gmail.com.',
+    openGmailBtn: 'Abrir no Gmail (Web)',
+    copyMessageBtn: 'Copiar mensagem',
+    copiedBtn: 'Copiado',
+    editMessageBtn: 'Editar mensagem',
+    directEmailLabel: 'E-mail direto:',
+    bottomCtaNote: 'Pronto para processar seus documentos com privacidade no navegador?',
   },
   ru: {
     backToTools: 'Назад ко всем инструментам',
@@ -174,6 +219,12 @@ const CHROME_LABELS: Record<
     sendButton: 'Открыть в почтовом клиенте',
     sentTitle: 'Черновик письма готов',
     sentDesc: 'Ваш почтовый клиент откроется с готовым письмом, либо скопируйте текст и отправьте на smartpdfstudio2026@gmail.com.',
+    openGmailBtn: 'Открыть в Gmail (Web)',
+    copyMessageBtn: 'Копировать текст',
+    copiedBtn: 'Скопировано',
+    editMessageBtn: 'Редактировать',
+    directEmailLabel: 'Прямой email:',
+    bottomCtaNote: 'Готовы обрабатывать документы приватно прямо в браузере?',
   },
   ar: {
     backToTools: 'العودة إلى جميع الأدوات',
@@ -192,6 +243,12 @@ const CHROME_LABELS: Record<
     sendButton: 'فتح في تطبيق البريد',
     sentTitle: 'مسودة البريد جاهزة',
     sentDesc: 'سيُفتح تطبيق البريد برسالتك الجاهزة، أو يمكنك نسخ النص وإرساله إلى smartpdfstudio2026@gmail.com.',
+    openGmailBtn: 'فتح في Gmail (ويب)',
+    copyMessageBtn: 'نسخ الرسالة',
+    copiedBtn: 'تم النسخ',
+    editMessageBtn: 'تعديل الرسالة',
+    directEmailLabel: 'البريد المباشر:',
+    bottomCtaNote: 'هل أنت مستعد لمعالجة مستنداتك بخصوصية تامة داخل متصفحك؟',
   },
   zh: {
     backToTools: '返回全部工具',
@@ -210,6 +267,12 @@ const CHROME_LABELS: Record<
     sendButton: '在邮件应用中打开',
     sentTitle: '邮件草稿已准备好',
     sentDesc: '您的邮件应用将自动填充内容，或复制下方内容发送至 smartpdfstudio2026@gmail.com。',
+    openGmailBtn: '在 Gmail 网页版打开',
+    copyMessageBtn: '复制内容',
+    copiedBtn: '已复制',
+    editMessageBtn: '修改内容',
+    directEmailLabel: '官方邮箱：',
+    bottomCtaNote: '准备好在浏览器中本地私密处理您的文档了吗？',
   },
   ja: {
     backToTools: 'すべてのツールに戻る',
@@ -228,6 +291,36 @@ const CHROME_LABELS: Record<
     sendButton: 'メールアプリで開く',
     sentTitle: 'メール下書きの準備完了',
     sentDesc: 'メールアプリに内容が入力された状態で開きます。Webメールの場合はコピーして smartpdfstudio2026@gmail.com へ送信してください。',
+    openGmailBtn: 'Gmail (Web) で開く',
+    copyMessageBtn: 'メッセージをコピー',
+    copiedBtn: 'コピーしました',
+    editMessageBtn: 'メッセージを編集',
+    directEmailLabel: '直通メール:',
+    bottomCtaNote: 'ブラウザ内で安全かつプライベートにドキュメントを処理しませんか？',
+  },
+  id: {
+    backToTools: 'Kembali ke Semua Alat',
+    homeLabel: 'Beranda',
+    tocTitle: 'Di Halaman Ini',
+    faqHeading: 'Pertanyaan yang Sering Diajukan (FAQ)',
+    relatedPages: 'Pusat Kepercayaan, Keamanan & Hukum',
+    exploreToolsCta: 'Jelajahi 80 Alat PDF Browser Gratis',
+    formTitle: 'Kirim Pesan Langsung',
+    formSubtitle: 'Untuk laporan bug, sebutkan browser dan nama alat Anda. Jangan kirim dokumen rahasia.',
+    nameLabel: 'Nama Anda',
+    emailLabel: 'Alamat Email',
+    topicLabel: 'Kategori Pertanyaan',
+    toolLabel: 'Nama Alat (Opsional)',
+    messageLabel: 'Pesan / Detail',
+    sendButton: 'Buka di Aplikasi Email',
+    sentTitle: 'Draf Email Siap',
+    sentDesc: 'Aplikasi email Anda akan terbuka dengan pesan terisi otomatis. Jika menggunakan webmail, salin pesan dan kirim ke smartpdfstudio2026@gmail.com.',
+    openGmailBtn: 'Buka di Gmail (Web)',
+    copyMessageBtn: 'Salin Pesan',
+    copiedBtn: 'Disalin',
+    editMessageBtn: 'Edit Pesan',
+    directEmailLabel: 'Email langsung:',
+    bottomCtaNote: 'Siap memproses dokumen Anda secara privat langsung di browser?',
   },
 };
 
@@ -276,7 +369,10 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
   onSwitchPage,
   onBackHome,
 }) => {
-  const doc: SitePageDocument = SITE_PAGES[pageId];
+  const [preferEnglishOriginal, setPreferEnglishOriginal] = useState(false);
+  const effectiveLang: SupportedLanguage =
+    currentLang !== 'en' && !preferEnglishOriginal ? currentLang : 'en';
+  const doc: SitePageDocument = resolveLocalizedSitePage(SITE_PAGES[pageId], effectiveLang);
   const labels = CHROME_LABELS[currentLang] || CHROME_LABELS.en;
 
   // Direct Email Composer state (active when viewing Contact Us page)
@@ -331,7 +427,10 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
   };
 
   return (
-    <section className="py-8 sm:py-10 bg-[#f6f8fc] dark:bg-[#040d1a] min-h-[75vh]">
+    <section
+      dir={currentLang === 'ar' ? 'rtl' : 'ltr'}
+      className="py-8 sm:py-10 bg-[#f6f8fc] dark:bg-[#040d1a] min-h-[75vh]"
+    >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
         {/* Top Breadcrumb + Back Button Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -340,7 +439,7 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
             className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400"
           >
             <a
-              href="/"
+              href={buildLocalizedPath('/', currentLang)}
               onClick={(e) => {
                 e.preventDefault();
                 onBackHome();
@@ -354,25 +453,48 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
             <span className="text-[#172b4d] dark:text-slate-100 font-semibold">{doc.navLabel}</span>
           </nav>
 
-          <button
-            type="button"
-            onClick={onBackHome}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white dark:bg-[#091830] border border-slate-200 dark:border-blue-800/60 text-xs font-semibold text-[#172b4d] dark:text-slate-100 hover:border-[#0b5ed7] dark:hover:border-cyan-400 shadow-xs transition cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>{labels.backToTools}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {currentLang !== 'en' && (
+              <button
+                type="button"
+                onClick={() => setPreferEnglishOriginal((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white dark:bg-[#091830] border border-slate-200 dark:border-blue-800/60 text-xs font-semibold text-[#0b5ed7] dark:text-cyan-300 hover:border-[#0b5ed7] dark:hover:border-cyan-400 shadow-xs transition cursor-pointer"
+              >
+                <span>
+                  {preferEnglishOriginal
+                    ? currentLang === 'hi'
+                      ? 'हिंदी सारांश/अनुवाद देखें'
+                      : currentLang === 'id'
+                        ? 'Lihat Versi Bahasa Indonesia'
+                        : 'Localized Summary'
+                    : currentLang === 'hi'
+                      ? 'मूल अंग्रेज़ी पाठ (English)'
+                      : currentLang === 'id'
+                        ? 'Teks Asli (English)'
+                        : 'Original English'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onBackHome}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white dark:bg-[#091830] border border-slate-200 dark:border-blue-800/60 text-xs font-semibold text-[#172b4d] dark:text-slate-100 hover:border-[#0b5ed7] dark:hover:border-cyan-400 shadow-xs transition cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{labels.backToTools}</span>
+            </button>
+          </div>
         </div>
 
         {/* All 6 Trust & Legal Pages Navigation Switcher */}
         <div className="flex flex-wrap items-center gap-2 bg-white dark:bg-[#091830] border border-slate-200 dark:border-blue-900/50 rounded-xl p-2 shadow-xs">
           {SITE_PAGE_ORDER.map((id) => {
-            const item = SITE_PAGES[id];
+            const item = getLocalizedSitePageMeta(id, effectiveLang);
             const active = id === pageId;
             return (
               <a
                 key={id}
-                href={item.slug}
+                href={buildLocalizedPath(item.slug, currentLang)}
                 onClick={(e) => {
                   e.preventDefault();
                   onSwitchPage(id);
@@ -462,12 +584,12 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
               </div>
               <div className="flex flex-col gap-1.5 text-xs">
                 {SITE_PAGE_ORDER.map((id) => {
-                  const linkDoc = SITE_PAGES[id];
+                  const linkDoc = getLocalizedSitePageMeta(id, effectiveLang);
                   const isCurrent = id === pageId;
                   return (
                     <a
                       key={id}
-                      href={linkDoc.slug}
+                      href={buildLocalizedPath(linkDoc.slug, currentLang)}
                       onClick={(e) => {
                         e.preventDefault();
                         onSwitchPage(id);
@@ -521,7 +643,7 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
                         className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#072a66] hover:bg-[#0a3885] dark:bg-[#0c3b8c] dark:hover:bg-[#1049ad] text-white text-xs font-semibold transition"
                       >
                         <Mail className="w-4 h-4" />
-                        <span>Open in Email App</span>
+                        <span>{labels.sendButton}</span>
                       </a>
                       <a
                         href={buildGmailWebHref()}
@@ -530,7 +652,7 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
                         className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
                       >
                         <Send className="w-3.5 h-3.5" />
-                        <span>Open in Gmail (Web)</span>
+                        <span>{labels.openGmailBtn}</span>
                       </a>
                       <button
                         type="button"
@@ -540,12 +662,12 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
                         {copiedDraft ? (
                           <>
                             <Check className="w-3.5 h-3.5 text-emerald-500" />
-                            <span>Copied</span>
+                            <span>{labels.copiedBtn}</span>
                           </>
                         ) : (
                           <>
                             <Copy className="w-3.5 h-3.5" />
-                            <span>Copy Message</span>
+                            <span>{labels.copyMessageBtn}</span>
                           </>
                         )}
                       </button>
@@ -557,7 +679,7 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
                         }}
                         className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                       >
-                        Edit Message
+                        {labels.editMessageBtn}
                       </button>
                     </div>
                   </div>
@@ -642,7 +764,7 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
                         href="mailto:smartpdfstudio2026@gmail.com"
                         className="text-xs text-[#0b5ed7] dark:text-cyan-400 hover:underline font-medium"
                       >
-                        Direct email: smartpdfstudio2026@gmail.com
+                        {labels.directEmailLabel} smartpdfstudio2026@gmail.com
                       </a>
                       <button
                         type="submit"
@@ -807,7 +929,7 @@ export const SitePageView: React.FC<SitePageViewProps> = ({
               {/* Bottom Return to Tools CTA */}
               <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Ready to process your documents privately inside your browser?
+                  {labels.bottomCtaNote}
                 </p>
                 <button
                   type="button"

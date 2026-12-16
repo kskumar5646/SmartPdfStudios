@@ -646,7 +646,7 @@ export const UI_PHRASES_ZH: Record<string, string> = {
   'Exact Stretch': '精确拉伸',
   'Fit Inside (Pad)': '内适配（填充边距）',
   'Fill & Crop': '填充并裁剪',
-  'Instagram (1080×1080)': 'Instagram (1080×1080)',
+  'Square Social Post (1080×1080)': '方形社交帖文 (1080×1080)',
   'Story (1080×1920)': '快拍/竖屏 (1080×1920)',
   'Full HD (1920×1080)': '全高清 (1920×1080)',
   'Avatar (400×400)': '头像 (400×400)',

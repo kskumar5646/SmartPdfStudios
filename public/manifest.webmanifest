@@ -1,11 +1,14 @@
 {
+  "id": "/",
   "name": "Smart PDF Studio",
   "short_name": "Smart PDF",
   "description": "Fast, secure, and private browser-based PDF, image, and document tools. Process files 100% locally on your device.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#f6f8fc",
   "theme_color": "#04183a",
+  "categories": ["productivity", "utilities"],
   "icons": [
     {
       "src": "/pwa-192x192.png",
@@ -24,6 +27,54 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "share_target": {
+    "action": "/__sps_share__",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "files",
+          "accept": [
+            "application/pdf",
+            ".pdf",
+            "image/*",
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".webp",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".docx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xlsx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".pptx",
+            "text/plain",
+            ".txt",
+            "text/csv",
+            ".csv"
+          ]
+        }
+      ]
+    }
+  },
+  "file_handlers": [
+    {
+      "action": "/",
+      "accept": {
+        "application/pdf": [".pdf"],
+        "image/jpeg": [".jpg", ".jpeg"],
+        "image/png": [".png"],
+        "image/webp": [".webp"],
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"]
+      }
     }
   ]
 }

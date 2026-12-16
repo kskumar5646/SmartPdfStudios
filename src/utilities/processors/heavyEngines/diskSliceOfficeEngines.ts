@@ -35,6 +35,8 @@ import {
   getOrIndexDiskDocument,
   readFileSliceBytes,
 } from './diskSlicePdfSplitter';
+import { PROCESSING_CANCELLED_TOKEN } from '../../qpdfWasmEngine';
+import { registerCancelableTask } from './workerRegistry';
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false });
 
@@ -355,11 +357,27 @@ class StreamingWordCanvasPdfWriter {
   private y = 0;
   private pageCount = 0;
 
-  constructor(options?: { fontSize?: number; margin?: 'compact' | 'normal' | 'wide'; expectedBytes?: number }) {
+  private showPageNumbers: boolean;
+
+  constructor(options?: {
+    fontSize?: number;
+    margin?: 'compact' | 'normal' | 'wide';
+    paperSize?: 'a4' | 'letter' | 'legal' | 'a3';
+    orientation?: 'portrait' | 'landscape';
+    showPageNumbers?: boolean;
+    expectedBytes?: number;
+  }) {
     this.pdfBuilder = new OpfsPdf14ImageBuilder(options?.expectedBytes || 0);
     const mobile = isLowMemoryMobileDevice();
-    const mmW = 210;
-    const mmH = 297;
+    const dims: Record<string, [number, number]> = {
+      a4: [210, 297],
+      letter: [215.9, 279.4],
+      legal: [215.9, 355.6],
+      a3: [297, 420],
+    };
+    const [baseW, baseH] = dims[options?.paperSize || 'a4'] || [210, 297];
+    const mmW = options?.orientation === 'landscape' ? baseH : baseW;
+    const mmH = options?.orientation === 'landscape' ? baseW : baseH;
     this.pxPerMm = mobile ? 5.6 : 6.8;
     this.W = Math.round(mmW * this.pxPerMm);
     this.H = Math.round(mmH * this.pxPerMm);
@@ -373,6 +391,7 @@ class StreamingWordCanvasPdfWriter {
     this.pagePtW = (mmW * 72) / 25.4;
     this.pagePtH = (mmH * 72) / 25.4;
     this.jpegQuality = mobile ? 0.84 : 0.89;
+    this.showPageNumbers = options?.showPageNumbers !== false;
   }
 
   private async ensurePage(): Promise<void> {
@@ -392,12 +411,14 @@ class StreamingWordCanvasPdfWriter {
   async flushPage(): Promise<void> {
     if (!this.canvas || !this.ctx) return;
     this.pageCount++;
-    this.ctx.save();
-    this.ctx.font = `400 ${Math.max(11, Math.round(this.pxPerMm * 2.8))}px ${this.fontFamily}`;
-    this.ctx.fillStyle = '#94a3b8';
-    this.ctx.textAlign = 'center';
-    this.ctx.fillText(`Smart PDF Studio  |  Page ${this.pageCount}`, this.W / 2, this.H - Math.max(16, Math.round(this.M * 0.42)));
-    this.ctx.restore();
+    if (this.showPageNumbers) {
+      this.ctx.save();
+      this.ctx.font = `400 ${Math.max(11, Math.round(this.pxPerMm * 2.8))}px ${this.fontFamily}`;
+      this.ctx.fillStyle = '#94a3b8';
+      this.ctx.textAlign = 'center';
+      this.ctx.fillText(`Smart PDF Studio  |  Page ${this.pageCount}`, this.W / 2, this.H - Math.max(16, Math.round(this.M * 0.42)));
+      this.ctx.restore();
+    }
 
     const jpgBlob = await new Promise<Blob>((resolve, reject) => {
       this.canvas!.toBlob(
@@ -704,10 +725,11 @@ interface WordPdfWriterLike {
  * - Flushes every completed page straight to OPFS disk storage (~12 MB peak RAM even on 6 GB docs!)
  */
 class StreamingNativeVectorWordPdfWriter implements WordPdfWriterLike {
-  private readonly pageW = 595.28;
-  private readonly pageH = 841.89;
+  private readonly pageW: number;
+  private readonly pageH: number;
   private readonly marginPt: number;
   private readonly baseFontPt: number;
+  private readonly showPageNumbers: boolean;
 
   private diskWriter: OpfsDiskStreamWriter;
   private headerWritten = false;
@@ -726,9 +748,26 @@ class StreamingNativeVectorWordPdfWriter implements WordPdfWriterLike {
   private pageCounter = 0;
   private imgCounter = 0;
 
-  constructor(options?: { fontSize?: number; margin?: 'compact' | 'normal' | 'wide'; expectedBytes?: number }) {
+  constructor(options?: {
+    fontSize?: number;
+    margin?: 'compact' | 'normal' | 'wide';
+    paperSize?: 'a4' | 'letter' | 'legal' | 'a3';
+    orientation?: 'portrait' | 'landscape';
+    showPageNumbers?: boolean;
+    expectedBytes?: number;
+  }) {
+    const ptDims: Record<string, [number, number]> = {
+      a4: [595.28, 841.89],
+      letter: [612, 792],
+      legal: [612, 1008],
+      a3: [841.89, 1190.55],
+    };
+    const [bw, bh] = ptDims[options?.paperSize || 'a4'] || [595.28, 841.89];
+    this.pageW = options?.orientation === 'landscape' ? bh : bw;
+    this.pageH = options?.orientation === 'landscape' ? bw : bh;
     this.baseFontPt = Math.max(9, Math.min(18, options?.fontSize || 11));
     this.marginPt = options?.margin === 'compact' ? 36 : options?.margin === 'wide' ? 68 : 50;
+    this.showPageNumbers = options?.showPageNumbers !== false;
     this.curY = this.pageH - this.marginPt;
     this.diskWriter = new OpfsDiskStreamWriter({
       expectedBytes: options?.expectedBytes || 0,
@@ -832,11 +871,13 @@ class StreamingNativeVectorWordPdfWriter implements WordPdfWriterLike {
     this.pageCounter++;
 
     // Crisp vector page footer
-    const footerLabel = `Page ${this.pageCounter}`;
-    const footerW = this.estimateTextWidthPt(footerLabel, 8.5, false);
-    this.curOps.push(
-      `0.45 0.52 0.62 rg BT /F1 8.5 Tf 1 0 0 1 ${(this.pageW - this.marginPt - footerW).toFixed(2)} ${(this.marginPt * 0.45).toFixed(2)} Tm (${escapePdfLiteralText(footerLabel)}) Tj ET\n`
-    );
+    if (this.showPageNumbers) {
+      const footerLabel = `Page ${this.pageCounter}`;
+      const footerW = this.estimateTextWidthPt(footerLabel, 8.5, false);
+      this.curOps.push(
+        `0.45 0.52 0.62 rg BT /F1 8.5 Tf 1 0 0 1 ${(this.pageW - this.marginPt - footerW).toFixed(2)} ${(this.marginPt * 0.45).toFixed(2)} Tm (${escapePdfLiteralText(footerLabel)}) Tj ET\n`
+      );
+    }
 
     const contentBytes = ASCII_ENC.encode(this.curOps.join(''));
     const contentId = this.allocObj();
@@ -1150,6 +1191,9 @@ export async function wordToPdfDiskSlicedEngine(
   options?: {
     fontSize?: number;
     margin?: 'compact' | 'normal' | 'wide';
+    paperSize?: 'a4' | 'letter' | 'legal' | 'a3';
+    orientation?: 'portrait' | 'landscape';
+    showPageNumbers?: boolean;
     onProgress?: (pct: number, msg: string) => void;
   }
 ): Promise<Blob> {
@@ -1157,6 +1201,18 @@ export async function wordToPdfDiskSlicedEngine(
   const docTitle = file.name.replace(/\.[^/.]+$/, '');
   const lower = file.name.toLowerCase();
   const fileMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
+
+  let cancelled = false;
+  const checkCancelled = () => {
+    if (cancelled) throw new Error(PROCESSING_CANCELLED_TOKEN);
+  };
+  let writer: WordPdfWriterLike | null = null;
+  const unregisterCancel = registerCancelableTask(() => {
+    cancelled = true;
+    if (writer) {
+      void writer.abort().catch(() => {});
+    }
+  });
 
   // Smart Writer Selection:
   // Use ultra-fast Native Vector PDF Writer (5-10x faster, selectable text, direct raw JPEG pass-through)
@@ -1166,21 +1222,40 @@ export async function wordToPdfDiskSlicedEngine(
       ? new StreamingNativeVectorWordPdfWriter({
           fontSize: options?.fontSize,
           margin: options?.margin,
+          paperSize: options?.paperSize,
+          orientation: options?.orientation,
+          showPageNumbers: options?.showPageNumbers,
           expectedBytes: file.size,
         })
       : new StreamingWordCanvasPdfWriter({
           fontSize: options?.fontSize,
           margin: options?.margin,
+          paperSize: options?.paperSize,
+          orientation: options?.orientation,
+          showPageNumbers: options?.showPageNumbers,
           expectedBytes: file.size,
         });
 
-  let writer: WordPdfWriterLike | null = null;
-
   try {
+    checkCancelled();
     // A. Giant .txt or .rtf files -> stream in 2 MB disk slices
     if (lower.endsWith('.txt') || lower.endsWith('.rtf')) {
-      const sampleText = await file.slice(0, Math.min(file.size, 131072)).text();
-      const useVector = isWinAnsiSafeString(docTitle) && isWinAnsiSafeString(sampleText);
+      // Sample across start, middle, and near-end to detect Hindi/CJK/Unicode anywhere in the file!
+      const samplePositions = [
+        0,
+        Math.floor(file.size * 0.25),
+        Math.floor(file.size * 0.5),
+        Math.max(0, file.size - 131072),
+      ];
+      let hasUnicodeAnywhere = !isWinAnsiSafeString(docTitle);
+      for (const pos of samplePositions) {
+        if (hasUnicodeAnywhere) break;
+        const sliceTxt = await file.slice(pos, Math.min(file.size, pos + 65536)).text();
+        if (!isWinAnsiSafeString(sliceTxt) || (lower.endsWith('.rtf') && /\\u-?\d+/.test(sliceTxt))) {
+          hasUnicodeAnywhere = true;
+        }
+      }
+      const useVector = !hasUnicodeAnywhere;
       writer = createWriter(useVector);
       onProgress?.(
         15,
@@ -1192,16 +1267,86 @@ export async function wordToPdfDiskSlicedEngine(
       const SLICE = 2 * 1024 * 1024;
       const maxRead = Math.min(file.size, 80 * 1024 * 1024); // guard against multi-GB raw log dumps making 500,000 pages
       let carry = '';
-      for (let off = 0; off < maxRead; off += SLICE) {
-        const chunkText = await file.slice(off, Math.min(maxRead, off + SLICE)).text();
-        let cleaned = carry + chunkText;
-        if (lower.endsWith('.rtf')) {
-          cleaned = cleaned
-            .replace(/\\par[d]?/g, '\n')
-            .replace(/\\'([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-            .replace(/\\[a-zA-Z]+-?\d*\s?/g, '')
-            .replace(/[{}]/g, '');
+      const isActualRtf = lower.endsWith('.rtf') && (await file.slice(0, 64).text()).trimStart().startsWith('{\\rtf');
+      const rtfSkipSet = new Set([
+        'fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object', 'header', 'footer',
+        'headerl', 'headerr', 'headerf', 'footerl', 'footerr', 'footerf', 'footnote',
+        'latentstyles', 'themedata', 'colorschememapping', 'datastore', 'xmlnstbl', 'fldinst',
+        'listtable', 'listoverridetable', 'rsidtbl', 'mmathPr', 'generator',
+      ]);
+      const rtfStack: Array<{ uc: number; skip: boolean }> = [];
+      let rtfState = { uc: 1, skip: false };
+      let rtfSkipChars = 0;
+
+      const decodeRtfChunkStateful = (chunk: string): string => {
+        let out = '';
+        for (let i = 0; i < chunk.length; i++) {
+          const ch = chunk[i];
+          if (ch === '{') {
+            rtfStack.push({ ...rtfState });
+          } else if (ch === '}') {
+            rtfState = rtfStack.pop() || { uc: 1, skip: false };
+            rtfSkipChars = 0;
+          } else if (ch === '\\') {
+            i++;
+            if (i >= chunk.length) break;
+            const next = chunk[i];
+            if (next === '*' && !rtfState.skip) {
+              rtfState.skip = true;
+              continue;
+            }
+            if (next === '\\' || next === '{' || next === '}') {
+              if (!rtfState.skip) out += next;
+              continue;
+            }
+            if (next === '~') {
+              if (!rtfState.skip) out += ' ';
+              continue;
+            }
+            if (next === "'" && i + 2 < chunk.length) {
+              const hex = chunk.slice(i + 1, i + 3);
+              if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+                i += 2;
+                if (!rtfState.skip) {
+                  if (rtfSkipChars > 0) rtfSkipChars--;
+                  else out += String.fromCharCode(parseInt(hex, 16));
+                }
+              }
+              continue;
+            }
+            const m = chunk.slice(i, i + 32).match(/^([a-zA-Z]+)(-?\d+)? ?/);
+            if (m) {
+              const word = m[1];
+              const param = m[2] !== undefined ? parseInt(m[2], 10) : undefined;
+              i += m[0].length - 1;
+              if (rtfSkipSet.has(word)) {
+                rtfState.skip = true;
+                continue;
+              }
+              if (rtfState.skip) continue;
+              if (word === 'uc' && param !== undefined) rtfState.uc = Math.max(0, param);
+              else if (word === 'u' && param !== undefined) {
+                const code = param < 0 ? 65536 + param : param;
+                out += String.fromCharCode(code);
+                rtfSkipChars = rtfState.uc;
+              } else if (word === 'par' || word === 'line' || word === 'row') out += '\n';
+              else if (word === 'tab') out += '    ';
+              else if (word === 'cell') out += '  |  ';
+            }
+          } else if (ch !== '\r' && ch !== '\n') {
+            if (!rtfState.skip) {
+              if (rtfSkipChars > 0) rtfSkipChars--;
+              else out += ch;
+            }
+          }
         }
+        return out;
+      };
+
+      for (let off = 0; off < maxRead; off += SLICE) {
+        checkCancelled();
+        const chunkText = await file.slice(off, Math.min(maxRead, off + SLICE)).text();
+        const cleaned = carry + (isActualRtf ? decodeRtfChunkStateful(chunkText) : chunkText);
         const lines = cleaned.split(/\r?\n/);
         carry = off + SLICE < maxRead ? lines.pop() || '' : '';
         for (const ln of lines) {
@@ -1228,6 +1373,7 @@ export async function wordToPdfDiskSlicedEngine(
     }
 
     if (zip && zip.entries.has('word/document.xml')) {
+      checkCancelled();
       const relMap: Record<string, string> = {};
       const relsXml = await zip.readEntryText('word/_rels/document.xml.rels', 10 * 1024 * 1024);
       if (relsXml) {
@@ -1250,7 +1396,8 @@ export async function wordToPdfDiskSlicedEngine(
       // else fall back to lightweight streaming regex paragraph scanner so DOM heap never explodes!
       if (docEntry.uncompressedSize <= 24 * 1024 * 1024) {
         const xmlString = (await zip.readEntryText('word/document.xml', 25 * 1024 * 1024)) || '';
-        const useVector = isWinAnsiSafeString(docTitle) && isWinAnsiSafeString(xmlString.slice(0, 262144));
+        // Scan ENTIRE xmlString (takes < 5 ms even for 10 MB!) so Hindi/CJK/emoji late in the doc is never lost!
+        const useVector = isWinAnsiSafeString(docTitle) && isWinAnsiSafeString(xmlString);
         const activeWriter = createWriter(useVector);
         writer = activeWriter;
         onProgress?.(
@@ -1386,6 +1533,7 @@ export async function wordToPdfDiskSlicedEngine(
         for (let i = 0; i < topChildren.length; i++) {
           await processNode(topChildren[i]);
           if (i % 32 === 0 || i === topChildren.length - 1) {
+            checkCancelled();
             const pct = Math.min(95, 25 + Math.round(((i + 1) / Math.max(1, topChildren.length)) * 70));
             onProgress?.(pct, `Streaming Word elements to PDF (${i + 1}/${topChildren.length})...`);
             await yieldIfNeeded();
@@ -1395,7 +1543,8 @@ export async function wordToPdfDiskSlicedEngine(
         // Streaming scanner for gigantic >24 MB word/document.xml
         const xmlBlob = await zip.readEntryBlob('word/document.xml', 'text/xml');
         const headXml = xmlBlob ? await xmlBlob.slice(0, Math.min(xmlBlob.size, 131072)).text() : '';
-        const useVector = isWinAnsiSafeString(docTitle) && isWinAnsiSafeString(headXml);
+        const midXml = xmlBlob && xmlBlob.size > 262144 ? await xmlBlob.slice(Math.floor(xmlBlob.size / 2), Math.floor(xmlBlob.size / 2) + 65536).text() : '';
+        const useVector = isWinAnsiSafeString(docTitle) && isWinAnsiSafeString(headXml) && isWinAnsiSafeString(midXml);
         writer = createWriter(useVector);
         if (xmlBlob) {
           await writer.drawTitle(docTitle);
@@ -1403,6 +1552,7 @@ export async function wordToPdfDiskSlicedEngine(
           let carry = '';
           const total = Math.min(xmlBlob.size, 150 * 1024 * 1024);
           for (let off = 0; off < total; off += CHUNK) {
+            checkCancelled();
             const part = carry + (await xmlBlob.slice(off, Math.min(total, off + CHUNK)).text());
             const lastClose = part.lastIndexOf('</w:p>');
             const processable = lastClose >= 0 ? part.slice(0, lastClose + 6) : part;
@@ -1469,6 +1619,7 @@ export async function wordToPdfDiskSlicedEngine(
     await writer?.abort();
     throw err;
   } finally {
+    unregisterCancel();
     writer?.dispose();
   }
 }

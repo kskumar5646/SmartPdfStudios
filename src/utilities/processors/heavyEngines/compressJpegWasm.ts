@@ -323,7 +323,7 @@ export async function encodeRgbaWithMozJpegWasm(
   if (!mod) return null;
 
   const normalizedQ = params.quality <= 1.01 ? Math.round(params.quality * 100) : Math.round(params.quality);
-  const clampedQ = Math.max(18, Math.min(95, normalizedQ));
+  const clampedQ = Math.max(10, Math.min(95, normalizedQ));
   const useGray = Boolean(params.grayscale) || isRgbaEffectivelyGrayscale(rgba, width, height);
 
   // MozJpegColorSpace: GRAYSCALE = 1, RGB = 2, YCbCr = 3

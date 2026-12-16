@@ -7,10 +7,14 @@ import { ToolHowToGuideCard } from './workspace/ToolHowToGuideCard';
 import {
   createChainedFileFromBlob,
   createTrackedBlobUrl,
+  parsePageRangeList,
   protectBlobOpfsSegments,
   revokeTrackedBlobUrl,
   saveBlobReliably,
 } from '../utilities/processors/shared';
+import { isProcessingCancelledError } from '../utilities/qpdfWasmEngine';
+import { terminateAllIsolatedHeavyWorkers } from '../utilities/processors/heavyEngines/workerRegistry';
+import { isLowMemoryMobileDevice } from '../utilities/processors/heavyEngines/heavyStreamUtils';
 import { isToolCompatibleWithOutput } from '../tools/toolSearchHelper';
 import {
   ExamPrepperItem,
@@ -21,6 +25,7 @@ import {
   ClutterStripResult,
   scanPdfForClutterAndBlanks,
   renderClutterPreviewPage,
+  clearClutterPreviewCache,
   autoDetectRepeatedClutterZones,
   stripPdfClutterAndBlanks,
   ReadingAnalysisResult,
@@ -66,6 +71,8 @@ import {
   Wand2,
   ArrowUpDown,
   Search,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 
 export const SMART_TOOL_IDS = new Set([
@@ -245,7 +252,14 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   const [clutterRemovePages, setClutterRemovePages] = useState<number[]>([]);
   const [clutterPreviewPage, setClutterPreviewPage] = useState<number>(1);
   const [clutterPreviewUrl, setClutterPreviewUrl] = useState<string>('');
+  const [clutterOutputFilename, setClutterOutputFilename] = useState<string>('');
   const [clutterResult, setClutterResult] = useState<ClutterStripResult | null>(null);
+
+  useEffect(() => {
+    return () => {
+      void clearClutterPreviewCache();
+    };
+  }, []);
 
   // ==========================================================================
   // Tool 3: Reading Time, Density & Key-Line Highlighter
@@ -274,6 +288,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   const [bookletPageRange, setBookletPageRange] = useState<string>('');
   const [bookletRtlBinding, setBookletRtlBinding] = useState<boolean>(false);
   const [bookletStampNumbers, setBookletStampNumbers] = useState<boolean>(true);
+  const [bookletCustomFileName, setBookletCustomFileName] = useState<string>('');
   const [bookletOutput, setBookletOutput] = useState<{
     blob: Blob;
     fileName: string;
@@ -295,6 +310,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   const [privacyRasterize, setPrivacyRasterize] = useState(false);
   const [privacyCustomTitle, setPrivacyCustomTitle] = useState('');
   const [privacyCustomAuthor, setPrivacyCustomAuthor] = useState('');
+  const [privacyOutputFilename, setPrivacyOutputFilename] = useState('');
   const [privacyResult, setPrivacyResult] = useState<PrivacySanitizeResult | null>(null);
 
   // ==========================================================================
@@ -311,6 +327,34 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   const [selectedDiffPage, setSelectedDiffPage] = useState<number>(1);
   const [diffViewMode, setDiffViewMode] = useState<'triple' | 'slider' | 'highlight-only'>('triple');
   const [diffSliderPos, setDiffSliderPos] = useState<number>(50);
+  const diffContainerRef = useRef<HTMLDivElement | null>(null);
+  const diffDraggingRef = useRef<boolean>(false);
+
+  const updateDiffSliderFromClientX = (clientX: number) => {
+    const el = diffContainerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setDiffSliderPos(Math.max(4, Math.min(96, Math.round(pct))));
+  };
+
+  const handleDiffSliderKeyDown = (e: React.KeyboardEvent) => {
+    const step = e.shiftKey ? 10 : 3;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setDiffSliderPos((p) => Math.max(4, p - step));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setDiffSliderPos((p) => Math.min(96, p + step));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setDiffSliderPos(4);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setDiffSliderPos(96);
+    }
+  };
 
   // Protect any OPFS-backed chained files currently held in SmartToolsWorkspace state
   useEffect(() => {
@@ -424,16 +468,32 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   const handleAddExamFiles = (fileList: FileList | File[]) => {
     setErrorMsg(null);
     setExamResult(null);
-    const incoming = Array.from(fileList).filter((f) => {
+    const isMob = isLowMemoryMobileDevice();
+    const maxPerFileMb = isMob ? 60 : 160;
+    const rawArr = Array.from(fileList);
+    if (rawArr.some((f) => f.size === 0)) {
+      setErrorMsg(isHi ? 'खाली (0 bytes) फ़ाइल को छोड़ा गया है। कृपया मान्य फ़ाइल चुनें।' : 'Empty (0 bytes) file skipped. Please select a valid file.');
+    }
+    const incoming = rawArr.filter((f) => {
+      if (f.size === 0) return false;
       const n = f.name.toLowerCase();
       return (
         f.type === 'application/pdf' ||
         f.type.startsWith('image/') ||
-        /\.(pdf|jpg|jpeg|png|webp)$/.test(n)
+        /\.(pdf|jpg|jpeg|png|webp|heic|heif)$/.test(n)
       );
     });
     if (incoming.length === 0) {
-      setErrorMsg(isHi ? 'कृपया केवल PDF, JPG, PNG या WebP फ़ाइलें चुनें।' : 'Please upload PDF, JPG, PNG, or WebP files.');
+      setErrorMsg(isHi ? 'कृपया केवल मान्य PDF, JPG, PNG या WebP फ़ाइलें चुनें।' : 'Please upload valid non-empty PDF, JPG, PNG, or WebP files.');
+      return;
+    }
+    const oversized = incoming.find((f) => f.size > maxPerFileMb * 1024 * 1024);
+    if (oversized) {
+      setErrorMsg(
+        isHi
+          ? `"${oversized.name}" (${formatBytes(oversized.size)}) इस डिवाइस की सुरक्षित सीमा (${maxPerFileMb} MB) से बड़ी है।`
+          : `"${oversized.name}" (${formatBytes(oversized.size)}) exceeds the safe limit (${maxPerFileMb} MB) on this device.`
+      );
       return;
     }
     setExamItems((prev) => {
@@ -503,7 +563,11 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       );
       setExamResult(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to prepare exam documents.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'प्रोसेस रद्द किया गया' : 'Processing cancelled');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to prepare exam documents.');
+      }
     } finally {
       setBusy(false);
     }
@@ -533,6 +597,14 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   // Handlers: Tool 2 (Clutter Stripper)
   // --------------------------------------------------------------------------
   const handleSelectClutterFile = async (file: File, thresholdOverride?: number) => {
+    if (!file || file.size === 0) {
+      setErrorMsg(isHi ? 'यह PDF फ़ाइल खाली (0 bytes) है।' : 'This PDF file is empty (0 bytes).');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setErrorMsg(isHi ? 'कृपया एक मान्य PDF फ़ाइल चुनें।' : 'Please select a valid PDF file.');
+      return;
+    }
     setErrorMsg(null);
     setClutterResult(null);
     setClutterAutoDetectNote('');
@@ -550,7 +622,11 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       setClutterPreviewPage(1);
       setClutterPreviewUrl(scan.previewDataUrl);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to scan PDF.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'स्कैन रद्द किया गया' : 'Scan cancelled');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to scan PDF.');
+      }
     } finally {
       setBusy(false);
     }
@@ -575,7 +651,9 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
             : 'No repeated text header found — applied safe 7% top/bottom preset'
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Auto-detect failed.');
+      if (!isProcessingCancelledError(err)) {
+        setErrorMsg(err instanceof Error ? err.message : 'Auto-detect failed.');
+      }
     } finally {
       setBusy(false);
     }
@@ -612,11 +690,16 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
         {
           scope: clutterZoneScope,
           customRange: clutterCustomRange,
+          outputFilename: clutterOutputFilename,
         }
       );
       setClutterResult(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to clean PDF.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'प्रोसेस रद्द किया गया' : 'Processing cancelled');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to clean PDF.');
+      }
     } finally {
       setBusy(false);
     }
@@ -642,6 +725,23 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   // Handlers: Tool 3 (Reading Time & Density Analyzer)
   // --------------------------------------------------------------------------
   const handleSelectReadingFile = async (file: File, wpmOverride?: number, rangeOverride?: string) => {
+    if (!file || file.size === 0) {
+      setErrorMsg(isHi ? 'यह PDF फ़ाइल खाली (0 bytes) है।' : 'This PDF file is empty (0 bytes).');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setErrorMsg(isHi ? 'कृपया एक मान्य PDF फ़ाइल चुनें।' : 'Please select a valid PDF file.');
+      return;
+    }
+    const maxReadMb = isLowMemoryMobileDevice() ? 150 : 400;
+    if (file.size > maxReadMb * 1024 * 1024) {
+      setErrorMsg(
+        isHi
+          ? `यह PDF ${formatBytes(file.size)} की है। इस डिवाइस पर स्मूद विश्लेषण के लिए अधिकतम ${maxReadMb} MB तक की PDF चुनें।`
+          : `This PDF is ${formatBytes(file.size)}. For smooth analysis on this device, please choose a PDF up to ${maxReadMb} MB.`
+      );
+      return;
+    }
     setErrorMsg(null);
     setReadingFile(file);
     setBusy(true);
@@ -660,7 +760,11 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       );
       setReadingResult(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to analyze PDF.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'विश्लेषण रद्द किया गया' : 'Analysis cancelled');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to analyze PDF.');
+      }
     } finally {
       setBusy(false);
     }
@@ -774,16 +878,49 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   const handleSelectBookletFile = async (file: File) => {
     setErrorMsg(null);
     setBookletOutput(null);
+    if (!file || file.size === 0) {
+      setErrorMsg(isHi ? 'यह PDF फ़ाइल खाली (0 KB) है। कृपया सही PDF चुनें।' : 'Selected PDF file is empty (0 bytes). Please choose a valid PDF.');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setErrorMsg(isHi ? 'कृपया बुकलेट/डुप्लेक्स सिमुलेशन के लिए केवल मान्य PDF फ़ाइल चुनें।' : 'Please select a valid PDF file for Booklet / Duplex simulation.');
+      return;
+    }
     setBookletFile(file);
     setBusy(true);
+    setProgress(25);
     setStageMsg(isHi ? 'पेज संख्या जाँची जा रही है...' : 'Inspecting page count...');
     try {
-      const { getPdfLib } = await import('../utilities/processors/shared');
-      const { PDFDocument } = await getPdfLib();
-      const doc = await PDFDocument.load(new Uint8Array(await file.arrayBuffer()), {
-        ignoreEncryption: true,
-      });
-      setBookletPageCount(doc.getPageCount());
+      let count = 0;
+      try {
+        const { countPdfPagesUltraFast } = await import(
+          '../utilities/processors/heavyEngines/ultraScaleSplitEngine'
+        );
+        const fastCount = await countPdfPagesUltraFast(file);
+        if (fastCount > 0) count = fastCount;
+      } catch {
+        // fallback below
+      }
+      if (count <= 0 && file.size > 20 * 1024 * 1024) {
+        try {
+          const { countPdfPagesDiskSliced } = await import(
+            '../utilities/processors/heavyEngines/diskSlicePdfSplitter'
+          );
+          const sliced = await countPdfPagesDiskSliced(file);
+          if (sliced > 0) count = sliced;
+        } catch {
+          // fallback below
+        }
+      }
+      if (count <= 0) {
+        const { getPdfLib } = await import('../utilities/processors/shared');
+        const { PDFDocument } = await getPdfLib();
+        const doc = await PDFDocument.load(new Uint8Array(await file.arrayBuffer()), {
+          ignoreEncryption: true,
+        });
+        count = doc.getPageCount();
+      }
+      setBookletPageCount(count);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to read PDF.');
     } finally {
@@ -793,8 +930,23 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
 
   const liveSheetPlan = useMemo(() => {
     if (bookletPageCount <= 0) return [];
-    return computePrintSheetPlan(bookletPageCount, bookletMode, bookletRtlBinding);
-  }, [bookletPageCount, bookletMode, bookletRtlBinding]);
+    const trimmed = bookletPageRange.trim();
+    const selectedNums =
+      trimmed && trimmed.toLowerCase() !== 'all'
+        ? parsePageRangeList(trimmed, bookletPageCount)
+        : null;
+    const effectiveCount = selectedNums ? selectedNums.length : bookletPageCount;
+    if (effectiveCount <= 0) return [];
+    const rawPlan = computePrintSheetPlan(effectiveCount, bookletMode, bookletRtlBinding);
+    if (!selectedNums) return rawPlan;
+    const mapSlot = (slot: number | null) =>
+      slot && slot >= 1 && slot <= selectedNums.length ? selectedNums[slot - 1] : null;
+    return rawPlan.map((sh) => ({
+      ...sh,
+      frontPages: sh.frontPages.map(mapSlot),
+      backPages: sh.backPages.map(mapSlot),
+    }));
+  }, [bookletPageCount, bookletMode, bookletRtlBinding, bookletPageRange]);
 
   const runBookletGenerator = async () => {
     if (!bookletFile) return;
@@ -816,6 +968,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
           pageRange: bookletPageRange,
           rtlBinding: bookletRtlBinding,
           stampSheetNumbers: bookletStampNumbers,
+          customFileName: bookletCustomFileName,
         },
         (p, m) => {
           setProgress(p);
@@ -824,7 +977,11 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       );
       setBookletOutput(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to build print layout.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'प्रोसेसिंग रद्द कर दी गई।' : 'Processing cancelled.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to build print layout.');
+      }
     } finally {
       setBusy(false);
     }
@@ -834,8 +991,17 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   // Handlers: Tool 5 (Zero-Trace Privacy Sanitizer)
   // --------------------------------------------------------------------------
   const handleSelectPrivacyFile = async (file: File) => {
+    if (!file || file.size === 0) {
+      setErrorMsg(isHi ? 'यह PDF फ़ाइल खाली (0 bytes) है।' : 'This PDF file is empty (0 bytes).');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setErrorMsg(isHi ? 'कृपया एक मान्य PDF फ़ाइल चुनें।' : 'Please select a valid PDF file.');
+      return;
+    }
     setErrorMsg(null);
     setPrivacyResult(null);
+    setPrivacyOutputFilename('');
     setPrivacyFile(file);
     setBusy(true);
     setStageMsg(isHi ? 'मेटाडेटा और छिपे डेटा की जाँच हो रही है...' : 'Inspecting metadata & hidden fields...');
@@ -843,7 +1009,11 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       const info = await inspectPdfPrivacy(file);
       setPrivacyInspection(info);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to inspect PDF metadata.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'जाँच रद्द की गई' : 'Inspection cancelled');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to inspect PDF metadata.');
+      }
     } finally {
       setBusy(false);
     }
@@ -866,6 +1036,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
           rasterizeZeroTrace: privacyRasterize,
           customTitle: privacyCustomTitle,
           customAuthor: privacyCustomAuthor,
+          outputFilename: privacyOutputFilename,
         },
         (p, m) => {
           setProgress(p);
@@ -874,7 +1045,11 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       );
       setPrivacyResult(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to sanitize PDF.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'क्लीनअप रद्द किया गया' : 'Sanitization cancelled');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to sanitize PDF.');
+      }
     } finally {
       setBusy(false);
     }
@@ -926,6 +1101,30 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
   // --------------------------------------------------------------------------
   // Handlers: Tool 6 (Spot the Difference Comparator)
   // --------------------------------------------------------------------------
+  const handleSelectDiffFile = (slot: 'A' | 'B', file: File) => {
+    if (!file || file.size === 0) {
+      setErrorMsg(isHi ? 'यह PDF फ़ाइल खाली (0 bytes) है।' : 'Selected PDF file is empty (0 bytes).');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setErrorMsg(isHi ? 'कृपया तुलना के लिए केवल मान्य PDF फ़ाइल चुनें।' : 'Please select a valid PDF file for comparison.');
+      return;
+    }
+    const maxDiffMb = isLowMemoryMobileDevice() ? 75 : 200;
+    if (file.size > maxDiffMb * 1024 * 1024) {
+      setErrorMsg(
+        isHi
+          ? `यह PDF ${formatBytes(file.size)} की है। इस डिवाइस पर स्मूद तुलना के लिए अधिकतम ${maxDiffMb} MB तक की PDF चुनें।`
+          : `This PDF is ${formatBytes(file.size)}. For smooth visual diff on this device, please select a PDF up to ${maxDiffMb} MB.`
+      );
+      return;
+    }
+    setErrorMsg(null);
+    setDiffResult(null);
+    if (slot === 'A') setDiffFileA(file);
+    else setDiffFileB(file);
+  };
+
   const runSpotDiff = async () => {
     if (!diffFileA || !diffFileB) return;
     setBusy(true);
@@ -951,7 +1150,11 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       const firstChanged = res.pages.find((p) => p.hasChange);
       setSelectedDiffPage(firstChanged ? firstChanged.pageNumber : res.pages[0]?.pageNumber || 1);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Comparison failed.');
+      if (isProcessingCancelledError(err)) {
+        setStageMsg(isHi ? 'तुलना रद्द की गई' : 'Comparison cancelled');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Comparison failed.');
+      }
     } finally {
       setBusy(false);
     }
@@ -987,7 +1190,9 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
       const { blob, fileName } = await exportVisualDiffReportPdf(diffResult);
       downloadBlob(blob, fileName);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not export visual diff report.');
+      if (!isProcessingCancelledError(err)) {
+        setErrorMsg(err instanceof Error ? err.message : 'Could not export visual diff report.');
+      }
     }
   };
 
@@ -1128,6 +1333,8 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
             fileCount={activeSmartFiles.length}
             totalBytes={activeSmartFiles.reduce((sum, f) => sum + (f?.size || 0), 0)}
             currentLang={currentLang}
+            onCancel={busy ? () => { terminateAllIsolatedHeavyWorkers(); } : undefined}
+            cancelLabel={isHi ? 'रद्द करें' : 'Cancel'}
             className="mb-6"
           />
         );
@@ -1572,10 +1779,18 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
         <div className="space-y-6">
           <div className="bg-white dark:bg-[#07152b] border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 sm:p-6">
             {!clutterFile ? (
-              <label className="dropzone-staging p-10 text-center block cursor-pointer">
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleSelectClutterFile(f);
+                }}
+                className="dropzone-staging p-10 text-center block cursor-pointer"
+              >
                 <Upload className="w-9 h-9 mx-auto text-[#2463c5] dark:text-cyan-400 mb-3" />
                 <p className="text-sm sm:text-base font-bold text-[#172b4d] dark:text-white">
-                  {isHi ? 'PDF अपलोड करें (हेडर, फ़ुटर और खाली पन्ने हटाने के लिए)' : 'Upload PDF to Strip Headers, Footers & Blank Pages'}
+                  {isHi ? 'PDF अपलोड या ड्रैग-ड्रॉप करें (हेडर, फ़ुटर और खाली पन्ने हटाने के लिए)' : 'Upload or Drag & Drop PDF to Strip Headers, Footers & Blank Pages'}
                 </p>
                 <p className="text-xs text-[#64748b] dark:text-slate-400 mt-1">
                   {isHi ? 'अप्लाई करने से पहले लाइव प्रीव्यू देखें कि कौन-सा हिस्सा हटेगा' : 'Preview red removal zones and auto-detected blank pages before applying'}
@@ -1586,6 +1801,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files?.[0]) handleSelectClutterFile(e.target.files[0]);
+                    e.target.value = '';
                   }}
                 />
               </label>
@@ -1894,8 +2110,28 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                             })}
                         </div>
                       )}
+                      {clutterScan.scanTruncated && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-lg px-2.5 py-1.5">
+                          {isHi
+                            ? `तेज़ स्पीड के लिए पहले ${clutterScan.scannedPagesCount} पन्नों में खाली पन्ने स्कैन किए गए (ज़ोन क्लीनिंग सभी ${clutterScan.pageCount} पन्नों पर लागू होगी)।`
+                            : `Blank scan checked first ${clutterScan.scannedPagesCount} pages for speed (zone stripping still applies to all ${clutterScan.pageCount} pages).`}
+                        </p>
+                      )}
                     </div>
                   )}
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#172b4d] dark:text-slate-300 mb-1">
+                      {isHi ? 'आउटपुट फ़ाइल नाम (वैकल्पिक)' : 'Output Filename (Optional)'}
+                    </label>
+                    <input
+                      type="text"
+                      value={clutterOutputFilename}
+                      onChange={(e) => setClutterOutputFilename(e.target.value)}
+                      placeholder={isHi ? 'डिफ़ॉल्ट: <filename>-cleaned.pdf' : 'Defaults to <filename>-cleaned.pdf'}
+                      className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#172b4d] dark:text-white"
+                    />
+                  </div>
 
                   <button
                     type="button"
@@ -1970,10 +2206,18 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
         <div className="space-y-6">
           <div className="bg-white dark:bg-[#07152b] border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 sm:p-6">
             {!readingFile ? (
-              <label className="dropzone-staging p-10 text-center block cursor-pointer">
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleSelectReadingFile(f);
+                }}
+                className="dropzone-staging p-10 text-center block cursor-pointer"
+              >
                 <BookOpen className="w-9 h-9 mx-auto text-[#2463c5] dark:text-cyan-400 mb-3" />
                 <p className="text-sm sm:text-base font-bold text-[#172b4d] dark:text-white">
-                  {isHi ? 'लंबी PDF या नोट्स अपलोड करें' : 'Upload Long Report, Book, or Study Notes PDF'}
+                  {isHi ? 'लंबी PDF या नोट्स अपलोड करें या ड्रैग-ड्रॉप करें' : 'Upload or Drag & Drop Long Report, Book, or Study Notes PDF'}
                 </p>
                 <p className="text-xs text-[#64748b] dark:text-slate-400 mt-1">
                   {isHi ? 'रीडिंग टाइम, पेज-वाइज़ डेंसिटी मैप और मुख्य हेडिंग्स तुरंत देखें' : 'Instant word count, reading time estimate, page density map & heading index'}
@@ -1984,6 +2228,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files?.[0]) handleSelectReadingFile(e.target.files[0]);
+                    e.target.value = '';
                   }}
                 />
               </label>
@@ -2307,10 +2552,18 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
         <div className="space-y-6">
           <div className="bg-white dark:bg-[#07152b] border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
             {!bookletFile ? (
-              <label className="dropzone-staging p-10 text-center block cursor-pointer">
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const dropped = e.dataTransfer.files?.[0];
+                  if (dropped) void handleSelectBookletFile(dropped);
+                }}
+                className="dropzone-staging p-10 text-center block cursor-pointer"
+              >
                 <Printer className="w-9 h-9 mx-auto text-[#2463c5] dark:text-cyan-400 mb-3" />
                 <p className="text-sm sm:text-base font-bold text-[#172b4d] dark:text-white">
-                  {isHi ? 'प्रिंट या बुकलेट बनाने के लिए PDF अपलोड करें' : 'Upload PDF to Simulate Booklet / Duplex Layout'}
+                  {isHi ? 'प्रिंट या बुकलेट बनाने के लिए PDF अपलोड या ड्रॉप करें' : 'Drop or Upload PDF to Simulate Booklet / Duplex Layout'}
                 </p>
                 <p className="text-xs text-[#64748b] dark:text-slate-400 mt-1">
                   {isHi ? 'प्रिंट दबाने से पहले फ्रंट और बैक शीट का सही क्रम और गटर मार्जिन देखें' : 'Preview exact front/back sheet sequence and binding gutter before printing'}
@@ -2320,7 +2573,9 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                   accept=".pdf,application/pdf"
                   className="hidden"
                   onChange={(e) => {
-                    if (e.target.files?.[0]) handleSelectBookletFile(e.target.files[0]);
+                    const picked = e.target.files?.[0];
+                    e.target.value = '';
+                    if (picked) void handleSelectBookletFile(picked);
                   }}
                 />
               </label>
@@ -2561,6 +2816,19 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                   </div>
                 )}
 
+                <div>
+                  <label className="block text-xs font-bold text-[#172b4d] dark:text-slate-200 mb-1">
+                    {isHi ? 'कस्टम आउटपुट फ़ाइल नाम (वैकल्पिक)' : 'Custom Output Filename (Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={bookletCustomFileName}
+                    onChange={(e) => setBookletCustomFileName(e.target.value)}
+                    placeholder={isHi ? 'जैसे: my_booklet_print.pdf' : `Defaults to ${bookletFile.name.replace(/\.pdf$/i, '')}-${bookletMode}.pdf`}
+                    className="w-full max-w-md px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#091a33] border border-slate-300 dark:border-slate-700 text-xs"
+                  />
+                </div>
+
                 <button
                   type="button"
                   disabled={busy}
@@ -2635,10 +2903,18 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
         <div className="space-y-6">
           <div className="bg-white dark:bg-[#07152b] border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
             {!privacyFile ? (
-              <label className="dropzone-staging p-10 text-center block cursor-pointer">
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleSelectPrivacyFile(f);
+                }}
+                className="dropzone-staging p-10 text-center block cursor-pointer"
+              >
                 <Shield className="w-9 h-9 mx-auto text-[#2463c5] dark:text-cyan-400 mb-3" />
                 <p className="text-sm sm:text-base font-bold text-[#172b4d] dark:text-white">
-                  {isHi ? 'प्राइवेसी जाँच व क्लीनअप के लिए PDF अपलोड करें' : 'Upload PDF to Inspect & Scrub Hidden Metadata'}
+                  {isHi ? 'प्राइवेसी जाँच व क्लीनअप के लिए PDF अपलोड करें या ड्रॉप करें' : 'Upload or Drop PDF to Inspect & Scrub Hidden Metadata'}
                 </p>
                 <p className="text-xs text-[#64748b] dark:text-slate-400 mt-1">
                   {isHi ? 'Author, सॉफ्टवेयर नाम, कमेंट्स, हिडन फ़ॉर्म फ़ील्ड और XMP डेटा हटाएँ' : 'Remove Author, Creator, Producer, Dates, Comments, Annotations & Hidden XMP/JS'}
@@ -2649,6 +2925,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files?.[0]) handleSelectPrivacyFile(e.target.files[0]);
+                    e.target.value = '';
                   }}
                 />
               </label>
@@ -2668,6 +2945,7 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                       setPrivacyFile(null);
                       setPrivacyInspection(null);
                       setPrivacyResult(null);
+                      setPrivacyOutputFilename('');
                     }}
                     className="text-xs font-semibold text-[#2463c5] dark:text-cyan-400 hover:underline cursor-pointer"
                   >
@@ -2795,6 +3073,19 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                             />
                           </div>
                         </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#64748b] dark:text-slate-400 mb-1">
+                            {isHi ? 'आउटपुट फ़ाइल का नाम (वैकल्पिक)' : 'Output Filename (Optional)'}
+                          </label>
+                          <input
+                            type="text"
+                            value={privacyOutputFilename}
+                            onChange={(e) => setPrivacyOutputFilename(e.target.value)}
+                            placeholder={`${privacyFile.name.replace(/\.pdf$/i, '')}-sanitized.pdf`}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#07152b] border border-slate-300 dark:border-slate-700 text-xs"
+                          />
+                        </div>
                       </div>
 
                       <button
@@ -2880,13 +3171,21 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
         <div className="space-y-6">
           <div className="bg-white dark:bg-[#07152b] border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <label className="dropzone-staging p-6 text-center block cursor-pointer">
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleSelectDiffFile('A', f);
+                }}
+                className="dropzone-staging p-6 text-center block cursor-pointer"
+              >
                 <FileText className="w-7 h-7 mx-auto text-[#2463c5] dark:text-cyan-400 mb-2" />
                 <p className="text-xs font-bold uppercase tracking-wide text-[#64748b] dark:text-slate-400">
                   {isHi ? 'Version A (पुरानी PDF)' : 'Version A (Original / Old PDF)'}
                 </p>
                 <p className="text-sm font-bold text-[#172b4d] dark:text-white mt-1 truncate">
-                  {diffFileA ? diffFileA.name : isHi ? 'पहली PDF चुनें' : 'Select First PDF'}
+                  {diffFileA ? diffFileA.name : isHi ? 'पहली PDF चुनें या ड्रॉप करें' : 'Select or Drop First PDF'}
                 </p>
                 {diffFileA && (
                   <p className="text-[11px] font-mono text-[#64748b] mt-0.5">{formatBytes(diffFileA.size)}</p>
@@ -2897,20 +3196,28 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files?.[0]) {
-                      setDiffFileA(e.target.files[0]);
-                      setDiffResult(null);
+                      handleSelectDiffFile('A', e.target.files[0]);
                     }
+                    e.target.value = '';
                   }}
                 />
               </label>
 
-              <label className="dropzone-staging p-6 text-center block cursor-pointer">
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleSelectDiffFile('B', f);
+                }}
+                className="dropzone-staging p-6 text-center block cursor-pointer"
+              >
                 <FileText className="w-7 h-7 mx-auto text-emerald-600 dark:text-emerald-400 mb-2" />
                 <p className="text-xs font-bold uppercase tracking-wide text-[#64748b] dark:text-slate-400">
                   {isHi ? 'Version B (नई / बदली हुई PDF)' : 'Version B (Updated / New PDF)'}
                 </p>
                 <p className="text-sm font-bold text-[#172b4d] dark:text-white mt-1 truncate">
-                  {diffFileB ? diffFileB.name : isHi ? 'दूसरी PDF चुनें' : 'Select Second PDF'}
+                  {diffFileB ? diffFileB.name : isHi ? 'दूसरी PDF चुनें या ड्रॉप करें' : 'Select or Drop Second PDF'}
                 </p>
                 {diffFileB && (
                   <p className="text-[11px] font-mono text-[#64748b] mt-0.5">{formatBytes(diffFileB.size)}</p>
@@ -2921,9 +3228,9 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files?.[0]) {
-                      setDiffFileB(e.target.files[0]);
-                      setDiffResult(null);
+                      handleSelectDiffFile('B', e.target.files[0]);
                     }
+                    e.target.value = '';
                   }}
                 />
               </label>
@@ -3205,11 +3512,49 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                             className="w-full accent-[#2463c5]"
                           />
                           {activeDiffPageObj.oldPreviewUrl && activeDiffPageObj.newPreviewUrl ? (
-                            <div className="relative mx-auto max-w-2xl overflow-hidden rounded-lg border border-slate-300 dark:border-slate-700 bg-white">
+                            <div
+                              ref={diffContainerRef}
+                              onPointerDown={(e) => {
+                                diffDraggingRef.current = true;
+                                try {
+                                  e.currentTarget.setPointerCapture(e.pointerId);
+                                } catch {
+                                  // ignore if pointer capture unavailable
+                                }
+                                updateDiffSliderFromClientX(e.clientX);
+                              }}
+                              onPointerMove={(e) => {
+                                if (diffDraggingRef.current) {
+                                  updateDiffSliderFromClientX(e.clientX);
+                                }
+                              }}
+                              onPointerUp={() => {
+                                diffDraggingRef.current = false;
+                              }}
+                              onPointerCancel={() => {
+                                diffDraggingRef.current = false;
+                              }}
+                              onTouchStart={(e) => {
+                                if (e.touches.length > 0) {
+                                  diffDraggingRef.current = true;
+                                  updateDiffSliderFromClientX(e.touches[0].clientX);
+                                }
+                              }}
+                              onTouchMove={(e) => {
+                                if (diffDraggingRef.current && e.touches.length > 0) {
+                                  updateDiffSliderFromClientX(e.touches[0].clientX);
+                                }
+                              }}
+                              onTouchEnd={() => {
+                                diffDraggingRef.current = false;
+                              }}
+                              className="relative mx-auto max-w-2xl overflow-hidden rounded-lg border border-slate-300 dark:border-slate-700 bg-white select-none touch-none cursor-ew-resize"
+                            >
                               <img
                                 src={activeDiffPageObj.newPreviewUrl}
                                 alt="Version B"
-                                className="w-full block select-none"
+                                draggable={false}
+                                className="w-full block select-none pointer-events-none"
                               />
                               <div
                                 className="absolute inset-0 overflow-hidden pointer-events-none"
@@ -3218,13 +3563,48 @@ export const SmartToolsWorkspace: React.FC<SmartToolsWorkspaceProps> = ({
                                 <img
                                   src={activeDiffPageObj.oldPreviewUrl}
                                   alt="Version A"
-                                  className="w-full block select-none"
+                                  draggable={false}
+                                  className="w-full block select-none pointer-events-none"
                                 />
                               </div>
                               <div
-                                className="absolute top-0 bottom-0 w-0.5 bg-[#2463c5] dark:bg-cyan-400 pointer-events-none"
+                                className="absolute top-0 bottom-0 -translate-x-1/2 z-30 flex items-center justify-center touch-none cursor-ew-resize"
                                 style={{ left: `${diffSliderPos}%` }}
-                              />
+                              >
+                                <div className="pointer-events-none h-full w-[4px] bg-white/95 shadow-[0_0_10px_rgba(36,99,197,0.55)] flex justify-center">
+                                  <div className="h-full w-[2px] bg-[#2463c5] dark:bg-cyan-400" />
+                                </div>
+                                <button
+                                  type="button"
+                                  role="slider"
+                                  aria-label={isHi ? 'तुलना स्लाइडर' : 'Compare Versions A & B'}
+                                  aria-valuemin={4}
+                                  aria-valuemax={96}
+                                  aria-valuenow={diffSliderPos}
+                                  onKeyDown={handleDiffSliderKeyDown}
+                                  onPointerDown={(e) => {
+                                    e.stopPropagation();
+                                    diffDraggingRef.current = true;
+                                    try {
+                                      diffContainerRef.current?.setPointerCapture(e.pointerId);
+                                    } catch {
+                                      // ignore
+                                    }
+                                    updateDiffSliderFromClientX(e.clientX);
+                                  }}
+                                  onTouchStart={(e) => {
+                                    e.stopPropagation();
+                                    if (e.touches.length > 0) {
+                                      diffDraggingRef.current = true;
+                                      updateDiffSliderFromClientX(e.touches[0].clientX);
+                                    }
+                                  }}
+                                  className="absolute top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-white dark:bg-slate-900 border-2 border-[#2463c5] dark:border-cyan-400 shadow-[0_4px_14px_rgba(36,99,197,0.35)] flex items-center justify-center text-[#2463c5] dark:text-cyan-300 hover:scale-105 active:scale-95 transition-transform cursor-ew-resize touch-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2463c5]"
+                                >
+                                  <ChevronLeft className="w-3.5 h-3.5 -mr-0.5 stroke-[2.6]" />
+                                  <ChevronRight className="w-3.5 h-3.5 -ml-0.5 stroke-[2.6]" />
+                                </button>
+                              </div>
                             </div>
                           ) : (
                             <p className="text-center text-xs text-slate-500 py-8">

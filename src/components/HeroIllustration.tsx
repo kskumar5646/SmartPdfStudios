@@ -1,6 +1,21 @@
 import React, { useEffect, useRef } from 'react';
 import silverLaptopPdfWebp from '../assets/images/hero_laptop_silver_transparent.webp';
 
+// Keep a decoded bitmap reference warm in module scope so aggressive scroll GPU-tile eviction
+// never forces a 1-1.5s blank re-decode when the user scrolls rapidly back to the top.
+let pinnedLaptopImage: HTMLImageElement | null = null;
+function warmAndPinLaptopBitmap(): void {
+  if (typeof window === 'undefined' || pinnedLaptopImage) return;
+  const img = new Image();
+  img.decoding = 'sync';
+  img.src = silverLaptopPdfWebp;
+  pinnedLaptopImage = img;
+  if (typeof img.decode === 'function') {
+    img.decode().catch(() => {});
+  }
+}
+warmAndPinLaptopBitmap();
+
 interface OrbitIconItem {
   id: string;
   label: string;
@@ -186,12 +201,9 @@ export const HeroIllustration: React.FC = React.memo(() => {
       resizeObserver.observe(stageRef.current);
     }
 
-    const updatePositions = (now: number) => {
-      if (!isVisible || document.hidden) {
-        rafId = 0;
-        return;
-      }
+    warmAndPinLaptopBitmap();
 
+    const applyOrbitPositions = (now: number) => {
       const stageW = stageSizeRef.current.w;
       const stageH = stageSizeRef.current.h;
       const elapsed = prefersReducedMotion ? 0 : now - startTime;
@@ -226,11 +238,23 @@ export const HeroIllustration: React.FC = React.memo(() => {
         }
         el.style.opacity = opacity.toFixed(2);
       });
+    };
+
+    const updatePositions = (now: number) => {
+      if (!isVisible || document.hidden) {
+        rafId = 0;
+        return;
+      }
+
+      applyOrbitPositions(now);
 
       if (!prefersReducedMotion) {
         rafId = requestAnimationFrame(updatePositions);
       }
     };
+
+    // Place all 6 cubes synchronously on mount so frame 0 never flashes at (0, 0)
+    applyOrbitPositions(startTime);
 
     const startLoop = () => {
       if (!rafId && isVisible && !document.hidden) {
@@ -238,19 +262,21 @@ export const HeroIllustration: React.FC = React.memo(() => {
       }
     };
 
+    // Generous 650px rootMargin wakes the 3D orbit BEFORE the Hero scrolls back into view
     const observer =
       typeof IntersectionObserver !== 'undefined' && stageRef.current
         ? new IntersectionObserver(
             (entries) => {
               isVisible = entries[0]?.isIntersecting ?? true;
               if (isVisible) {
+                applyOrbitPositions(performance.now());
                 startLoop();
               } else if (rafId) {
                 cancelAnimationFrame(rafId);
                 rafId = 0;
               }
             },
-            { threshold: 0.01 }
+            { rootMargin: '650px 0px 650px 0px', threshold: 0 }
           )
         : null;
 
@@ -260,6 +286,7 @@ export const HeroIllustration: React.FC = React.memo(() => {
 
     const handleVisibility = () => {
       if (!document.hidden && isVisible) {
+        applyOrbitPositions(performance.now());
         startLoop();
       } else if (rafId) {
         cancelAnimationFrame(rafId);
@@ -319,20 +346,33 @@ export const HeroIllustration: React.FC = React.memo(() => {
       </div>
 
       {/* 3D Orbital Stage: Pure Transparent 3D Silver Laptop/PDF + 3D Extruded Cubes on Invisible Orbital Path */}
-      <div ref={stageRef} className="relative w-full aspect-[500/420]">
-        {/* CENTERPIECE: Pure Transparent 3D Silver Laptop & Floating PDF (ZERO dark background photo box!) */}
-        <div className="pointer-events-none relative z-[12] w-full h-full flex items-center justify-center">
+      <div ref={stageRef} className="hero-stage-locked relative w-full aspect-[500/420]">
+        {/* Lightweight GPU-free ambient floor shadow beneath the 3D laptop (replaces slow alpha drop-shadow filter) */}
+        <div
+          aria-hidden="true"
+          style={{
+            background:
+              'radial-gradient(ellipse at center, rgba(2, 12, 34, 0.52) 0%, rgba(2, 12, 34, 0.18) 48%, transparent 74%)',
+          }}
+          className="pointer-events-none absolute left-1/2 bottom-[11%] -translate-x-1/2 w-[66%] h-[18%] rounded-full z-[10]"
+        />
+
+        {/* CENTERPIECE: Pure Transparent 3D Silver Laptop & Floating PDF (pinned GPU layer, sync decode -> zero blank flash) */}
+        <div
+          style={{ transform: 'translate3d(0, 0, 0)', backfaceVisibility: 'hidden' }}
+          className="pointer-events-none relative z-[12] w-full h-full flex items-center justify-center"
+        >
           <img
             src={silverLaptopPdfWebp}
             alt="3D Silver Laptop with Floating PDF Document"
             width={760}
             height={633}
-            decoding="async"
+            loading="eager"
+            decoding="sync"
             fetchPriority="high"
             referrerPolicy="no-referrer"
-            style={{
-              filter: 'drop-shadow(0 24px 32px rgba(2, 14, 38, 0.52))',
-            }}
+            draggable={false}
+            style={{ transform: 'translate3d(0, 0, 0)', backfaceVisibility: 'hidden' }}
             className="w-[74%] h-[74%] object-contain"
           />
         </div>
