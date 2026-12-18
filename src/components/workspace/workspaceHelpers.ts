@@ -98,7 +98,7 @@ export function buildLargeFileErrorGuidance(params: {
         ? 'वर्तमान ब्राउज़र टैब'
         : 'Current Browser Tab';
 
-  const baseTitle = isHi
+  let baseTitle = isHi
     ? `ब्राउज़र मेमोरी कम पड़ने के कारण ${displayMb} MB फाइल प्रोसेस नहीं हो पाई (${ramHint})`
     : `Browser tab ran out of free memory while processing ${displayMb} MB (${ramHint})`;
 
@@ -122,6 +122,13 @@ export function buildLargeFileErrorGuidance(params: {
     reasonMsg = isHi
       ? 'इतनी बड़ी Excel फाइल की सभी शीट्स और सभी रो (Rows) एक साथ खोलने पर ब्राउज़र की RAM समाप्त हो गई।'
       : 'Loading every sheet and all rows of such a massive spreadsheet at once exceeded free browser memory.';
+  } else if (reasonCode === 'giant-pdf-offset-limit') {
+    baseTitle = isHi
+      ? `बड़ी PDF फाइल (${displayMb} MB) के लिए मानक पेज-रेंडर लिमिट पार हुई`
+      : `Standard PDF page reader hit a buffer offset limit on ${displayMb} MB`;
+    reasonMsg = isHi
+      ? '1.5 GB से बड़ी फाइलों पर मानक PDF रेंडरर ब्राउज़र की 32-बिट ऑफ़सेट सीमा से बाहर जा सकता है। इनके लिए Ultra-Scale Direct (10 GB+) इंजन आवश्यक है।'
+      : 'Files larger than 1.5–2 GB can exceed standard browser PDF reader buffer offset limits. Use Ultra-Scale Direct (10 GB+) zero-buffer streaming instead.';
   } else if (reasonCode === 'heap-budget-exceeded' || reasonCode === 'low-ram-2gb' || reasonCode === 'low-ram-4gb') {
     reasonMsg = isHi
       ? `आपके वर्तमान ब्राउज़र टैब की खाली मेमोरी (${ramHint}) इस ${displayMb} MB फाइल के लिए कम पड़ गई।`
@@ -140,6 +147,11 @@ export function buildLargeFileErrorGuidance(params: {
         : 'Switch Merge Mode to Sequential (or Reverse) and combine files in 2 smaller batches (~150 MB each) instead of all at once.';
     }
     if (toolId === 'compress-pdf' || toolId === 'pdf-compressor') {
+      if (reasonCode === 'giant-pdf-offset-limit' || maxBytes >= 1.5 * 1024 * 1024 * 1024) {
+        return isHi
+          ? 'ऑप्शन में "Ultra-Scale Direct (10 GB+ & 1M+ Pages)" को ON रखें (या बहुत ज़्यादा अलग-अलग हिस्सों के लिए "Compress by Part" चुनें) और दोबारा प्रोसेस करें।'
+          : 'Keep "Ultra-Scale Direct (10 GB+ & 1M+ Pages)" enabled in Options (or use "Compress by Part" with Save Directly to Disk) and run again.';
+      }
       return isHi
         ? 'Vector Lossless मोड व High-MB Crash Guard चालू करें, या Target Page Range (जैसे 1-40, 41-80) डालकर हिस्सों में कम्प्रैस करें।'
         : 'Use Vector Lossless mode with High-MB Crash Guard enabled, or compress in chunks using Target Page Range (e.g. 1-40, 41-80).';

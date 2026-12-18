@@ -669,17 +669,21 @@ export class PdfDiskDocument {
     if (firstBlock === lastBlock) {
       const blk = await this.getBlock(firstBlock);
       const rel = safeStart - firstBlock * bs;
+      if (rel < 0 || rel >= blk.length) return new Uint8Array(0);
       return blk.subarray(rel, Math.min(blk.length, rel + actualLen));
     }
 
     // Spans 2 adjacent blocks
     const [b1, b2] = await Promise.all([this.getBlock(firstBlock), this.getBlock(lastBlock)]);
     const out = new Uint8Array(actualLen);
-    const rel1 = safeStart - firstBlock * bs;
-    const len1 = Math.min(actualLen, b1.length - rel1);
+    const rel1 = Math.max(0, safeStart - firstBlock * bs);
+    const len1 = rel1 < b1.length ? Math.max(0, Math.min(actualLen, b1.length - rel1)) : 0;
     if (len1 > 0) out.set(b1.subarray(rel1, rel1 + len1), 0);
     const rem = actualLen - len1;
-    if (rem > 0) out.set(b2.subarray(0, Math.min(b2.length, rem)), len1);
+    if (rem > 0) {
+      const copy2 = Math.max(0, Math.min(rem, b2.length, out.length - len1));
+      if (copy2 > 0) out.set(b2.subarray(0, copy2), len1);
+    }
     return out;
   }
 
@@ -1386,7 +1390,8 @@ export class PdfDiskDocument {
     | undefined {
     if (this.xref.getType(objNum) !== 1) return undefined;
     const offset = this.xref.getField1(objNum);
-    const buf = seqReader.readRangeSyncIfHot(offset, 8192);
+    const buf =
+      seqReader.readRangeSyncIfHot(offset, 8192) ?? seqReader.readRangeSyncIfHot(offset, 2048);
     if (!buf || buf.length < 10) return undefined;
 
     // Header: `N G obj`

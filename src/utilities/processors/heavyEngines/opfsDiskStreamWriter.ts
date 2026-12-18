@@ -189,6 +189,7 @@ export class SequentialDiskReader {
   private nextBufPromise: Promise<{ start: number; buf: Uint8Array } | null> | null = null;
   private nextBufStart = -1;
   private disposed = false;
+  private readLock: Promise<void> | null = null;
 
   constructor(file: File, windowSize = SEQ_READAHEAD_BYTES, enablePrefetch = false) {
     this.file = file;
@@ -216,6 +217,15 @@ export class SequentialDiskReader {
   containsRange(start: number, len: number): boolean {
     if (!this.buf || len <= 0) return false;
     return start >= this.bufStart && start + len <= this.bufEnd;
+  }
+
+  /** Pure side-effect-free hot-window peek for shared dual-cursor reads (does not alter prefetch cursors). */
+  peekSyncIfHot(start: number, len: number): Uint8Array | null {
+    if (!this.buf || len <= 0 || start < this.bufStart) return null;
+    const safeEnd = Math.min(this.file.size, start + len);
+    if (safeEnd > this.bufEnd || safeEnd <= start) return null;
+    const rel = start - this.bufStart;
+    return this.buf.subarray(rel, rel + (safeEnd - start));
   }
 
   /**
@@ -253,8 +263,8 @@ export class SequentialDiskReader {
     const actualLen = safeEnd - safeStart;
     if (actualLen <= 0) return new Uint8Array(0);
 
-    // Fast path: fully inside current read-ahead window (0 IPC calls, 0 allocations!)
-    if (this.buf && safeStart >= this.bufStart && safeEnd <= this.bufEnd) {
+    // Fast path: fully inside current read-ahead window (0 IPC calls, 0 allocations, 0 locks!)
+    if (!this.readLock && this.buf && safeStart >= this.bufStart && safeEnd <= this.bufEnd) {
       const rel = safeStart - this.bufStart;
       // Trigger background prefetch of next window once we pass 45% of the current window
       if (this.enablePrefetch && !this.nextBufPromise && rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 4)) {
@@ -269,43 +279,113 @@ export class SequentialDiskReader {
       return new Uint8Array(ab);
     }
 
-    // Double-buffer hit: if the background-prefetched window covers [safeStart, safeEnd), swap it in with ~0ms wait!
-    if (this.enablePrefetch && this.nextBufPromise && safeStart >= this.nextBufStart && safeStart < this.nextBufStart + this.windowSize) {
-      const prefetched = await this.nextBufPromise;
-      this.nextBufPromise = null;
-      this.nextBufStart = -1;
-      if (prefetched && prefetched.buf.byteLength > 0) {
-        const pStart = prefetched.start;
-        const pEnd = pStart + prefetched.buf.byteLength;
-        if (safeStart >= pStart && safeEnd <= pEnd) {
-          this.buf = prefetched.buf;
-          this.bufStart = pStart;
-          this.bufEnd = pEnd;
-          // Immediately prefetch the following window if already past half, otherwise on mid-window read
-          if (safeStart - pStart >= (this.buf.byteLength >>> 1)) {
-            this.schedulePrefetch(this.bufEnd);
+    // Serialize all async sliding-window mutations so concurrent callers never corrupt `bufStart`/`bufEnd`
+    while (this.readLock) {
+      await this.readLock;
+    }
+
+    let releaseLock!: () => void;
+    this.readLock = new Promise<void>((res) => {
+      releaseLock = res;
+    });
+
+    try {
+      // Re-check hot window after acquiring lock (a concurrent reader may have already loaded it!)
+      if (this.buf && safeStart >= this.bufStart && safeEnd <= this.bufEnd) {
+        const rel = safeStart - this.bufStart;
+        if (this.enablePrefetch && !this.nextBufPromise && rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 4)) {
+          this.schedulePrefetch(this.bufEnd);
+        }
+        return this.buf.subarray(rel, rel + actualLen);
+      }
+
+      // Boundary-straddle merge: if [safeStart, safeEnd) starts near the tail of `this.buf` and
+      // spills into `this.nextBufPromise`, await `nextBufPromise`, stitch the tiny slice, and swap cleanly
+      // WITHOUT discarding the entire 48–64 MB background prefetch!
+      if (
+        this.enablePrefetch &&
+        this.buf &&
+        this.nextBufPromise &&
+        safeStart >= this.bufStart &&
+        safeStart < this.bufEnd &&
+        safeEnd > this.bufEnd &&
+        this.nextBufStart === this.bufEnd
+      ) {
+        const curBuf = this.buf;
+        const curBufStart = this.bufStart;
+        const curBufEnd = this.bufEnd;
+        const prefetched = await this.nextBufPromise;
+        this.nextBufPromise = null;
+        this.nextBufStart = -1;
+        if (prefetched && prefetched.buf.byteLength > 0) {
+          const pStart = prefetched.start;
+          const pEnd = pStart + prefetched.buf.byteLength;
+          const tailStart = safeStart - curBufStart;
+          const tailLen = curBufEnd - safeStart;
+          const headLen = safeEnd - curBufEnd;
+          if (
+            safeEnd <= pEnd &&
+            tailStart >= 0 &&
+            tailLen > 0 &&
+            headLen > 0 &&
+            tailStart + tailLen <= curBuf.byteLength &&
+            headLen <= prefetched.buf.byteLength
+          ) {
+            const stitched = new Uint8Array(tailLen + headLen);
+            stitched.set(curBuf.subarray(tailStart, tailStart + tailLen), 0);
+            stitched.set(prefetched.buf.subarray(0, headLen), tailLen);
+            this.buf = prefetched.buf;
+            this.bufStart = pStart;
+            this.bufEnd = pEnd;
+            if (this.bufEnd < this.file.size) {
+              this.schedulePrefetch(this.bufEnd);
+            }
+            return stitched;
           }
-          const rel = safeStart - this.bufStart;
-          return this.buf.subarray(rel, rel + actualLen);
         }
       }
+
+      // Double-buffer hit: if the background-prefetched window covers [safeStart, safeEnd), swap it in with ~0ms wait!
+      if (this.enablePrefetch && this.nextBufPromise && safeStart >= this.nextBufStart && safeStart < this.nextBufStart + this.windowSize) {
+        const prefetched = await this.nextBufPromise;
+        this.nextBufPromise = null;
+        this.nextBufStart = -1;
+        if (prefetched && prefetched.buf.byteLength > 0) {
+          const pStart = prefetched.start;
+          const pEnd = pStart + prefetched.buf.byteLength;
+          if (safeStart >= pStart && safeEnd <= pEnd) {
+            this.buf = prefetched.buf;
+            this.bufStart = pStart;
+            this.bufEnd = pEnd;
+            // Immediately prefetch the following window on swap -> zero pause at next boundary!
+            if (this.bufEnd < this.file.size) {
+              this.schedulePrefetch(this.bufEnd);
+            }
+            const rel = safeStart - this.bufStart;
+            return this.buf.subarray(rel, rel + actualLen);
+          }
+        }
+      }
+
+      // Refill sliding window starting at `safeStart`
+      this.nextBufPromise = null;
+      this.nextBufStart = -1;
+      const fetchEnd = Math.min(this.file.size, safeStart + this.windowSize);
+      const ab = await this.file.slice(safeStart, fetchEnd).arrayBuffer();
+      this.buf = new Uint8Array(ab);
+      this.bufStart = safeStart;
+      this.bufEnd = safeStart + this.buf.byteLength;
+
+      if (this.enablePrefetch && this.bufEnd < this.file.size) {
+        this.schedulePrefetch(this.bufEnd);
+      }
+
+      const clampedLen = Math.min(actualLen, this.buf.byteLength);
+      return this.buf.subarray(0, clampedLen);
+    } finally {
+      this.readLock = null;
+      releaseLock();
     }
-
-    // Refill sliding window starting at `safeStart`
-    this.nextBufPromise = null;
-    this.nextBufStart = -1;
-    const fetchEnd = Math.min(this.file.size, safeStart + this.windowSize);
-    const ab = await this.file.slice(safeStart, fetchEnd).arrayBuffer();
-    this.buf = new Uint8Array(ab);
-    this.bufStart = safeStart;
-    this.bufEnd = safeStart + this.buf.byteLength;
-
-    if (this.enablePrefetch && this.bufEnd < this.file.size) {
-      this.schedulePrefetch(this.bufEnd);
-    }
-
-    const clampedLen = Math.min(actualLen, this.buf.byteLength);
-    return this.buf.subarray(0, clampedLen);
   }
 
   release(): void {
@@ -605,6 +685,10 @@ export interface OpfsWriterOptions {
   stageBytes?: number;
   /** Optional user-picked OS FileSystemFileHandle (File System Access API) for direct-to-hard-disk streaming (0 OPFS quota, 0 double-copy) */
   directFileHandle?: FileSystemFileHandle;
+  /** Skip defensive 16 MB in-flight backup copy in sync worker writes for max throughput */
+  fastSyncWrite?: boolean;
+  /** Skip redundant 64-byte read-back probe when sealing verified OPFS sync segments */
+  skipSegmentVerify?: boolean;
 }
 
 let syncAccessWorkerUnsupportedGlobal = false;
@@ -636,6 +720,8 @@ export class OpfsDiskStreamWriter {
   private opfsFileName = '';
   private writable: FileSystemWritableFileStream | null = null;
   private useSyncWorker = false;
+  private readonly fastSyncWrite: boolean;
+  private readonly skipSegmentVerify: boolean;
   private syncWorker: Worker | null = null;
   private syncSeq = 0;
   private syncPending = new Map<
@@ -690,16 +776,18 @@ export class OpfsDiskStreamWriter {
       Boolean(options?.useSyncWorker) &&
       !syncAccessWorkerUnsupportedGlobal &&
       typeof Worker !== 'undefined';
+    this.fastSyncWrite = Boolean(options?.fastSyncWrite);
+    this.skipSegmentVerify = Boolean(options?.skipSegmentVerify);
     if (options?.disableOpfs) {
       this.opfsMode = 'disabled';
     }
     if (this.expectedBytes >= 64 * 1024 * 1024 && !options?.disableOpfs && !this.directFileHandle) {
       requestPersistentStorageBestEffort();
     }
-    // Avoid over-allocating 8–16 MB staging buffer for tiny < 1 MB outputs
+    // Avoid over-allocating 8–32 MB staging buffer for tiny < 1 MB outputs
     const requestedStage =
       options?.stageBytes && options.stageBytes >= 256 * 1024
-        ? Math.min(24 * 1024 * 1024, Math.floor(options.stageBytes))
+        ? Math.min(32 * 1024 * 1024, Math.floor(options.stageBytes))
         : OPFS_STAGE_BYTES;
     const initialCap =
       this.expectedBytes > 0 && this.expectedBytes < 512 * 1024
@@ -1099,13 +1187,15 @@ export class OpfsDiskStreamWriter {
         `Browser storage segment verification failed (expected ${expectedSegBytes} bytes, got ${diskFile.size} bytes).`
       );
     }
-    const headProbe = await withOpTimeout(
-      diskFile.slice(0, Math.min(64, diskFile.size)).arrayBuffer(),
-      6_000,
-      'OPFS segment read probe'
-    );
-    if (headProbe.byteLength === 0) {
-      throw new Error('Browser storage segment could not be read back cleanly.');
+    if (!this.skipSegmentVerify) {
+      const headProbe = await withOpTimeout(
+        diskFile.slice(0, Math.min(64, diskFile.size)).arrayBuffer(),
+        6_000,
+        'OPFS segment read probe'
+      );
+      if (headProbe.byteLength === 0) {
+        throw new Error('Browser storage segment could not be read back cleanly.');
+      }
     }
 
     this.completedSegments.push({
@@ -1191,8 +1281,8 @@ export class OpfsDiskStreamWriter {
         }
       }
       const byteLen = view.byteLength;
-      // Retain a lightweight backup of only the single active in-flight buffer (4–8 MB) for lossless recovery
-      this.lastSyncBufBackup = view.slice();
+      // Retain a lightweight backup of only the single active in-flight buffer unless fastSyncWrite is enabled
+      this.lastSyncBufBackup = this.fastSyncWrite ? null : view.slice();
       const sendBuf = view.buffer as ArrayBuffer;
       const writePromise = this.callSyncWorker({ cmd: 'write', buffer: sendBuf }, [sendBuf]).then((res) => {
         if (!res.ok) {
@@ -1459,7 +1549,15 @@ export class OpfsDiskStreamWriter {
       return;
     }
 
-    // Fast path 2: Zero-copy full-buffer handoff to OPFS SyncAccessHandle Worker (skips copying 9 GB!)
+    // Fast path 2: Zero-copy synchronous write for Coordinator Worker direct SyncAccessHandle
+    if (this.opfsMode === 'active' && this.directSyncHandle) {
+      const view = len === this.stageBuf.byteLength ? this.stageBuf : this.stageBuf.subarray(0, len);
+      this.stagePos = 0;
+      await this.enqueueOpfsWrite(view);
+      return;
+    }
+
+    // Fast path 3: Zero-copy full-buffer handoff to OPFS SyncAccessHandle Worker (skips copying 9 GB!)
     if (this.opfsMode === 'active' && this.usingSyncHandle && len === this.stageCap) {
       const ready = this.stageBuf;
       this.stageBuf = new Uint8Array(this.stageCap);

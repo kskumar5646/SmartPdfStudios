@@ -1122,6 +1122,27 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     };
   }, [tool.id, initialFiles]);
 
+  // Auto-enable Ultra-Scale Direct (unless Compress by Part is selected) when a >= 1.5 GB PDF is loaded in Compress PDF
+  const giantUltraAutoKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (tool.id !== 'compress-pdf' && tool.id !== 'pdf-compressor') {
+      giantUltraAutoKeyRef.current = '';
+      return;
+    }
+    const giantFile = files.find((f) => f.size >= 1.5 * 1024 * 1024 * 1024);
+    if (!giantFile) {
+      giantUltraAutoKeyRef.current = '';
+      return;
+    }
+    const key = `${giantFile.name}:${giantFile.size}`;
+    if (giantUltraAutoKeyRef.current !== key) {
+      giantUltraAutoKeyRef.current = key;
+      if (!compressByPart) {
+        setCompressUltraScaleDirect(true);
+      }
+    }
+  }, [tool.id, files, compressByPart]);
+
   // Safe form image data URL loader with 0-byte and size guards
   const readSafeFormImageDataUrl = (file: File, onLoaded: (dataUrl: string) => void, maxMb = 15) => {
     if (file.size === 0) {
@@ -8051,12 +8072,24 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
       const rawMsg = err instanceof Error ? err.message : 'An error occurred during processing.';
       const isTaggedMemoryError = rawMsg.startsWith('__DEVICE_MEMORY_UNSUPPORTED__:');
-      const reasonCode = isTaggedMemoryError ? rawMsg.split(':')[1] : undefined;
-      // Only show RAM guidance on GENUINE browser out-of-memory exceptions — never mask real PDF/worker errors!
+      const isUltraScaleActiveForCompress =
+        (tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') &&
+        !compressByPart &&
+        (compressUltraScaleDirect || files.some((f) => f.size >= 1.5 * 1024 * 1024 * 1024));
+      const isOffsetRangeError =
+        (err instanceof RangeError || /offset is out of bounds|invalid typed array length/i.test(rawMsg)) &&
+        files.some((f) => f.size >= 1.5 * 1024 * 1024 * 1024) &&
+        !isUltraScaleActiveForCompress;
+      const reasonCode = isTaggedMemoryError
+        ? rawMsg.split(':')[1]
+        : isOffsetRangeError
+          ? 'giant-pdf-offset-limit'
+          : undefined;
+      // Only show RAM guidance on GENUINE browser out-of-memory or >1.5 GB buffer-offset limits
       const isOomError =
         isTaggedMemoryError ||
         err instanceof RangeError ||
-        /out of memory|array buffer allocation failed|allocation failed|wasm.*memory|memory access out of bounds|invalid array length|\boom\b/i.test(
+        /out of memory|array buffer allocation failed|allocation failed|wasm.*memory|memory access out of bounds|offset is out of bounds|invalid array length|\boom\b/i.test(
           rawMsg
         );
 
@@ -13749,6 +13782,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         setCompressSharpenBoost(true);
                         setCompressMaxWidthPx(0);
                         setCompressFastLargeFileSafe(true);
+                        setCompressUltraScaleDirect(false);
                         setCompressTargetValue(500);
                         setCompressTargetInput('500');
                         setCompressTargetUnit('KB');
@@ -13757,7 +13791,6 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         setCompressOutputFilename('');
                         setCompressInputPassword('');
                         setCompressShowPassword(false);
-                        setCompressUltraScaleDirect(false);
                       }}
                       className="text-[11px] font-semibold text-[#0b5ed7] dark:text-sky-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
                     >
@@ -13952,6 +13985,110 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 </div>
 
+                {/* 2A. Ultra-Scale Direct v3 (10 GB+ & 1,000,000+ Pages Zero-Freeze Stream Engine) */}
+                {(() => {
+                  const primarySize = files[0]?.size || 0;
+                  const isGiantPdf = primarySize >= 1024 * 1024 * 1024;
+                  const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
+                  const isMobileOrTabAuto = (() => {
+                    if (typeof navigator === 'undefined') return false;
+                    const ua = navigator.userAgent || '';
+                    const uaMob = (navigator as unknown as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile;
+                    const maxTouch = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
+                    const isIpadOs = /Macintosh|Mac OS X/i.test(ua) && maxTouch > 1;
+                    if (uaMob === true || isIpadOs || /Android|iPhone|iPad|iPod|Mobile|Tablet|Silk|PlayBook|Kindle/i.test(ua)) {
+                      return true;
+                    }
+                    if (maxTouch > 1 && typeof window !== 'undefined') {
+                      const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+                      const fine = window.matchMedia?.('(pointer: fine)')?.matches ?? false;
+                      const minDim = Math.min(window.screen?.width || 1920, window.screen?.height || 1080);
+                      return coarse && !fine && minDim <= 1366;
+                    }
+                    return false;
+                  })();
+                  const autoWorkers = isMobileOrTabAuto
+                    ? Math.max(2, Math.min(6, cores >= 8 ? 5 : cores >= 6 ? 4 : 2))
+                    : Math.max(4, Math.min(12, cores));
+                  const sizeLabel =
+                    primarySize >= 1024 * 1024 * 1024
+                      ? `${(primarySize / (1024 * 1024 * 1024)).toFixed(2)} GB`
+                      : primarySize >= 10 * 1024 * 1024
+                        ? `${Math.round(primarySize / (1024 * 1024))} MB`
+                        : null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !compressUltraScaleDirect;
+                        setCompressUltraScaleDirect(next);
+                        if (next) setCompressByPart(false);
+                      }}
+                      aria-pressed={compressUltraScaleDirect}
+                      className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
+                        compressUltraScaleDirect
+                          ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                          : isGiantPdf
+                            ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
+                            : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold">
+                            {tx('Ultra-Scale Direct (10 GB+ & 1M+ Pages)')}
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold ${
+                              compressUltraScaleDirect ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
+                            }`}
+                          >
+                            · {autoWorkers}× {isMobileOrTabAuto ? tx('Mobile/Tab Auto') : tx('Turbo Workers')}
+                          </span>
+                          {isGiantPdf && !compressByPart && (
+                            <span
+                              className={`text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded ${
+                                compressUltraScaleDirect
+                                  ? 'bg-white/20 text-white'
+                                  : 'bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300'
+                              }`}
+                            >
+                              {compressUltraScaleDirect ? tx('Auto-Active for 1 GB+') : tx('Recommended for 1.5 GB+')}
+                            </span>
+                          )}
+                          {sizeLabel && (
+                            <span
+                              className={`text-[10px] font-mono font-semibold ${
+                                compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              · {sizeLabel}
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className={`text-[11px] mt-1 leading-snug ${
+                            compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {tx(
+                            'Zero-freeze byte scanner + single-pass OPFS disk streaming for up to 10 GB & 1,000,000 pages. Targets ~50% Balanced / 10–20% Smallest & crisp Grayscale/B&W across all devices.'
+                          )}
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                          compressUltraScaleDirect
+                            ? 'bg-white text-[#072a66] border-white'
+                            : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {compressUltraScaleDirect ? tx('ON') : tx('OFF')}
+                      </span>
+                    </button>
+                  );
+                })()}
+
                 {/* 2B. Compress by Part (10 Equal Parts Disk-Stream & Auto-Merge for Giant 4 GB+ PDFs) */}
                 {(() => {
                   const primarySize = files[0]?.size || 0;
@@ -13983,158 +14120,70 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   const autoParallelText = isMobileOrTabAuto
                     ? tx('Auto: 2× Parallel (Mobile / Tablet)')
                     : tx('Auto: 4× Parallel (Desktop)');
-                  const navHw =
-                    typeof navigator !== 'undefined'
-                      ? (navigator as unknown as { deviceMemory?: number; hardwareConcurrency?: number })
-                      : {};
-                  const hwCores = Math.max(2, Math.min(32, navHw.hardwareConcurrency || 4));
-                  const hwRamGb =
-                    typeof navHw.deviceMemory === 'number' && navHw.deviceMemory > 0
-                      ? navHw.deviceMemory
-                      : isMobileOrTabAuto
-                        ? 4
-                        : 8;
-                  const ultraWorkersAuto =
-                    isMobileOrTabAuto || hwRamGb <= 4
-                      ? 2
-                      : hwRamGb < 8 || hwCores <= 6
-                        ? Math.max(3, Math.min(4, hwCores - 1))
-                        : Math.max(6, Math.min(8, hwCores - 2));
-                  const ultraTierText =
-                    isMobileOrTabAuto || hwRamGb <= 4
-                      ? tx(`Auto-Safe: 2× Mobile/Low-RAM (${hwRamGb} GB)`)
-                      : hwRamGb < 8 || hwCores <= 6
-                        ? tx(`Auto-Safe: ${ultraWorkersAuto}× Laptop/Tablet (${hwRamGb} GB)`)
-                        : tx(`Turbo Boost: ${ultraWorkersAuto}× Desktop (${hwRamGb} GB+ · ${hwCores} Cores)`);
-                  const isUltraLowRamGiantWarning =
-                    compressUltraScaleDirect && (isMobileOrTabAuto || hwRamGb <= 4) && primarySize >= 2 * 1024 * 1024 * 1024;
                   return (
-                    <div className="space-y-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCompressByPart((prev) => {
-                            const next = !prev;
-                            if (next) setCompressUltraScaleDirect(false);
-                            return next;
-                          });
-                        }}
-                        aria-pressed={compressByPart}
-                        className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
-                          compressByPart
-                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
-                            : isGiantPdf && !compressUltraScaleDirect
-                              ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
-                              : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-bold">
-                              {tx('Compress by Part (10 Equal Parts + Auto-Merge)')}
-                            </span>
-                            <span
-                              className={`text-[10px] font-semibold ${
-                                compressByPart ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
-                              }`}
-                            >
-                              · {autoParallelText}
-                            </span>
-                            {isGiantPdf && !compressByPart && !compressUltraScaleDirect && (
-                              <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300">
-                                {tx('Recommended for 1 GB+ / 4 GB+')}
-                              </span>
-                            )}
-                            {sizePreview && (
-                              <span
-                                className={`text-[10px] font-mono font-semibold ${
-                                  compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
-                                }`}
-                              >
-                                {sizePreview}
-                              </span>
-                            )}
-                          </div>
-                          <p
-                            className={`text-[11px] mt-1 leading-snug ${
-                              compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
-                            }`}
-                          >
-                            {tx(
-                              'Splits into 10 parts, compresses in parallel (auto 2 parts on mobile/tablet, auto 4 parts on desktop), and auto-merges into 1 crisp PDF.'
-                            )}
-                          </p>
-                        </div>
-                        <span
-                          className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
-                            compressByPart
-                              ? 'bg-white text-[#072a66] border-white'
-                              : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          {compressByPart ? tx('ON') : tx('OFF')}
-                        </span>
-                      </button>
-
-                      {/* 2C. Ultra-Scale Direct (Isolated 10 GB / 1M Pages · Flat TypedArray + 64-bit XRef + Auto-Safe Boost) */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCompressUltraScaleDirect((prev) => {
-                            const next = !prev;
-                            if (next) setCompressByPart(false);
-                            return next;
-                          });
-                        }}
-                        aria-pressed={compressUltraScaleDirect}
-                        className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
-                          compressUltraScaleDirect
-                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !compressByPart;
+                        setCompressByPart(next);
+                        if (next) setCompressUltraScaleDirect(false);
+                      }}
+                      aria-pressed={compressByPart}
+                      className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
+                        compressByPart
+                          ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                          : isGiantPdf
+                            ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
                             : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span className="text-xs font-bold">
-                              {tx('Ultra-Scale Direct (Up to 10 GB · 1M Pages)')}
-                            </span>
-                            <span
-                              className={`text-[10px] font-semibold tabular-nums ${
-                                compressUltraScaleDirect ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
-                              }`}
-                            >
-                              · {ultraTierText}
-                            </span>
-                          </div>
-                          <p
-                            className={`text-[11px] mt-1 leading-snug ${
-                              compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold">
+                            {tx('Compress by Part (10 Equal Parts + Auto-Merge)')}
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold ${
+                              compressByPart ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
                             }`}
                           >
-                            {tx(
-                              'Single-pass zero-copy binary engine with 64-bit XRef & auto RAM/thermal safety guard. Delivers Balanced (<50%), Smallest (10–20%), and Crisp Grayscale B&W at top speed.'
-                            )}
-                          </p>
-                        </div>
-                        <span
-                          className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
-                            compressUltraScaleDirect
-                              ? 'bg-white text-[#072a66] border-white'
-                              : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          {compressUltraScaleDirect ? tx('ON') : tx('OFF')}
-                        </span>
-                      </button>
-
-                      {isUltraLowRamGiantWarning && (
-                        <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] text-amber-900 dark:text-amber-200 leading-snug">
-                          {tx(
-                            'Auto-Safe 2× Mobile Guard active to protect RAM & battery. For 2 GB–10 GB PDFs, Desktop Chrome/Edge gives maximum speed.'
+                            · {autoParallelText}
+                          </span>
+                          {isGiantPdf && !compressByPart && !compressUltraScaleDirect && (
+                            <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300">
+                              {tx('Recommended for 1 GB+ / 4 GB+')}
+                            </span>
+                          )}
+                          {sizePreview && (
+                            <span
+                              className={`text-[10px] font-mono font-semibold ${
+                                compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {sizePreview}
+                            </span>
                           )}
                         </div>
-                      )}
-                    </div>
+                        <p
+                          className={`text-[11px] mt-1 leading-snug ${
+                            compressByPart ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {tx(
+                            'Splits into 10 parts, compresses in parallel (auto 2 parts on mobile/tablet, auto 4 parts on desktop), and auto-merges into 1 crisp PDF.'
+                          )}
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                          compressByPart
+                            ? 'bg-white text-[#072a66] border-white'
+                            : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {compressByPart ? tx('ON') : tx('OFF')}
+                      </span>
+                    </button>
                   );
                 })()}
 
