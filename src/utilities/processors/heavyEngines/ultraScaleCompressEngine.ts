@@ -534,18 +534,18 @@ function resolveUltraIntent(
   }
 
   // Dedicated Best-Quality Black & White preset (UI sends raster-compress + 150 DPI + q=0.72 + gray + enhance)
-  if (grayscale && enhanceTextContrast && quality >= 0.65 && dpi >= 130) {
+  if (grayscale && enhanceTextContrast && quality >= 0.58 && dpi >= 120) {
     return {
       tier: 'bw-hq',
-      goalBytes: Math.round(refBytes * 0.36),
+      goalBytes: Math.round(refBytes * 0.34),
       hardCeilingBytes: Math.round(refBytes * 0.48),
       defaultQuality: Math.max(0.68, Math.min(0.84, quality)),
-      minQuality: 0.3,
+      minQuality: 0.34,
       maxQuality: 0.88,
       defaultDpi: dpi,
-      defaultMaxDimPx: userMaxW || (isMobileOrTablet ? 1560 : 1900),
-      minMaxDimPx: 1000,
-      minScaleFactor: 0.62,
+      defaultMaxDimPx: userMaxW || (isMobileOrTablet ? 1754 : 2100),
+      minMaxDimPx: 1120,
+      minScaleFactor: 0.65,
       preferMozJpeg: true,
     };
   }
@@ -567,36 +567,37 @@ function resolveUltraIntent(
     };
   }
 
-  // Smallest / Extreme (10–20% with A1 readability via MozJPEG MS-SSIM QT2)
+  // Smallest / Extreme (10–20%): tries ultra-fast Native first; auto-upgrades to MozJPEG MS-SSIM QT2 if q<0.38 or >ceiling!
+  // Grayscale / B&W always stays on true 1-channel /DeviceGray MozJPEG for crispness & compact size.
   if (mode === 'raster-compress' || quality <= 0.6) {
     const isExt = quality <= 0.35;
     return {
       tier: isExt ? 'extreme' : 'smallest',
       goalBytes: Math.round(refBytes * (isExt ? 0.13 : 0.16)),
       hardCeilingBytes: Math.round(refBytes * (isExt ? 0.165 : 0.194)),
-      defaultQuality: isExt ? 0.3 : 0.44,
-      minQuality: isExt ? 0.11 : 0.14,
-      maxQuality: 0.72,
-      defaultDpi: isExt ? 90 : 104,
-      defaultMaxDimPx: userMaxW || (isExt ? 960 : 1180),
-      minMaxDimPx: isExt ? 380 : 460,
-      minScaleFactor: isExt ? 0.3 : 0.35,
-      preferMozJpeg: true,
+      defaultQuality: isExt ? 0.34 : 0.48,
+      minQuality: isExt ? 0.12 : 0.16,
+      maxQuality: 0.74,
+      defaultDpi: isExt ? 96 : 112,
+      defaultMaxDimPx: userMaxW || (isExt ? 1080 : 1280),
+      minMaxDimPx: isExt ? 480 : 600,
+      minScaleFactor: isExt ? 0.32 : 0.38,
+      preferMozJpeg: grayscale,
     };
   }
 
-  // Balanced (~45–49.2%, strictly < 50% with A1 crisp clarity & fastest GPU-native encoding)
+  // Balanced (~45–49.2%, strictly < 50% with Smallpdf/iLovePDF-grade A4 crisp clarity & fast native encoding)
   return {
     tier: 'balanced',
     goalBytes: Math.round(refBytes * 0.46),
     hardCeilingBytes: Math.round(refBytes * 0.492),
     defaultQuality: quality,
-    minQuality: 0.26,
+    minQuality: 0.3,
     maxQuality: 0.86,
-    defaultDpi: Math.min(200, Math.max(120, dpi)),
-    defaultMaxDimPx: userMaxW || (isMobileOrTablet ? 1560 : 1820),
-    minMaxDimPx: 720,
-    minScaleFactor: 0.5,
+    defaultDpi: Math.min(200, Math.max(130, dpi)),
+    defaultMaxDimPx: userMaxW || (isMobileOrTablet ? 1654 : 1920),
+    minMaxDimPx: 860,
+    minScaleFactor: 0.54,
     preferMozJpeg: grayscale,
   };
 }
@@ -612,9 +613,9 @@ function buildCalibrationProfiles(intent: UltraIntent): UltraImageCalibrateProfi
   }
   if (intent.tier === 'bw-hq') {
     return [
-      { quality: 0.78, maxDimPx: d, scaleFactor: 1 },
-      { quality: 0.64, maxDimPx: Math.max(1320, Math.round(d * 0.94)), scaleFactor: 0.94 },
-      { quality: 0.48, maxDimPx: Math.max(1140, Math.round(d * 0.84)), scaleFactor: 0.84 },
+      { quality: 0.8, maxDimPx: d, scaleFactor: 1 },
+      { quality: 0.68, maxDimPx: Math.max(1460, Math.round(d * 0.94)), scaleFactor: 0.94 },
+      { quality: 0.54, maxDimPx: Math.max(1260, Math.round(d * 0.84)), scaleFactor: 0.84 },
       { quality: intent.minQuality, maxDimPx: intent.minMaxDimPx, scaleFactor: intent.minScaleFactor },
     ];
   }
@@ -622,9 +623,9 @@ function buildCalibrationProfiles(intent: UltraIntent): UltraImageCalibrateProfi
     const ext = intent.tier === 'extreme';
     return [
       { quality: ext ? 0.48 : 0.56, maxDimPx: d, scaleFactor: 1 },
-      { quality: ext ? 0.36 : 0.44, maxDimPx: Math.max(760, Math.round(d * 0.86)), scaleFactor: 0.86 },
-      { quality: ext ? 0.27 : 0.33, maxDimPx: Math.max(640, Math.round(d * 0.72)), scaleFactor: 0.72 },
-      { quality: ext ? 0.19 : 0.24, maxDimPx: Math.max(intent.minMaxDimPx, Math.round(d * 0.56)), scaleFactor: 0.56 },
+      { quality: ext ? 0.38 : 0.45, maxDimPx: Math.max(ext ? 800 : 940, Math.round(d * 0.9)), scaleFactor: 0.9 },
+      { quality: ext ? 0.28 : 0.35, maxDimPx: Math.max(ext ? 680 : 800, Math.round(d * 0.78)), scaleFactor: 0.78 },
+      { quality: ext ? 0.2 : 0.25, maxDimPx: Math.max(intent.minMaxDimPx, Math.round(d * 0.64)), scaleFactor: 0.64 },
       { quality: intent.minQuality, maxDimPx: intent.minMaxDimPx, scaleFactor: intent.minScaleFactor },
     ];
   }
@@ -637,13 +638,14 @@ function buildCalibrationProfiles(intent: UltraIntent): UltraImageCalibrateProfi
       { quality: intent.minQuality, maxDimPx: intent.minMaxDimPx, scaleFactor: intent.minScaleFactor },
     ];
   }
-  // Balanced (<50% with crisp A1 clarity & ~38% faster calibration)
+  // Balanced (<50% with Smallpdf/iLovePDF smooth quality/resolution taper)
   return [
-    { quality: Math.min(intent.maxQuality, intent.defaultQuality + 0.04), maxDimPx: Math.round(d * 1.04), scaleFactor: 1 },
-    { quality: Math.min(intent.maxQuality, 0.72), maxDimPx: Math.round(d * 0.96), scaleFactor: 0.96 },
-    { quality: 0.58, maxDimPx: Math.max(1180, Math.round(d * 0.86)), scaleFactor: 0.86 },
-    { quality: 0.44, maxDimPx: Math.max(980, Math.round(d * 0.72)), scaleFactor: 0.72 },
-    { quality: intent.minQuality, maxDimPx: intent.minMaxDimPx, scaleFactor: Math.max(intent.minScaleFactor, 0.52) },
+    { quality: Math.min(intent.maxQuality, 0.8), maxDimPx: d, scaleFactor: 1 },
+    { quality: Math.min(intent.maxQuality, 0.7), maxDimPx: Math.max(1460, Math.round(d * 0.95)), scaleFactor: 0.95 },
+    { quality: 0.6, maxDimPx: Math.max(1280, Math.round(d * 0.88)), scaleFactor: 0.88 },
+    { quality: 0.48, maxDimPx: Math.max(1120, Math.round(d * 0.78)), scaleFactor: 0.78 },
+    { quality: 0.36, maxDimPx: Math.max(920, Math.round(d * 0.65)), scaleFactor: 0.65 },
+    { quality: intent.minQuality, maxDimPx: intent.minMaxDimPx, scaleFactor: Math.max(intent.minScaleFactor, 0.54) },
   ];
 }
 
@@ -662,6 +664,24 @@ const COLUMNS_KEY = ASCII_ENC.encode('/Columns');
 const METADATA_KEY = ASCII_ENC.encode('/Metadata');
 const ANNOTS_KEY = ASCII_ENC.encode('/Annots');
 const COLOR_C_KEY = ASCII_ENC.encode('/C');
+const LENGTH1_KEY = ASCII_ENC.encode('/Length1');
+const FONTFILE_KEY = ASCII_ENC.encode('/FontFile');
+const CMAPNAME_KEY = ASCII_ENC.encode('/CMapName');
+const SUBTYPE_XML_KEY = ASCII_ENC.encode('/XML');
+const SUBTYPE_TYPE1C_KEY = ASCII_ENC.encode('/Type1C');
+const ICC_N_KEY = ASCII_ENC.encode('/N ');
+
+function isNonContentGraySkipStream(dictBytes: Uint8Array): boolean {
+  return (
+    indexOfBytes(dictBytes, LENGTH1_KEY) >= 0 ||
+    indexOfBytes(dictBytes, FONTFILE_KEY) >= 0 ||
+    indexOfBytes(dictBytes, CMAPNAME_KEY) >= 0 ||
+    indexOfBytes(dictBytes, METADATA_KEY) >= 0 ||
+    indexOfBytes(dictBytes, SUBTYPE_XML_KEY) >= 0 ||
+    indexOfBytes(dictBytes, SUBTYPE_TYPE1C_KEY) >= 0 ||
+    indexOfBytes(dictBytes, ICC_N_KEY) >= 0
+  );
+}
 
 const RE_FILTER = /\/Filter\s*(\/([A-Za-z0-9]+)|\[\s*([^\]]+)\])/;
 const RE_CS_NAME = /\/ColorSpace\s*\/([A-Za-z0-9]+)/;
@@ -1364,7 +1384,7 @@ function stripMetadataOrAnnotsFromDictBytes(
     RE_C_RGB.lastIndex = 0;
     const next = s.replace(RE_C_RGB, (_m, pre, r, g, b) => {
       let y = Math.max(0, Math.min(1, 0.299 * +r + 0.587 * +g + 0.114 * +b));
-      if (enhanceTextContrast) y = y < 0.42 ? y * 0.4 : y > 0.85 ? 1 : y;
+      if (enhanceTextContrast) y = y < 0.45 ? y * 0.52 : y > 0.93 ? 1 : y;
       return `${pre}${y.toFixed(3)} ]`;
     });
     if (next !== s) {
@@ -1381,7 +1401,7 @@ function buildRewrittenContentDictBytes(
   outFlate: boolean
 ): Uint8Array | null {
   const s = LATIN1_DEC.decode(dictBytes)
-    .replace(/\/Length\s+\d+/, '')
+    .replace(/\/Length\s+\d+(?:\s+\d+\s+R)?/, '')
     .replace(/\/Filter\s*(?:\[\s*\/FlateDecode\s*\]|\/FlateDecode)/, '');
   const idx = s.lastIndexOf('>>');
   if (idx < 0) return null;
@@ -1390,7 +1410,7 @@ function buildRewrittenContentDictBytes(
 }
 
 function buildDeflatedStreamDictBytes(dictBytes: Uint8Array, newLength: number): Uint8Array | null {
-  const s = LATIN1_DEC.decode(dictBytes).replace(/\/Length\s+\d+/, '');
+  const s = LATIN1_DEC.decode(dictBytes).replace(/\/Length\s+\d+(?:\s+\d+\s+R)?/, '');
   const idx = s.lastIndexOf('>>');
   if (idx < 0) return null;
   return ASCII_ENC.encode(`${s.slice(0, idx)} /Filter /FlateDecode /Length ${newLength} ${s.slice(idx)}`);
@@ -1690,6 +1710,7 @@ export async function runUltraScaleDirectInThread(
   let cancelled = false;
   let activePool: UltraScaleImageWorkerPool | null = null;
   let activeWriter: OpfsDiskStreamWriter | null = null;
+  let activeImageSeqReader: SequentialDiskReader | null = null;
   const tempOpfsBlobs: Blob[] = [];
 
   const unregisterCancel = registerCancelableTask(() => {
@@ -1851,7 +1872,7 @@ export async function runUltraScaleDirectInThread(
     const deflateSet = new Set<number>();
     const deflateTargets: Array<{ objNum: number; start: number; len: number }> = [];
     const grayContentSet = new Set<number>();
-    const grayContentTargets: Array<{ objNum: number; start: number; len: number; isFlate: boolean }> = [];
+    const grayContentTargets: Array<{ objNum: number; start: number; len: number; isFlate: boolean; deflateIfUnchanged?: boolean }> = [];
     const seenOffsets = new Set<number>();
     const colorCache = new Map<number, ResolvedColorInfo | null>();
     const paletteCache = new Map<number, Uint8Array | null>();
@@ -1886,7 +1907,7 @@ export async function runUltraScaleDirectInThread(
 
     const minScanSpan = grayscale ? 48 : Math.min(2048, minCandidateBytes);
     const avgGap = activeFile.size / Math.max(1, type1Count);
-    const useSparseProbe = avgGap >= 512 * 1024;
+    const useSparseProbe = avgGap >= 2 * 1024 * 1024;
     const scanReader = useSparseProbe
       ? null
       : new SequentialDiskReader(activeFile, dev.scanBufBytes, true);
@@ -1907,21 +1928,36 @@ export async function runUltraScaleDirectInThread(
       const filters = getDictFilterNames(parsed.dictVal.map);
 
       if (subName !== 'Image') {
-        if (grayscale && parsed.streamLen >= 48 && parsed.streamLen <= 4 * 1024 * 1024) {
-          const isFl = filters.length === 1 && filters[0] === 'FlateDecode';
-          if (filters.length === 0 || isFl) {
-            if (tName !== 'Metadata' && subName !== 'XML' && tName !== 'FontFile') {
-              markGrayContent(objNum);
-              grayContentTargets.push({ objNum, start: parsed.streamFileStart, len: parsed.streamLen, isFlate: isFl });
-            }
-          }
-        }
-        if (
-          filters.length === 0 &&
+        const isFl = filters.length === 1 && filters[0] === 'FlateDecode';
+        const isRawNonImg = filters.length === 0;
+        const canDeflate =
+          isRawNonImg &&
           tName !== 'Metadata' &&
           parsed.streamLen >= 2048 &&
-          parsed.streamLen <= 8 * 1024 * 1024
+          parsed.streamLen <= 8 * 1024 * 1024;
+        if (
+          grayscale &&
+          parsed.streamLen >= 48 &&
+          parsed.streamLen <= 4 * 1024 * 1024 &&
+          (isRawNonImg || isFl) &&
+          tName !== 'Metadata' &&
+          subName !== 'XML' &&
+          subName !== 'Type1C' &&
+          tName !== 'FontFile' &&
+          !parsed.dictVal.map.has('Length1') &&
+          !parsed.dictVal.map.has('CMapName') &&
+          !parsed.dictVal.map.has('N')
         ) {
+          markGrayContent(objNum);
+          grayContentTargets.push({
+            objNum,
+            start: parsed.streamFileStart,
+            len: parsed.streamLen,
+            isFlate: isFl,
+            deflateIfUnchanged: canDeflate,
+          });
+          if (canDeflate) totalUncompressedNonImageBytes += parsed.streamLen;
+        } else if (canDeflate) {
           markDeflate(objNum);
           deflateTargets.push({ objNum, start: parsed.streamFileStart, len: parsed.streamLen });
           totalUncompressedNonImageBytes += parsed.streamLen;
@@ -2101,17 +2137,27 @@ export async function runUltraScaleDirectInThread(
               await handleAstFallback(objNum, genNum);
               continue;
             }
-            // Non-image stream: optionally mark for grayscale vector rewrite or deflate
+            // Non-image stream: optionally mark for grayscale vector rewrite or deflate (never duplicate work!)
             if (fast.streamLen >= 48 && fast.streamLen <= 8 * 1024 * 1024) {
               const hasFilter = indexOfBytes(fast.dictBytes, FILTER_KEY) >= 0;
-              if (grayscale && fast.streamLen <= 4 * 1024 * 1024) {
-                const isFl = hasFilter && indexOfBytes(fast.dictBytes, FLATE_DECODE) >= 0;
-                if (!hasFilter || isFl) {
-                  markGrayContent(objNum);
-                  grayContentTargets.push({ objNum, start: fast.streamFileStart, len: fast.streamLen, isFlate: isFl });
-                }
-              }
-              if (!hasFilter && fast.streamLen >= 2048) {
+              const canDeflate = !hasFilter && fast.streamLen >= 2048;
+              const isFl = hasFilter && indexOfBytes(fast.dictBytes, FLATE_DECODE) >= 0;
+              if (
+                grayscale &&
+                fast.streamLen <= 4 * 1024 * 1024 &&
+                (!hasFilter || isFl) &&
+                !isNonContentGraySkipStream(fast.dictBytes)
+              ) {
+                markGrayContent(objNum);
+                grayContentTargets.push({
+                  objNum,
+                  start: fast.streamFileStart,
+                  len: fast.streamLen,
+                  isFlate: isFl,
+                  deflateIfUnchanged: canDeflate,
+                });
+                if (canDeflate) totalUncompressedNonImageBytes += fast.streamLen;
+              } else if (canDeflate) {
                 markDeflate(objNum);
                 deflateTargets.push({ objNum, start: fast.streamFileStart, len: fast.streamLen });
                 totalUncompressedNonImageBytes += fast.streamLen;
@@ -2133,13 +2179,13 @@ export async function runUltraScaleDirectInThread(
 
     const nonImageRawBytes = Math.max(0, activeFile.size - totalCandidateImageBytes);
     const effectiveNonImageBytes = Math.max(0, nonImageRawBytes - Math.round(totalUncompressedNonImageBytes * 0.55));
+    // Always use crisp mipmap ('medium') downscaling on 4 GB+ phones, tablets, laptops & desktops
+    // so Balanced/Smallest text & Hindi matras match Smallpdf/iLovePDF clarity!
     const fastScale =
       !enhanceTextContrast &&
       !grayscale &&
       intent.tier !== 'max-quality' &&
-      (dev.isLowMemMobile ||
-        dev.is4GbMobile ||
-        activeFile.size >= 40 * 1024 * 1024);
+      dev.isLowMemMobile;
 
     // Phase 3: Stratified Calibration (~1-2 seconds)
     let useMozJpeg = intent.preferMozJpeg;
@@ -2148,9 +2194,20 @@ export async function runUltraScaleDirectInThread(
     let skipTightJpegCutoff = 0;
     let skipTightGrayJpegCutoff = 0;
     let calElapsedMs = 0;
+    const imageSeqReader =
+      !isLosslessMode && candidates.length > 0
+        ? new SequentialDiskReader(activeFile, dev.imageSeqBufBytes, true, true)
+        : null;
+    activeImageSeqReader = imageSeqReader;
 
     if (!isLosslessMode && candidates.length > 0) {
       const calStartMs = performance.now();
+      // Overlap initial sequential SSD read-ahead with Phase 3 calibration (zero cold-start stall in Phase 4!)
+      if (imageSeqReader) {
+        const firstStart = candidates[0].streamStart;
+        const firstLen = Math.min(candidates[0].streamLen, activeFile.size - firstStart);
+        if (firstLen > 0) void imageSeqReader.readRange(firstStart, firstLen).catch(() => {});
+      }
       activePool = new UltraScaleImageWorkerPool(dev.workerCount, dev.slotsPerWorker);
       await activePool.initSourceFile(activeFile);
       checkCancelled();
@@ -2236,12 +2293,12 @@ export async function runUltraScaleDirectInThread(
       checkCancelled();
       let picked = pickBest(calRes.origSum, calRes.profSums);
 
-      // Balanced stays on ultra-fast GPU-native unless it genuinely misses <50%; Smallest/B&W use MozJPEG
+      // Balanced stays on ultra-fast Native unless it misses <50% or drops below q=0.44; Smallest/Extreme upgrade below q=0.38 for Smallpdf/iLovePDF clarity!
       if (
         !useMozJpeg &&
-        ((intent.tier === 'balanced' && !picked.fitsCeiling) ||
+        ((intent.tier === 'balanced' && (!picked.fitsCeiling || picked.chosen.quality < 0.44)) ||
           ((intent.tier === 'smallest' || intent.tier === 'extreme' || intent.tier === 'target-size') &&
-            (!picked.fitsCeiling || picked.chosen.quality < 0.26)))
+            (!picked.fitsCeiling || picked.chosen.quality < 0.38)))
       ) {
         // MozJPEG compiles lazily per worker concurrently with disk reads/decodes (zero barrier!)
         const mozCal = await calibrateSamples(true);
@@ -2291,10 +2348,6 @@ export async function runUltraScaleDirectInThread(
     activeWriter = writer;
 
     const seqReader = new SequentialDiskReader(activeFile, dev.seqBufBytes, true);
-    const imageSeqReader =
-      !isLosslessMode && candidates.length > 0
-        ? new SequentialDiskReader(activeFile, dev.imageSeqBufBytes, true, true)
-        : null;
     const sharedHotReader = {
       readRangeSyncIfHot: (s: number, l: number) =>
         imageSeqReader?.peekSyncIfHot(s, l) ?? seqReader.readRangeSyncIfHot(s, l),
@@ -2449,11 +2502,11 @@ export async function runUltraScaleDirectInThread(
         let dimFloor = intent.minMaxDimPx;
         if (isMonoMode && !overCeilingPressure) {
           if (intent.tier === 'balanced' || intent.tier === 'bw-hq') {
-            qFloor = Math.max(qFloor, 0.32);
-            dimFloor = Math.max(dimFloor, 1000);
+            qFloor = Math.max(qFloor, 0.36);
+            dimFloor = Math.max(dimFloor, 1120);
           } else if (intent.tier === 'smallest') {
-            qFloor = Math.max(qFloor, 0.2);
-            dimFloor = Math.max(dimFloor, 760);
+            qFloor = Math.max(qFloor, 0.22);
+            dimFloor = Math.max(dimFloor, 780);
           }
         }
         // Prevent Balanced from ballooning to wasteful q=0.88 / 2233px
@@ -2525,15 +2578,16 @@ export async function runUltraScaleDirectInThread(
         if (!pair) return 'none';
         if (cand.srcWidth > dimEff * 1.06 || cand.srcHeight > dimEff * 1.06) return 'none';
         if (expectedOrigDone > 1024 * 1024 && overCeilingPressure) return 'none';
+        let nearCeilingLock = false;
         if (expectedOrigDone > 1024 * 1024) {
           const proj = effectiveNonImageBytes + actualCompDone + Math.max(0, totalCandidateImageBytes - expectedOrigDone) * (actualCompDone / expectedOrigDone);
           const ceil = intent.hardCeilingBytes ?? activeFile.size * 0.492;
-          if (proj > ceil * 0.985) return 'none';
+          if (proj > ceil * 0.985) nearCeilingLock = true;
         }
         const maxFrac = !grayscale && !enhanceTextContrast && qEff >= 0.68 ? 0.92 : 0.65;
         if (skippedFastBytes + cand.streamLen > totalCandidateImageBytes * maxFrac) return 'none';
 
-        if (cand.streamKind === 'dct') {
+        if (!nearCeilingLock && cand.streamKind === 'dct') {
           const cut = grayscale && !enhanceTextContrast && isNativeGray
             ? skipTightGrayJpegCutoff
             : isNativeGray
@@ -2552,6 +2606,11 @@ export async function runUltraScaleDirectInThread(
           const sk = pair.sk[bin];
           const op = pair.op[bin];
           const tot = sk + op;
+          if (nearCeilingLock) {
+            // Even near the ceiling, skip bins proven >=96% uncompressible (probe every 24) to avoid 100% wasted re-encodes
+            if (tot >= 16 && sk / tot >= 0.96 && ++histProbeCounter % 24 !== 0) return 'tight';
+            return 'none';
+          }
           const minSamples = pair.isExpensive ? 3 : 4;
           const minRate = pair.isExpensive ? 0.8 : 0.85;
           let skip = (tot >= minSamples && sk / tot >= minRate) || (sk >= 3 && op === 0);
@@ -2781,13 +2840,12 @@ export async function runUltraScaleDirectInThread(
           const item = deflateTargets[nextDeflateIdx++];
           pendingDeflateBytes += item.len;
           pendingDeflateBytesMap.set(item.objNum, item.len);
-          // Turbo hot-buffer zero-seek feed: transfer already-buffered slices instead of competing disk seeks
+          // Turbo hot-buffer zero-seek feed: transfer already-buffered slices (up to 1 MB) instead of competing disk seeks
           let rawCopy: ArrayBuffer | undefined;
-          if (item.len > 0 && item.len <= 512 * 1024) {
+          if (item.len > 0 && item.len <= 1024 * 1024) {
             const hot = sharedHotReader.readRangeSyncIfHot(item.start, item.len);
             if (hot && hot.byteLength === item.len) {
-              rawCopy = new ArrayBuffer(hot.byteLength);
-              new Uint8Array(rawCopy).set(hot);
+              rawCopy = hot.slice().buffer;
             }
           }
           const p = activePool
@@ -2817,11 +2875,10 @@ export async function runUltraScaleDirectInThread(
           pendingGrayBytes += item.len;
           pendingGrayBytesMap.set(item.objNum, item.len);
           let rawCopy: ArrayBuffer | undefined;
-          if (item.len > 0 && item.len <= 512 * 1024) {
+          if (item.len > 0 && item.len <= 1024 * 1024) {
             const hot = sharedHotReader.readRangeSyncIfHot(item.start, item.len);
             if (hot && hot.byteLength === item.len) {
-              rawCopy = new ArrayBuffer(hot.byteLength);
-              new Uint8Array(rawCopy).set(hot);
+              rawCopy = hot.slice().buffer;
             }
           }
           const p = activePool
@@ -2833,6 +2890,7 @@ export async function runUltraScaleDirectInThread(
                 fileLen: rawCopy ? undefined : item.len,
                 isFlate: item.isFlate,
                 enhanceTextContrast,
+                deflateIfUnchanged: item.deflateIfUnchanged,
               } satisfies Omit<UltraImageGrayscaleContentJob, 'id'>,
               rawCopy ? [rawCopy] : undefined
             )
@@ -2870,7 +2928,7 @@ export async function runUltraScaleDirectInThread(
                 : intent.tier === 'bw-hq'
                   ? activeFile.size * 0.3
                   : (intent.goalBytes ?? activeFile.size * 0.46) * 0.88;
-        const minScaleNudge = intent.tier === 'balanced' ? 0.62 : intent.tier === 'max-quality' ? 0.88 : intent.tier === 'bw-hq' ? 0.72 : 0.5;
+        const minScaleNudge = intent.tier === 'balanced' ? 0.68 : intent.tier === 'max-quality' ? 0.88 : intent.tier === 'bw-hq' ? 0.74 : 0.56;
         overCeilingPressure = proj > ceiling * 1.03;
 
         if (proj > ceiling * 1.005) {
@@ -2974,9 +3032,16 @@ export async function runUltraScaleDirectInThread(
         if (cand) {
           let p = inFlightMap.get(objNum);
           while (!cancelled && !p && !isFastSkipped(objNum) && nextDispatchCandIdx < candidates.length) {
+            const prevDispatch = nextDispatchCandIdx;
             await triggerImagePump();
             checkCancelled();
             p = inFlightMap.get(objNum);
+            if (!p && !isFastSkipped(objNum) && nextDispatchCandIdx === prevDispatch) {
+              if (inFlightMap.size === 0) break;
+              await Promise.race(inFlightMap.values()).catch(() => {});
+              checkCancelled();
+              p = inFlightMap.get(objNum);
+            }
           }
           if (isFastSkipped(objNum)) {
             clearFastSkipped(objNum);
@@ -3358,6 +3423,7 @@ export async function runUltraScaleDirectInThread(
   } finally {
     unregisterCancel();
     activePool?.dispose();
+    activeImageSeqReader?.release();
     for (const b of tempOpfsBlobs) {
       void (b as { release?: () => Promise<void> }).release?.().catch?.(() => {});
     }

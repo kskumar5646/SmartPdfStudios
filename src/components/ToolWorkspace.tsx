@@ -427,7 +427,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   // Compression Settings (कंप्रेस पीडीएफ / Compress PDF)
   const [compressGrayscale, setCompressGrayscale] = useState<boolean>(false);
   const [compressMode, setCompressMode] = useState<'smart-hybrid' | 'lossless' | 'raster-compress' | 'target-size'>('smart-hybrid');
-  const [compressDpi, setCompressDpi] = useState<number>(150);
+  const [compressDpi, setCompressDpi] = useState<number>(144);
   const [compressTargetValue, setCompressTargetValue] = useState<number>(500);
   const [compressTargetInput, setCompressTargetInput] = useState<string>('500');
   const [compressTargetUnit, setCompressTargetUnit] = useState<'KB' | 'MB'>('KB');
@@ -1064,6 +1064,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setOrganizeThumbnails({});
     setOrganizePlan([]);
     setImageOutputFilename('');
+    if (tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') {
+      setQuality(0.75);
+      setCompressDpi(144);
+      setCompressMode('smart-hybrid');
+    }
     if (tool.id === 'html-to-pdf') {
       const chainedHtml = initialFiles?.[0];
       if (chainedHtml && /\.(html?|txt)$/i.test(chainedHtml.name)) {
@@ -13638,8 +13643,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setQuality(0.78);
-                        setCompressDpi(150);
+                        setQuality(0.75);
+                        setCompressDpi(144);
                         setCompressMode('smart-hybrid');
                         setCompressGrayscale(false);
                         setCompressStripMetadata(true);
@@ -13669,16 +13674,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         id: 'recommended',
                         title: t.ws.balanced,
                         desc: tx('Under 50% size with sharpest mixed text & photo quality'),
-                        q: 0.78,
-                        d: 150,
+                        q: 0.75,
+                        d: 144,
                         m: 'smart-hybrid' as const,
                       },
                       {
                         id: 'extreme',
                         title: t.ws.smallestSize,
                         desc: tx('10–15% target size with crisp anti-blur readability'),
-                        q: 0.5,
-                        d: 96,
+                        q: 0.58,
+                        d: 120,
                         m: 'raster-compress' as const,
                       },
                       {
@@ -13835,7 +13840,16 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       <button
                         key={eng.id}
                         type="button"
-                        onClick={() => setCompressMode(eng.id)}
+                        onClick={() => {
+                          setCompressMode(eng.id);
+                          if (eng.id === 'smart-hybrid') {
+                            setQuality(0.75);
+                            setCompressDpi(144);
+                          } else if (eng.id === 'raster-compress') {
+                            setQuality(0.58);
+                            setCompressDpi(120);
+                          }
+                        }}
                         className={`p-2 rounded-xl text-left border transition cursor-pointer ${
                           compressMode === eng.id
                             ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:text-white shadow-sm'
@@ -14375,8 +14389,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                           <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">DPI</span>
                         </div>
                       </div>
-                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1">
-                        {[72, 96, 120, 150, 200, 300].map((d) => (
+                      <div className="grid grid-cols-4 sm:grid-cols-7 gap-1">
+                        {[72, 96, 120, 144, 150, 200, 300].map((d) => (
                           <button
                             key={d}
                             type="button"

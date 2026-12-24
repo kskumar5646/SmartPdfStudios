@@ -15,7 +15,6 @@
  */
 
 import {
-  applyFastGrayscaleCleanAndSharpenRgba,
   applySubtleDownscaleSharpenRgba,
   cleanDocumentPaperRgba,
   encodeRgbaWithMozJpegWasm,
@@ -106,6 +105,7 @@ export interface UltraImageGrayscaleContentJob {
   fileLen?: number;
   isFlate: boolean;
   enhanceTextContrast?: boolean;
+  deflateIfUnchanged?: boolean;
 }
 
 export interface UltraImageInitFileJob {
@@ -236,22 +236,6 @@ function releaseSlot(idx: number): void {
   const waiter = slotWaiters.shift();
   if (waiter) waiter(idx);
   else if (idx < activeSlotCount) freeSlots.push(idx);
-}
-
-function getSlotCanvas(
-  slot: CanvasSlot,
-  w: number,
-  h: number
-): { canvas: OffscreenCanvas; ctx: OffscreenCanvasRenderingContext2D } | null {
-  if (typeof OffscreenCanvas === 'undefined') return null;
-  if (!slot.canvas || !slot.ctx) {
-    slot.canvas = new OffscreenCanvas(w, h);
-    slot.ctx = slot.canvas.getContext('2d', { alpha: false });
-  } else if (slot.canvas.width !== w || slot.canvas.height !== h) {
-    slot.canvas.width = w;
-    slot.canvas.height = h;
-  }
-  return slot.ctx ? { canvas: slot.canvas, ctx: slot.ctx } : null;
 }
 
 function getSlotCpuCanvas(
@@ -808,11 +792,11 @@ function tryDirectBoxDownsampleRgba(
     for (let dx = 0; dx < dstW; dx++) {
       const s0 = Math.floor(dx * scaleX);
       sx0Arr[dx] = s0;
-      sx1Arr[dx] = Math.min(srcW, Math.max(s0 + 1, Math.min(s0 + 4, Math.ceil((dx + 1) * scaleX))));
+      sx1Arr[dx] = Math.min(srcW, Math.max(s0 + 1, Math.min(s0 + 16, Math.ceil((dx + 1) * scaleX))));
     }
     for (let dy = 0; dy < dstH; dy++) {
       const sy0 = Math.floor(dy * scaleY);
-      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
+      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 16, Math.ceil((dy + 1) * scaleY))));
       const dstRowPx = dy * dstW;
       for (let dx = 0; dx < dstW; dx++) {
         const sx0 = sx0Arr[dx];
@@ -860,7 +844,7 @@ function tryDirectBoxDownsampleRgba(
   for (let dx = 0; dx < dstW; dx++) {
     const s0 = Math.floor(dx * scaleX);
     sx0Arr[dx] = s0;
-    sx1Arr[dx] = Math.min(srcW, Math.max(s0 + 1, Math.min(s0 + 4, Math.ceil((dx + 1) * scaleX))));
+    sx1Arr[dx] = Math.min(srcW, Math.max(s0 + 1, Math.min(s0 + 16, Math.ceil((dx + 1) * scaleX))));
   }
 
   if (job.colorType === 'indexed' && job.palette && job.palette.length > 0) {
@@ -870,7 +854,7 @@ function tryDirectBoxDownsampleRgba(
     const maxEntry = Math.max(0, Math.floor(pal.byteLength / baseComps) - 1);
     for (let dy = 0; dy < dstH; dy++) {
       const sy0 = Math.floor(dy * scaleY);
-      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
+      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 16, Math.ceil((dy + 1) * scaleY))));
       const dstRowPx = dy * dstW;
       for (let dx = 0; dx < dstW; dx++) {
         const sx0 = sx0Arr[dx];
@@ -919,7 +903,7 @@ function tryDirectBoxDownsampleRgba(
     const rowStride = srcW * 3;
     for (let dy = 0; dy < dstH; dy++) {
       const sy0 = Math.floor(dy * scaleY);
-      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
+      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 16, Math.ceil((dy + 1) * scaleY))));
       const dstRowPx = dy * dstW;
       for (let dx = 0; dx < dstW; dx++) {
         const sx0 = sx0Arr[dx];
@@ -958,7 +942,7 @@ function tryDirectBoxDownsampleRgba(
   if (spp === 1) {
     for (let dy = 0; dy < dstH; dy++) {
       const sy0 = Math.floor(dy * scaleY);
-      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
+      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 16, Math.ceil((dy + 1) * scaleY))));
       const dstRowPx = dy * dstW;
       for (let dx = 0; dx < dstW; dx++) {
         const sx0 = sx0Arr[dx];
@@ -991,7 +975,7 @@ function tryDirectBoxDownsampleRgba(
   const rowStride = srcW * 4;
   for (let dy = 0; dy < dstH; dy++) {
     const sy0 = Math.floor(dy * scaleY);
-    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 16, Math.ceil((dy + 1) * scaleY))));
     const dstRowPx = dy * dstW;
     for (let dx = 0; dx < dstW; dx++) {
       const sx0 = sx0Arr[dx];
@@ -1222,6 +1206,125 @@ async function decodeToImageBitmap(
   return await createBitmapFast(new ImageData(rgba, w, h), resizeDims, job.fastScale);
 }
 
+// Studio Document B&W Tone LUTs (balanced for razor-sharp text + natural photo/table midtones!)
+// - STUDIO_BW_HQ_LUT: clean pure-white paper (>=228), smooth anti-aliased shoulder (202..228),
+//   rich dark ink (gamma 1.28 instead of harsh 1.58) so fine Hindi matras, shaded tables & photos stay crisp!
+// - STUDIO_GRAY_CLEAN_LUT: lifts faint scan haze (>=238) cleanly to white with gentle gamma 1.14.
+const STUDIO_BW_HQ_LUT = new Uint8Array(256);
+const STUDIO_GRAY_CLEAN_LUT = new Uint8Array(256);
+for (let v = 0; v < 256; v++) {
+  if (v >= 228) {
+    STUDIO_BW_HQ_LUT[v] = 255;
+  } else if (v >= 202) {
+    const t = (v - 202) / 26;
+    const base = 255 * Math.pow((202 - 14) / 214, 1.28);
+    const smooth = t * t * (3 - 2 * t);
+    STUDIO_BW_HQ_LUT[v] = Math.min(255, Math.max(0, Math.round(base + (255 - base) * smooth)));
+  } else if (v <= 20) {
+    STUDIO_BW_HQ_LUT[v] = 0;
+  } else {
+    const norm = Math.max(0, (v - 14) / 214);
+    STUDIO_BW_HQ_LUT[v] = Math.min(255, Math.max(0, Math.round(255 * Math.pow(norm, 1.28))));
+  }
+
+  if (v >= 238) {
+    STUDIO_GRAY_CLEAN_LUT[v] = 255;
+  } else if (v >= 220) {
+    const t = (v - 220) / 18;
+    const base = 255 * Math.pow(220 / 238, 1.14);
+    const smooth = t * t * (3 - 2 * t);
+    STUDIO_GRAY_CLEAN_LUT[v] = Math.min(255, Math.max(0, Math.round(base + (255 - base) * smooth)));
+  } else if (v <= 12) {
+    STUDIO_GRAY_CLEAN_LUT[v] = 0;
+  } else {
+    STUDIO_GRAY_CLEAN_LUT[v] = Math.min(255, Math.max(0, Math.round(255 * Math.pow(v / 238, 1.14))));
+  }
+}
+
+function applyStudioBwCleanAndSharpenRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  enhanceTextContrast: boolean,
+  sharpenStrength: number,
+  inputIsAlreadyGray: boolean,
+  lumScratch?: Uint8Array
+): void {
+  const totalPx = width * height;
+  if (totalPx <= 0 || rgba.byteLength < totalPx * 4) return;
+  const lut = enhanceTextContrast ? STUDIO_BW_HQ_LUT : STUDIO_GRAY_CLEAN_LUT;
+
+  if (sharpenStrength <= 0 || width < 4 || height < 4) {
+    const len = totalPx * 4;
+    if (inputIsAlreadyGray) {
+      for (let o = 0; o < len; o += 4) {
+        const m = lut[rgba[o]];
+        rgba[o] = m;
+        rgba[o + 1] = m;
+        rgba[o + 2] = m;
+      }
+    } else {
+      for (let o = 0; o < len; o += 4) {
+        const m = lut[(77 * rgba[o] + 150 * rgba[o + 1] + 29 * rgba[o + 2]) >> 8];
+        rgba[o] = m;
+        rgba[o + 1] = m;
+        rgba[o + 2] = m;
+      }
+    }
+    return;
+  }
+
+  const lum =
+    lumScratch && lumScratch.length >= totalPx
+      ? lumScratch.subarray(0, totalPx)
+      : new Uint8Array(totalPx);
+
+  if (inputIsAlreadyGray) {
+    for (let p = 0, o = 0; p < totalPx; p++, o += 4) {
+      const m = lut[rgba[o]];
+      lum[p] = m;
+      rgba[o] = m;
+      rgba[o + 1] = m;
+      rgba[o + 2] = m;
+    }
+  } else {
+    for (let p = 0, o = 0; p < totalPx; p++, o += 4) {
+      const m = lut[(77 * rgba[o] + 150 * rgba[o + 1] + 29 * rgba[o + 2]) >> 8];
+      lum[p] = m;
+      rgba[o] = m;
+      rgba[o + 1] = m;
+      rgba[o + 2] = m;
+    }
+  }
+
+  // Halo-free mild document sharpen: deadzone |diff|<=5 & clamp +-14 prevents MozJPEG ringing noise on white paper
+  const rowStride = width;
+  const maxY = height - 1;
+  const maxX = width - 1;
+  const mulFixed = Math.round(sharpenStrength * 256);
+
+  for (let y = 1; y < maxY; y++) {
+    const row = y * rowStride;
+    for (let x = 1; x < maxX; x++) {
+      const idx = row + x;
+      const c = lum[idx];
+      const avg4 = (lum[idx - 1] + lum[idx + 1] + lum[idx - rowStride] + lum[idx + rowStride]) >> 2;
+      const diff = c - avg4;
+      if (diff <= 5 && diff >= -5) continue;
+      let boost = (diff * mulFixed + 128) >> 8;
+      if (boost > 14) boost = 14;
+      else if (boost < -14) boost = -14;
+      let nv = c + boost;
+      if (nv > 255) nv = 255;
+      else if (nv < 0) nv = 0;
+      const o = idx * 4;
+      rgba[o] = nv;
+      rgba[o + 1] = nv;
+      rgba[o + 2] = nv;
+    }
+  }
+}
+
 async function encodeRawRgbaWithMozJpeg(
   rgba: Uint8ClampedArray,
   outW: number,
@@ -1234,24 +1337,43 @@ async function encodeRawRgbaWithMozJpeg(
     cleanPaper: boolean;
     sharpenBoost: boolean;
     crispChroma?: boolean;
+    knownGray?: boolean;
   },
   slot?: CanvasSlot
 ): Promise<{ buffer: ArrayBuffer; outW: number; outH: number; colorSpace: 'DeviceRGB' | 'DeviceGray' } | null> {
-  const isMono = opts.grayscale || isRgbaEffectivelyGrayscale(rgba, outW, outH);
+  const inputIsGray = Boolean(opts.knownGray);
+  const isMono = opts.grayscale || inputIsGray || isRgbaEffectivelyGrayscale(rgba, outW, outH);
   const lumScratch = slot ? getSlotLumScratch(slot, outW * outH) : undefined;
-  if (isMono && (opts.cleanPaper || opts.enhanceTextContrast || opts.sharpenBoost)) {
-    const sharpStr = opts.sharpenBoost ? 0.34 : downscaleRatio < 0.85 ? 0.2 : opts.enhanceTextContrast ? 0.18 : 0;
-    applyFastGrayscaleCleanAndSharpenRgba(rgba, outW, outH, Boolean(opts.enhanceTextContrast), sharpStr, lumScratch);
+  if (isMono && (opts.grayscale || opts.cleanPaper || opts.enhanceTextContrast)) {
+    const sharpStr =
+      downscaleRatio < 0.88
+        ? opts.sharpenBoost
+          ? 0.18
+          : 0.14
+        : opts.enhanceTextContrast
+          ? 0.1
+          : opts.sharpenBoost
+            ? 0.12
+            : 0;
+    applyStudioBwCleanAndSharpenRgba(
+      rgba,
+      outW,
+      outH,
+      Boolean(opts.enhanceTextContrast),
+      sharpStr,
+      inputIsGray,
+      lumScratch
+    );
   } else {
     if (opts.cleanPaper || opts.enhanceTextContrast) {
       cleanDocumentPaperRgba(rgba, {
-        grayscale: isMono,
+        grayscale: false,
         enhanceTextContrast: Boolean(opts.enhanceTextContrast),
         cleanPaperBackground: Boolean(opts.cleanPaper),
       });
     }
     if (opts.sharpenBoost || downscaleRatio < 0.85) {
-      applySubtleDownscaleSharpenRgba(rgba, outW, outH, opts.sharpenBoost ? 0.34 : 0.2, lumScratch);
+      applySubtleDownscaleSharpenRgba(rgba, outW, outH, opts.sharpenBoost ? 0.22 : 0.16, lumScratch);
     }
   }
   const encoded = await encodeRgbaWithMozJpegWasm(rgba, outW, outH, {
@@ -1290,6 +1412,7 @@ async function encodeBitmap(
     sharpenBoost: boolean;
     fastScale: boolean;
     crispChroma?: boolean;
+    knownGray?: boolean;
   }
 ): Promise<{ buffer: ArrayBuffer; outW: number; outH: number; colorSpace: 'DeviceRGB' | 'DeviceGray' } | null> {
   const { outW, outH, downscaleRatio } = computeTargetDimensions(srcW, srcH, profile.maxDimPx, profile.scaleFactor);
@@ -1308,7 +1431,7 @@ async function encodeBitmap(
     } else {
       ctx.imageSmoothingEnabled = !isUnscaled;
       if (!isUnscaled) ctx.imageSmoothingQuality = opts.fastScale ? 'low' : 'medium';
-      if (needsFilter) ctx.filter = 'contrast(1.16) brightness(1.02)';
+      if (needsFilter) ctx.filter = 'contrast(1.14) brightness(1.02)';
       ctx.drawImage(bitmap, 0, 0, outW, outH);
       if (needsFilter) ctx.filter = 'none';
     }
@@ -1359,6 +1482,7 @@ async function measureBitmapEncodedSize(
     sharpenBoost: boolean;
     fastScale: boolean;
     crispChroma?: boolean;
+    knownGray?: boolean;
   }
 ): Promise<number> {
   if (opts.useMozJpeg) {
@@ -1378,7 +1502,7 @@ async function measureBitmapEncodedSize(
   } else {
     ctx.imageSmoothingEnabled = !isUnscaled;
     if (!isUnscaled) ctx.imageSmoothingQuality = opts.fastScale ? 'low' : 'medium';
-    if (needsFilter) ctx.filter = 'contrast(1.16) brightness(1.02)';
+    if (needsFilter) ctx.filter = 'contrast(1.14) brightness(1.02)';
     ctx.drawImage(bitmap, 0, 0, outW, outH);
     if (needsFilter) ctx.filter = 'none';
   }
@@ -1422,7 +1546,8 @@ function convertContentStreamBytesToGray(raw: Uint8Array, enhanceContrast: boole
   let changed = false;
   const lum = (r: number, g: number, b: number) => {
     let v = Math.max(0, Math.min(1, 0.299 * r + 0.587 * g + 0.114 * b));
-    if (enhanceContrast) v = v < 0.42 ? v * 0.4 : v > 0.85 ? 1 : v;
+    // Preserve light-gray table tints/borders (snap only >=0.93 to white) while deepening dark text cleanly
+    if (enhanceContrast) v = v < 0.45 ? v * 0.52 : v > 0.93 ? 1 : v;
     return v.toFixed(3);
   };
   RE_GRAY_RGB.lastIndex = 0;
@@ -1500,6 +1625,22 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
       const plain = job.isFlate ? await inflateNative(raw) : raw;
       const grayPlain = convertContentStreamBytesToGray(plain, Boolean(job.enhanceTextContrast));
       if (!grayPlain) {
+        if (!job.isFlate && job.deflateIfUnchanged && raw.byteLength >= 2048) {
+          const outBuffer = await deflateNativeBuffer(raw, false);
+          if (outBuffer) {
+            ctxSelf.postMessage(
+              {
+                kind: 'grayscale-content',
+                id: job.id,
+                ok: true,
+                outBuffer,
+                outFlate: true,
+              } satisfies UltraImageGrayscaleContentReply,
+              [outBuffer]
+            );
+            return;
+          }
+        }
         ctxSelf.postMessage({ kind: 'grayscale-content', id: job.id, ok: false } satisfies UltraImageGrayscaleContentReply);
         return;
       }
@@ -1571,6 +1712,7 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
               cleanPaper: job.cleanPaper,
               sharpenBoost: job.sharpenBoost,
               crispChroma: job.crispChroma,
+              knownGray: job.colorType === 'gray' || (job.colorType === 'indexed' && job.paletteBase === 'gray'),
             },
             slot
           );
@@ -1668,6 +1810,7 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
         sharpenBoost: job.sharpenBoost,
         fastScale: calFastScale,
         crispChroma: job.crispChroma,
+        knownGray: job.colorType === 'gray' || (job.colorType === 'indexed' && job.paletteBase === 'gray'),
       };
       for (const p of job.profiles) {
         const sz = await measureBitmapEncodedSize(bitmap, slot, srcW, srcH, p, calOpts);
@@ -1691,6 +1834,7 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
         sharpenBoost: job.sharpenBoost,
         fastScale: job.fastScale,
         crispChroma: job.crispChroma,
+        knownGray: job.colorType === 'gray' || (job.colorType === 'indexed' && job.paletteBase === 'gray'),
       }
     );
 

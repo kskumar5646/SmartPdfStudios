@@ -504,11 +504,71 @@ function pdfjsAssetsPlugin(): Plugin {
   };
 }
 
+function wasmCodecsAssetsPlugin(): Plugin {
+  const assetMap: Record<string, string> = {
+    'mupdf-wasm.wasm': path.resolve(__dirname, 'node_modules/mupdf/dist/mupdf-wasm.wasm'),
+    'squoosh_png_bg.wasm': path.resolve(__dirname, 'node_modules/@jsquash/png/codec/pkg/squoosh_png_bg.wasm'),
+  };
+
+  const serveWasmAsset = (
+    req: { url?: string; method?: string },
+    res: { statusCode: number; setHeader: (name: string, value: string) => void; end: (chunk?: Uint8Array | string) => void },
+    next: () => void
+  ) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    const requestPath = (req.url || '').split('?')[0];
+    if (!requestPath.startsWith('/wasm/')) {
+      next();
+      return;
+    }
+    const fileName = requestPath.slice('/wasm/'.length);
+    const fullPath = assetMap[fileName];
+    if (!fullPath || !fs.existsSync(fullPath)) {
+      next();
+      return;
+    }
+    const data = fs.readFileSync(fullPath);
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/wasm');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.end(req.method === 'HEAD' ? '' : data);
+  };
+
+  return {
+    name: 'mupdf-and-png-wasm-assets',
+    configureServer(server) {
+      server.middlewares.use(serveWasmAsset);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(serveWasmAsset);
+    },
+    generateBundle() {
+      for (const [fileName, fullPath] of Object.entries(assetMap)) {
+        if (!fs.existsSync(fullPath)) continue;
+        this.emitFile({
+          type: 'asset',
+          fileName: `wasm/${fileName}`,
+          source: fs.readFileSync(fullPath),
+        });
+      }
+    },
+  };
+}
+
 export default defineConfig(() => {
   const resolvedBase = normalizeBasePath(process.env.VITE_BASE_PATH);
   return {
     base: resolvedBase,
-    plugins: [react(), tailwindcss(), dynamicSitemapPlugin(resolvedBase), pdfjsAssetsPlugin()],
+    plugins: [
+      react(),
+      tailwindcss(),
+      dynamicSitemapPlugin(resolvedBase),
+      pdfjsAssetsPlugin(),
+      wasmCodecsAssetsPlugin(),
+    ],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
@@ -527,7 +587,7 @@ export default defineConfig(() => {
         'tesseract.js',
         'qpdf-run',
       ],
-      exclude: ['onnxruntime-web'],
+      exclude: ['onnxruntime-web', 'mupdf', '@jsquash/png'],
     },
     build: {
       sourcemap: false,
@@ -557,6 +617,7 @@ export default defineConfig(() => {
       },
     },
     worker: {
+      format: 'es',
       rollupOptions: {
         output: {
           entryFileNames: 'assets/w-[hash].js',

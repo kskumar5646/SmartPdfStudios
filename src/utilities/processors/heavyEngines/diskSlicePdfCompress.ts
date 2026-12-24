@@ -38,7 +38,7 @@ export interface DiskImageTranscodeRequest {
   sourceFile?: File;
   fileStart?: number;
   fileLen?: number;
-  streamKind: 'dct' | 'flate-dct' | 'a85-dct' | 'jpx' | 'flate' | 'raw';
+  streamKind: 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'jpx' | 'flate' | 'raw';
   srcWidth: number;
   srcHeight: number;
   colorType: 'rgb' | 'gray' | 'cmyk' | 'indexed';
@@ -60,6 +60,7 @@ export interface DiskImageTranscodeRequest {
   allowGpuCanvas?: boolean;
   sharpenBoost?: boolean;
   autoMonoDetect?: boolean;
+  useMozJpeg?: boolean;
 }
 
 export interface DiskImageCalibrateBatchRequest {
@@ -67,7 +68,7 @@ export interface DiskImageCalibrateBatchRequest {
   sourceFile?: File;
   fileStart?: number;
   fileLen?: number;
-  streamKind: 'dct' | 'flate-dct' | 'a85-dct' | 'jpx' | 'flate' | 'raw';
+  streamKind: 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'jpx' | 'flate' | 'raw';
   srcWidth: number;
   srcHeight: number;
   colorType: 'rgb' | 'gray' | 'cmyk' | 'indexed';
@@ -80,6 +81,10 @@ export interface DiskImageCalibrateBatchRequest {
   grayscale?: boolean;
   enhanceTextContrast?: boolean;
   fastGiantDecode?: boolean;
+  autoMonoDetect?: boolean;
+  useMozJpeg?: boolean;
+  sharpenBoost?: boolean;
+  crispChroma?: boolean;
   points: Array<{ maxEdge: number; quality: number }>;
 }
 
@@ -120,7 +125,13 @@ export interface DiskSliceCompressEncoderSession {
   /** Full off-main-thread decode + hardware resize + sharpen + JPEG encode */
   transcodeDiskImage?: (
     req: DiskImageTranscodeRequest
-  ) => Promise<{ bytes: Uint8Array; width: number; height: number; isGrayscale: boolean } | null>;
+  ) => Promise<{
+    bytes: Uint8Array;
+    width: number;
+    height: number;
+    isGrayscale: boolean;
+    isBit1Flate?: boolean;
+  } | null>;
   /** Single-decode multi-point calibration in worker (decodes sample ONCE, measures all anchor points in RAM) */
   calibrateDiskImageBatch?: (req: DiskImageCalibrateBatchRequest) => Promise<number[] | null>;
 }
@@ -144,6 +155,8 @@ export interface DiskSliceCompressOptions {
     batchSize: number;
     cooldownMs?: number;
   };
+  /** Normal Compressor >= 60 MB profile: iLovePDF Pro / Smallpdf Pro parity (~18–22% size on 300–500 MB+ scans with crisp text & white paper) */
+  normalHeavyProfile?: boolean;
   /** Optional user-picked OS FileSystemFileHandle for Direct-to-Disk streaming (Compress by Part ONLY) */
   directFileHandle?: FileSystemFileHandle;
   encoderSession: DiskSliceCompressEncoderSession;
@@ -170,7 +183,7 @@ interface ImageStreamCandidate {
   dictBytes: Uint8Array;
   width: number;
   height: number;
-  kind: 'dct' | 'flate-dct' | 'a85-dct' | 'jpx' | 'flate' | 'raw';
+  kind: 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'jpx' | 'flate' | 'raw';
   colorType: 'rgb' | 'gray' | 'cmyk' | 'indexed';
   indexedPalette?: Uint8Array;
   indexedBaseComps?: 1 | 3;
@@ -179,6 +192,8 @@ interface ImageStreamCandidate {
   predictorColors: number;
   predictorColumns: number;
   preservedEntries: string; // e.g. /SMask 45 0 R /Interpolate true
+  /** Optional CTM-derived max pixel edge based on actual drawn physical size on the page */
+  ctmMaxEdge?: number;
 }
 
 interface ActiveDiskObject {
@@ -247,6 +262,7 @@ async function resolveStreamKindFromFilter(
   if (names.length === 2) {
     if (names[0] === 'FlateDecode' && names[1] === 'DCTDecode') return 'flate-dct';
     if (names[0] === 'ASCII85Decode' && names[1] === 'DCTDecode') return 'a85-dct';
+    if (names[0] === 'ASCIIHexDecode' && names[1] === 'DCTDecode') return 'ahex-dct';
     return null;
   }
   return null;
@@ -970,7 +986,9 @@ export async function compressPdfDiskSlicedEngine(
   // Only skip < 64 KB icons when avg bytes/page >= 500 KB; otherwise scan >= 10–28 KB so Tier 1 captures the whole PDF!
   const avgBytesPerPage = file.size / Math.max(1, totalPages);
   const MIN_CANDIDATE_BYTES =
-    Boolean(options.parallelParts) && !options.grayscale && !options.enhanceTextContrast
+    Boolean(options.normalHeavyProfile)
+      ? 4 * 1024
+      : Boolean(options.parallelParts) && !options.grayscale && !options.enhanceTextContrast
       ? file.size >= 1024 * 1024 * 1024
         ? avgBytesPerPage >= 500 * 1024
           ? 64 * 1024
@@ -1060,7 +1078,11 @@ export async function compressPdfDiskSlicedEngine(
       parsed.dictBytes,
       dict.get('ColorSpace'),
       iccCache,
-      streamKind === 'dct' || streamKind === 'flate-dct' || streamKind === 'a85-dct' || streamKind === 'jpx'
+      streamKind === 'dct' ||
+      streamKind === 'flate-dct' ||
+      streamKind === 'a85-dct' ||
+      streamKind === 'ahex-dct' ||
+      streamKind === 'jpx'
         ? 'rgb'
         : undefined,
       Boolean(options.parallelParts) && (streamKind === 'flate' || streamKind === 'raw')
@@ -1203,13 +1225,17 @@ export async function compressPdfDiskSlicedEngine(
     options.mode === 'target-size' && Boolean(options.targetSizeBytes && options.targetSizeBytes > 0);
   const hasPassedTarget = Boolean(options.targetSizeBytes && options.targetSizeBytes > 0);
 
+  const isNormalHeavy = Boolean(options.normalHeavyProfile) && !isStrictTarget;
   const nonImageBytes = Math.max(16384, file.size - totalCandidateImageBytes);
+  // Pure quality-per-byte Normal Compressor uses NO fixed % ratio target (only used as OPFS initial size hint)
   const goalTotalBytes = isStrictTarget
     ? Math.max(16384, Math.floor(options.targetSizeBytes! * 0.96))
     : isMaxQuality
     ? Math.round(file.size * 0.78) // Print-sharp maximum quality: preserve detail while shedding 15–25% bloat
     : hasPassedTarget
     ? Math.max(16384, Math.round(options.targetSizeBytes!))
+    : isNormalHeavy
+    ? Math.round(file.size * 0.25)
     : isSmallest
     ? Math.round(file.size * (options.smallestTextPriority ? 0.16 : 0.145)) // Smallest: reliably 10–20% with crisp text
     : isTransform
@@ -1223,12 +1249,14 @@ export async function compressPdfDiskSlicedEngine(
   //    mathematically reach the target -> hand off immediately to the rolling page-stream engine!
   if (
     Boolean(options.parallelParts) &&
+    !isNormalHeavy &&
     options.grayscale &&
     totalCandidateImageBytes < file.size * 0.55
   ) {
     return null;
   }
-  if (!isMaxQuality && nonImageBytes >= goalTotalBytes * 0.90) {
+
+  if (!isMaxQuality && !isNormalHeavy && nonImageBytes >= goalTotalBytes * 0.90) {
     return null;
   }
 
@@ -1242,9 +1270,9 @@ export async function compressPdfDiskSlicedEngine(
   );
 
   // Compress by Part uses Zero-Readback Native Hardware SIMD JPEG (10×–15× faster than WASM!)
-  // Phase 2 calibration runs with this EXACT same encoder so Balanced (<50%) & Smallest (10–20%) stay 100% locked!
-  const useHardwareFastJpeg = Boolean(options.parallelParts);
-  const useFastGiantDecode = Boolean(options.parallelParts) && file.size >= 100 * 1024 * 1024;
+  // Normal Heavy uses Studio-Grade MozJPEG WASM + High-Quality Stepped Downscale + True 1-Channel /DeviceGray!
+  const useHardwareFastJpeg = Boolean(options.parallelParts) && !isNormalHeavy;
+  const useFastGiantDecode = Boolean(options.parallelParts) && !isNormalHeavy && file.size >= 100 * 1024 * 1024;
   // Keep CPU-backed Skia SIMD canvas ({ willReadFrequently: true, alpha: false }) across all workers
   // so parallel Web Workers NEVER deadlock Chromium's shared GPU command buffer mid-job!
   const allowGpuCanvas = false;
@@ -1301,7 +1329,23 @@ export async function compressPdfDiskSlicedEngine(
   //  - < 100 MB: Balanced 2000 px, Smallest 1400 px
   const giantAutoEdgeCap =
     !userEdgeCap && !isMaxQuality && Boolean(options.parallelParts)
-      ? file.size >= 1800 * 1024 * 1024
+      ? isNormalHeavy
+        ? file.size >= 1800 * 1024 * 1024
+          ? isSmallest
+            ? 1240
+            : 1600
+          : file.size >= 300 * 1024 * 1024
+          ? isSmallest
+            ? 1360
+            : 1720
+          : file.size >= 100 * 1024 * 1024
+          ? isSmallest
+            ? 1440
+            : 1840
+          : isSmallest
+          ? 1600
+          : 2200
+        : file.size >= 1800 * 1024 * 1024
         ? isSmallest
           ? 1080
           : 1400
@@ -1383,6 +1427,22 @@ export async function compressPdfDiskSlicedEngine(
         { maxEdge: capEdge(p75Edge * 0.3, 460), minQ: 0.2, maxQ: 0.34 },
         { maxEdge: capEdge(p75Edge * 0.24, 400), minQ: 0.18, maxQ: 0.26 },
       ]
+    : isNormalHeavy
+    ? isSmallest
+      ? [
+          // Normal Heavy Smallest: compact AND genuinely sharp & readable via MozJPEG + /DeviceGray
+          { maxEdge: capEdge(Math.min(1600, p75Edge), 1200), minQ: 0.50, maxQ: 0.64 },
+          { maxEdge: capEdge(p75Edge * 0.78, 1100), minQ: 0.44, maxQ: 0.58 },
+          { maxEdge: capEdge(p75Edge * 0.64, 1000), minQ: 0.38, maxQ: 0.50 },
+          { maxEdge: capEdge(p75Edge * 0.52, 920), minQ: 0.34, maxQ: 0.44 },
+        ]
+      : [
+          // Normal Heavy Balanced: studio-grade razor-sharp text & clean photos (MozJPEG QT2 + trellis + /DeviceGray!)
+          { maxEdge: capEdge(Math.min(2200, p75Edge), 1400), minQ: 0.62, maxQ: 0.78 },
+          { maxEdge: capEdge(p75Edge * 0.82, 1320), minQ: 0.56, maxQ: 0.72 },
+          { maxEdge: capEdge(p75Edge * 0.70, 1240), minQ: 0.50, maxQ: 0.66 },
+          { maxEdge: capEdge(p75Edge * 0.58, 1160), minQ: 0.44, maxQ: 0.58 },
+        ]
     : [
         // Balanced Mode (<50% target, razor-sharp vector text & crisp photos/scans even on already-JPEG PDFs!)
         { maxEdge: capEdge(Math.min(3000, p75Edge), 1120), minQ: 0.62, maxQ: 0.84 },
@@ -1396,9 +1456,177 @@ export async function compressPdfDiskSlicedEngine(
 
   const calibrationTiers = dedupTiers(rawCalibrationTiers);
 
-  let chosenMaxEdge = calibrationTiers[0].maxEdge;
-  let chosenQuality = isMaxQuality ? 0.86 : isSmallest ? 0.46 : 0.72;
+  // Pure quality-per-byte sweet spot for Normal Heavy (NO fixed 50% / 10% target ratio!).
+  // Hits the MozJPEG QT2 MS-SSIM rate-distortion knee so EVERY page gets max crisp quality in min MB:
+  //  - Max Quality: 2200–3600 px, Q 0.78–0.88 (4:4:4 non-DCT, print-sharp)
+  //  - Balanced (default 150 DPI, mapped Q 0.68): 1680 px, MozJPEG Q 0.58 + lossless 1-bit Flate / true /DeviceGray
+  //  - Smallest: 1080–1560 px, MozJPEG Q 0.38–0.52 + lossless 1-bit Flate / true /DeviceGray
+  const normalOptimalMaxEdge =
+    userEdgeCap ||
+    (isMaxQuality
+      ? Math.max(2200, Math.min(3600, Math.round(options.dpi * 14)))
+      : isSmallest
+      ? Math.max(1080, Math.min(1560, Math.round(options.dpi * 10.6)))
+      : Math.max(1320, Math.min(1960, Math.round(options.dpi * 11.2))));
+  const normalOptimalQ = isMaxQuality
+    ? Math.max(0.78, Math.min(0.88, Number(options.quality.toFixed(2))))
+    : isSmallest
+    ? Math.max(0.38, Math.min(0.52, Number((options.quality * 0.88).toFixed(2))))
+    : Math.max(0.50, Math.min(0.74, Number((options.quality * 0.86).toFixed(2))));
+
+  let chosenMaxEdge = isNormalHeavy ? normalOptimalMaxEdge : calibrationTiers[0].maxEdge;
+  let chosenQuality = isNormalHeavy
+    ? normalOptimalQ
+    : isMaxQuality
+    ? 0.86
+    : isSmallest
+    ? 0.46
+    : 0.72;
   let chosenTierIdx = 0;
+
+  // PHASE 1.5 (Normal Heavy ONLY): Real Page-Level CTM Drawn-Size DPI Downsampling!
+  // Measures the exact physical size each image is drawn at on every page (`q`/`Q`/`cm`/`/Im Do`)
+  // and caps oversized logos/stamps/thumbnails to target DPI without touching full-page scans!
+  if (isNormalHeavy && doc.pages.length > 0 && doc.pages.length <= 4000 && candidates.length > 0) {
+    const ctmTargetDpi = isMaxQuality
+      ? Math.max(220, options.dpi)
+      : isSmallest
+      ? Math.min(115, options.dpi)
+      : Math.min(144, options.dpi);
+    const maxDrawnPtMap = new Map<number, number>();
+    const ctmValCache = new Map<number, PdfVal | undefined>();
+    const ctmReader = new SequentialDiskReader(file, isPhase1LowRam ? 2 * 1024 * 1024 : 4 * 1024 * 1024);
+    const mulMat = (m1: number[], m2: number[]): number[] => [
+      m1[0] * m2[0] + m1[2] * m2[1],
+      m1[1] * m2[0] + m1[3] * m2[1],
+      m1[0] * m2[2] + m1[2] * m2[3],
+      m1[1] * m2[2] + m1[3] * m2[3],
+      m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+      m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+    ];
+    try {
+      for (let pIdx = 0; pIdx < doc.pages.length; pIdx++) {
+        if (pIdx > 0 && (pIdx & 31) === 0) await yieldCtrl();
+        const pageMeta = doc.pages[pIdx];
+        const pageObj = await doc.readObject(pageMeta.objNum, { seqReader: ctmReader });
+        if (!pageObj || pageObj.kind !== 'plain' || !pageObj.value || typeof pageObj.value !== 'object' || pageObj.value.type !== 'dict') {
+          continue;
+        }
+        const pDict = pageObj.value.map;
+        const resVal = await resolvePdfVal(doc, pDict.get('Resources'), ctmValCache);
+        if (!resVal || typeof resVal !== 'object' || resVal.type !== 'dict') continue;
+        const xobjVal = await resolvePdfVal(doc, resVal.map.get('XObject'), ctmValCache);
+        if (!xobjVal || typeof xobjVal !== 'object' || xobjVal.type !== 'dict') continue;
+
+        const nameToCandObj = new Map<string, number>();
+        for (const [xName, xRefVal] of xobjVal.map.entries()) {
+          const refNum = getRefNum(xRefVal);
+          if (refNum && candidateMap.has(refNum)) {
+            nameToCandObj.set(xName, refNum);
+          }
+        }
+        if (nameToCandObj.size === 0) continue;
+
+        const contentsRaw = pDict.get('Contents');
+        if (!contentsRaw) continue;
+        const contentRefs: number[] = [];
+        const resolvedContents = await resolvePdfVal(doc, contentsRaw, ctmValCache);
+        const directRef = getRefNum(contentsRaw);
+        if (directRef) {
+          contentRefs.push(directRef);
+        } else if (resolvedContents && typeof resolvedContents === 'object' && resolvedContents.type === 'array') {
+          for (const item of resolvedContents.items) {
+            const r = getRefNum(item);
+            if (r) contentRefs.push(r);
+          }
+        }
+        if (contentRefs.length === 0) continue;
+
+        const textChunks: string[] = [];
+        let skipPage = false;
+        for (const cRef of contentRefs) {
+          const cObj = await doc.readObject(cRef, { seqReader: ctmReader });
+          if (!cObj || cObj.kind !== 'stream' || cObj.streamLen <= 0 || cObj.streamLen > 2 * 1024 * 1024) {
+            skipPage = true;
+            break;
+          }
+          const rawBytes = new Uint8Array(
+            await file.slice(cObj.streamFileStart, cObj.streamFileStart + cObj.streamLen).arrayBuffer()
+          );
+          const fVal = await resolvePdfVal(doc, cObj.dictVal.map.get('Filter'), ctmValCache);
+          const fName = getNameVal(fVal);
+          let plainBytes: Uint8Array | null = null;
+          if (!fName && !(fVal && typeof fVal === 'object' && fVal.type === 'array')) {
+            plainBytes = rawBytes;
+          } else if (fName === 'FlateDecode') {
+            try {
+              plainBytes = await inflateStreamBytes(rawBytes);
+            } catch {
+              plainBytes = null;
+            }
+          }
+          if (!plainBytes || plainBytes.byteLength > 4 * 1024 * 1024) {
+            skipPage = true;
+            break;
+          }
+          textChunks.push(bytesToLatin1(plainBytes, 0, plainBytes.byteLength));
+        }
+        if (skipPage || textChunks.length === 0) continue;
+
+        const contentStr = textChunks.join('\n');
+        // Fast CTM state machine: matches q, Q, 6-number cm, and /Name Do
+        const tokRe = /(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+cm\b|\/([^\s/<>\[\]()]+)\s+Do\b|\b([qQ])\b/g;
+        let curMat = [1, 0, 0, 1, 0, 0];
+        const matStack: number[][] = [];
+        let m: RegExpExecArray | null;
+        while ((m = tokRe.exec(contentStr)) !== null) {
+          if (m[8] === 'q') {
+            if (matStack.length < 64) matStack.push(curMat);
+          } else if (m[8] === 'Q') {
+            const prev = matStack.pop();
+            if (prev) curMat = prev;
+          } else if (m[7]) {
+            const candObj = nameToCandObj.get(m[7]);
+            if (candObj) {
+              const drawnW = Math.hypot(curMat[0], curMat[1]);
+              const drawnH = Math.hypot(curMat[2], curMat[3]);
+              const maxPt = Math.max(drawnW, drawnH);
+              if (maxPt > 2) {
+                const prevPt = maxDrawnPtMap.get(candObj) || 0;
+                if (maxPt > prevPt) maxDrawnPtMap.set(candObj, maxPt);
+              }
+            }
+          } else {
+            const cm = [
+              parseFloat(m[1]),
+              parseFloat(m[2]),
+              parseFloat(m[3]),
+              parseFloat(m[4]),
+              parseFloat(m[5]),
+              parseFloat(m[6]),
+            ];
+            if (cm.every((n) => Number.isFinite(n))) {
+              curMat = mulMat(curMat, cm);
+            }
+          }
+        }
+      }
+      for (const [objNum, maxPt] of maxDrawnPtMap.entries()) {
+        const cand = candidateMap.get(objNum);
+        if (!cand) continue;
+        const ctmPx = Math.round((maxPt / 72) * ctmTargetDpi * 1.06);
+        const cap = Math.max(64, Math.min(normalOptimalMaxEdge, ctmPx));
+        if (cap < Math.max(cand.width, cand.height) * 0.96) {
+          cand.ctmMaxEdge = cap;
+        }
+      }
+    } catch {
+      // Conservative fallback: leave candidates at normalOptimalMaxEdge
+    } finally {
+      ctmReader.release();
+      ctmValCache.clear();
+    }
+  }
 
   const canUseWorkerTranscode = typeof encoderSession.transcodeDiskImage === 'function';
   const useDirectWorkerFileRead = Boolean(options.parallelParts) && canUseWorkerTranscode;
@@ -1435,7 +1663,7 @@ export async function compressPdfDiskSlicedEngine(
     }
   }
 
-  if (canUseWorkerTranscode && rawSamples.length > 0) {
+  if (!isNormalHeavy && canUseWorkerTranscode && rawSamples.length > 0) {
     // Compute robust sample ratio where no single huge outlier image can dominate >35% of the estimate!
     const computeWeightedSampleRatio = (items: Array<{ origSz: number; effectiveSz: number }>): number => {
       if (items.length === 0) return 1;
@@ -1475,7 +1703,7 @@ export async function compressPdfDiskSlicedEngine(
           pushAnchor(t, tier.maxEdge, tier.minQ);
         }
       }
-      if (!isMaxQuality && calibrationTiers.length > 0) {
+      if (!isMaxQuality && !isNormalHeavy && calibrationTiers.length > 0) {
         const lastIdx = calibrationTiers.length - 1;
         const lastTier = calibrationTiers[lastIdx];
         const minFloor = isSmallest ? 320 : isStrictTarget ? 340 : isTransform ? 600 : 420;
@@ -1504,6 +1732,10 @@ export async function compressPdfDiskSlicedEngine(
               grayscale: Boolean(options.grayscale) || rs.cand.colorType === 'gray',
               enhanceTextContrast: options.enhanceTextContrast,
               fastGiantDecode: useFastGiantDecode,
+              autoMonoDetect: false,
+              useMozJpeg: isNormalHeavy,
+              sharpenBoost: options.sharpenBoost !== false,
+              crispChroma: isMaxQuality && rs.cand.kind !== 'dct',
               points: pointsPayload,
             });
           } catch {
@@ -1569,7 +1801,9 @@ export async function compressPdfDiskSlicedEngine(
           const deepestRatio = ratios[lastIdx];
           const projectedTotalBytes = nonImageBytes + totalCandidateImageBytes * deepestRatio;
           const isMassivePageCount = Boolean(options.parallelParts) && totalPages >= 1500 && !isStrictTarget;
-          const bailoutCeiling = isSmallest
+          const bailoutCeiling = isNormalHeavy
+            ? file.size * 0.98
+            : isSmallest
             ? file.size * (isMassivePageCount ? 0.30 : 0.24)
             : isStrictTarget
             ? goalTotalBytes * 1.12
@@ -1741,7 +1975,13 @@ export async function compressPdfDiskSlicedEngine(
             // Fast bailout for Compress by Part: only hand off to Tier 2 if even the deepest verified Tier-1
             // setting STILL projects over the strict target (e.g. non-candidate streams / ultra-compressed scans).
             const projectedTotalBytes = nonImageBytes + totalCandidateImageBytes * lastMeasuredRatio;
-            const bailoutCeiling = isSmallest ? file.size * 0.225 : isStrictTarget ? goalTotalBytes * 1.15 : file.size * 0.525;
+            const bailoutCeiling = isNormalHeavy
+              ? file.size * 0.98
+              : isSmallest
+              ? file.size * 0.225
+              : isStrictTarget
+              ? goalTotalBytes * 1.15
+              : file.size * 0.525;
             if (options.parallelParts && projectedTotalBytes > bailoutCeiling) {
               doc.clearReadCache();
               await encoderSession.registerSourceFile?.(null).catch(() => {});
@@ -1755,7 +1995,7 @@ export async function compressPdfDiskSlicedEngine(
         }
       }
     }
-  } else if (rawSamples.length > 0) {
+  } else if (!isNormalHeavy && rawSamples.length > 0) {
     // Graceful main-thread fallback when OffscreenCanvas/Worker transcode is unavailable
     const topCalEdge = calibrationTiers[0].maxEdge;
     const decodedSamples: Array<{
@@ -2000,11 +2240,12 @@ export async function compressPdfDiskSlicedEngine(
     width: number;
     height: number;
     isGray: boolean;
+    isBit1Flate?: boolean;
   };
   const dupImageCache = new Map<string, CachedDupImage>();
   let dupImageCacheBytes = 0;
-  const DUP_CACHE_MAX_ENTRIES = 256;
-  const DUP_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+  const DUP_CACHE_MAX_ENTRIES = isNormalHeavy ? 512 : 256;
+  const DUP_CACHE_MAX_BYTES = isNormalHeavy ? 24 * 1024 * 1024 : 12 * 1024 * 1024;
   const computeDupKeyFromHeadTail = (
     baseSig: string,
     headBytes: Uint8Array,
@@ -2089,6 +2330,10 @@ export async function compressPdfDiskSlicedEngine(
   const activeTier = calibrationTiers[Math.min(chosenTierIdx, calibrationTiers.length - 1)];
   const clarityFloorQ = isMaxQuality
     ? 0.76
+    : isNormalHeavy
+    ? isSmallest
+      ? 0.32
+      : 0.42
     : isSmallest
     ? options.parallelParts
       ? 0.14
@@ -2105,6 +2350,10 @@ export async function compressPdfDiskSlicedEngine(
   const clarityCeilQ = Math.min(0.92, Math.max(activeTier.maxQ, chosenQuality + 0.05));
   const rawMinLiveEdge = isMaxQuality
     ? 2200
+    : isNormalHeavy
+    ? isSmallest
+      ? Math.max(920, Math.min(1160, Math.round(p75Edge * 0.48)))
+      : Math.max(file.size >= 200 * 1024 * 1024 ? 1160 : 1080, Math.min(1400, Math.round(p75Edge * 0.54)))
     : isSmallest
     ? Math.max(options.parallelParts ? 320 : 380, Math.min(760, Math.round(p75Edge * 0.22)))
     : isStrictTarget
@@ -2130,6 +2379,7 @@ export async function compressPdfDiskSlicedEngine(
     newWidth?: number;
     newHeight?: number;
     isGray?: boolean;
+    isBit1Flate?: boolean;
     preservedEntries?: string;
   };
 
@@ -2195,12 +2445,19 @@ export async function compressPdfDiskSlicedEngine(
       }
       await writer.writeAscii(`\nendstream\nendobj\n`);
     } else if (res.newJpegBytes) {
-      const cs = res.isGray ? '/DeviceGray' : '/DeviceRGB';
-      const header =
-        `${res.objNum} 0 obj\n` +
-        `<< /Type /XObject /Subtype /Image /Width ${res.newWidth} /Height ${res.newHeight} ` +
-        `/ColorSpace ${cs} /BitsPerComponent 8 /Filter /DCTDecode /Length ${res.newJpegBytes.byteLength}` +
-        `${res.preservedEntries || ''} >>\nstream\n`;
+      const cs = res.isGray || res.isBit1Flate ? '/DeviceGray' : '/DeviceRGB';
+      const flateExtras = res.isBit1Flate
+        ? (res.preservedEntries || '').replace(/\s*\/Interpolate\s+(?:true|false)/gi, '')
+        : '';
+      const header = res.isBit1Flate
+        ? `${res.objNum} 0 obj\n` +
+          `<< /Type /XObject /Subtype /Image /Width ${res.newWidth} /Height ${res.newHeight} ` +
+          `/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode /Length ${res.newJpegBytes.byteLength}` +
+          `${flateExtras} >>\nstream\n`
+        : `${res.objNum} 0 obj\n` +
+          `<< /Type /XObject /Subtype /Image /Width ${res.newWidth} /Height ${res.newHeight} ` +
+          `/ColorSpace ${cs} /BitsPerComponent 8 /Filter /DCTDecode /Length ${res.newJpegBytes.byteLength}` +
+          `${res.preservedEntries || ''} >>\nstream\n`;
       await writer.writeAscii(header);
       await writer.writeBytes(res.newJpegBytes);
       await writer.writeAscii(`\nendstream\nendobj\n`);
@@ -2218,6 +2475,7 @@ export async function compressPdfDiskSlicedEngine(
     const isOneShotLiveLock = Boolean(options.parallelParts);
     if (
       !isMaxQuality &&
+      !isNormalHeavy &&
       totalImagesCount >= 4 &&
       processedImagesCount >= 2 &&
       (isOneShotLiveLock || processedImagesCount % 2 === 0) &&
@@ -2291,7 +2549,15 @@ export async function compressPdfDiskSlicedEngine(
     const longestEdge = Math.max(cand.width, cand.height);
     if (longestEdge > jobMaxEdge * 1.05) return false;
     const bpp = cand.streamLen / Math.max(1, cand.width * cand.height);
-    const skipBppThreshold = isMaxQuality ? 0.26 : isSmallest || isStrictTarget ? 0.055 : 0.095;
+    const skipBppThreshold = isMaxQuality
+      ? 0.26
+      : isNormalHeavy
+      ? isSmallest || isStrictTarget
+        ? 0.032
+        : 0.045
+      : isSmallest || isStrictTarget
+      ? 0.055
+      : 0.095;
     const budgetOnTrack =
       isMaxQuality ||
       cumOrigImgBytes === 0 ||
@@ -2309,10 +2575,12 @@ export async function compressPdfDiskSlicedEngine(
     skipInlineFastChecks = false
   ): Promise<CompressedImageResult> => {
     try {
-      // Smart BPP (Bytes-Per-Pixel) Fast-Skip (Compress by Part ONLY):
+      const effJobMaxEdge =
+        isNormalHeavy && cand.ctmMaxEdge ? Math.min(jobMaxEdge, cand.ctmMaxEdge) : jobMaxEdge;
+      // Smart BPP (Bytes-Per-Pixel) Fast-Skip:
       // Skips decoding/re-encoding already-compact JPEGs that fit inside the current resolution cap & bitrate
       // when Grayscale/Contrast are OFF and running budget is safely on target (0.001 ms direct copy!).
-      if (!skipInlineFastChecks && shouldBppFastSkip(cand, jobMaxEdge)) {
+      if (!skipInlineFastChecks && shouldBppFastSkip(cand, effJobMaxEdge)) {
         return {
           objNum: cand.objNum,
           origLen: cand.streamLen,
@@ -2328,8 +2596,8 @@ export async function compressPdfDiskSlicedEngine(
         precomputedDupKey !== undefined
           ? precomputedDupKey
           : rawCopy && rawCopy.byteLength > 0
-          ? computeCandidateDupKeyFromBuffer(cand, rawCopy, jobQuality, jobMaxEdge)
-          : await computeCandidateDupKey(cand, jobQuality, jobMaxEdge);
+          ? computeCandidateDupKeyFromBuffer(cand, rawCopy, jobQuality, effJobMaxEdge)
+          : await computeCandidateDupKey(cand, jobQuality, effJobMaxEdge);
       if (dupKey) {
         const cached = dupImageCache.get(dupKey);
         if (cached) {
@@ -2341,6 +2609,7 @@ export async function compressPdfDiskSlicedEngine(
             newWidth: cached.width,
             newHeight: cached.height,
             isGray: cached.isGray,
+            isBit1Flate: cached.isBit1Flate,
             preservedEntries: cand.preservedEntries,
           };
         }
@@ -2376,7 +2645,8 @@ export async function compressPdfDiskSlicedEngine(
                 fastGiantDecode: useFastGiantDecode,
                 allowGpuCanvas,
                 sharpenBoost: options.sharpenBoost !== false && q >= 0.28,
-                autoMonoDetect: Boolean(options.parallelParts) && !isMaxQuality && !options.grayscale,
+                autoMonoDetect: Boolean(options.parallelParts) && !isNormalHeavy && !isMaxQuality && !options.grayscale,
+                useMozJpeg: isNormalHeavy,
               }
             : {
                 rawBuffer:
@@ -2404,11 +2674,12 @@ export async function compressPdfDiskSlicedEngine(
                 fastGiantDecode: useFastGiantDecode,
                 allowGpuCanvas,
                 sharpenBoost: options.sharpenBoost !== false && q >= 0.28,
-                autoMonoDetect: Boolean(options.parallelParts) && !isMaxQuality && !options.grayscale,
+                autoMonoDetect: Boolean(options.parallelParts) && !isNormalHeavy && !isMaxQuality && !options.grayscale,
+                useMozJpeg: isNormalHeavy,
               };
 
         let workerOut = await encoderSession.transcodeDiskImage!(
-          buildWorkerReq(jobMaxEdge, jobQuality, isMaxQuality && jobQuality >= 0.86 && cand.kind !== 'dct')
+          buildWorkerReq(effJobMaxEdge, jobQuality, isMaxQuality && jobQuality >= 0.86 && cand.kind !== 'dct')
         );
 
         // Fast extreme-outlier guard: on >= 100 MB Compress by Part PDFs, avoid wasteful double-decode & random
@@ -2421,6 +2692,7 @@ export async function compressPdfDiskSlicedEngine(
         if (
           workerOut &&
           !isMaxQuality &&
+          !isNormalHeavy &&
           cand.streamLen >= outlierMinBytes &&
           workerOut.bytes.byteLength > cand.streamLen * outlierCeiling &&
           (jobQuality > clarityFloorQ + 0.03 || jobMaxEdge > minLiveEdge + 40)
@@ -2486,6 +2758,7 @@ export async function compressPdfDiskSlicedEngine(
               width: workerOut.width,
               height: workerOut.height,
               isGray: workerOut.isGrayscale,
+              isBit1Flate: workerOut.isBit1Flate,
             });
           }
           return {
@@ -2496,6 +2769,7 @@ export async function compressPdfDiskSlicedEngine(
             newWidth: workerOut.width,
             newHeight: workerOut.height,
             isGray: workerOut.isGrayscale,
+            isBit1Flate: workerOut.isBit1Flate,
             preservedEntries: cand.preservedEntries,
           };
         }
@@ -2623,11 +2897,81 @@ export async function compressPdfDiskSlicedEngine(
       if (streamTypeName === 'XRef' || streamTypeName === 'ObjStm') {
         return;
       }
-      // Non-image stream (content stream, font stream, SMask, CMYK image, ICC profile) -> copy linearly!
+      // Normal Heavy: strip bloated XMP/XML Metadata streams safely (0-byte stream keeps indirect refs valid!)
+      if (
+        isNormalHeavy &&
+        options.stripMetadata !== false &&
+        (getNameVal(parsed.dictVal.map.get('Type')) === 'Metadata' ||
+          getNameVal(parsed.dictVal.map.get('Subtype')) === 'XML')
+      ) {
+        const emptyMeta = ASCII_ENC.encode(`${item.objNum} 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n`);
+        enqueueWrite(async () => {
+          newXRefOffsets[item.objNum] = writer.byteCursor;
+          await writer.writeBytes(emptyMeta);
+        });
+        return;
+      }
+      // Non-image stream (content stream, font stream, SMask, CMYK image, ICC profile)
       const dictBytes = parsed.dictBytes;
       const streamStart = parsed.streamFileStart;
       const streamLen = parsed.streamLen;
       const hdrBytes = ASCII_ENC.encode(`${item.objNum} 0 obj\n`);
+      // Normal Heavy: losslessly compress uncompressed content/font/vector streams via native C++ zlib deflate!
+      if (
+        isNormalHeavy &&
+        !parsed.dictVal.map.has('Filter') &&
+        typeof CompressionStream === 'function' &&
+        streamLen >= 512 &&
+        streamLen <= 12 * 1024 * 1024
+      ) {
+        try {
+          const rawView = await reader.readRange(streamStart, streamLen);
+          const rawCopy = new Uint8Array(rawView.byteLength);
+          rawCopy.set(rawView);
+          const cs = new CompressionStream('deflate');
+          const wr = cs.writable.getWriter();
+          void wr.write(rawCopy).catch(() => {});
+          void wr.close().catch(() => {});
+          const deflatedBuf = await new Response(cs.readable).arrayBuffer();
+          if (deflatedBuf.byteLength > 0 && deflatedBuf.byteLength < streamLen * 0.88) {
+            const rawDictStr = bytesToLatin1(dictBytes, 0, dictBytes.byteLength).trim();
+            if (rawDictStr.startsWith('<<') && rawDictStr.endsWith('>>')) {
+              const strippedDict = rawDictStr
+                .slice(0, -2)
+                .replace(/\/Length\s+\d+(?:\s+\d+\s+R)?(?=\s|\/|$)/g, '')
+                .trim();
+              const newDictBytes = ASCII_ENC.encode(
+                `${strippedDict} /Filter /FlateDecode /Length ${deflatedBuf.byteLength} >>`
+              );
+              const deflatedBytes = new Uint8Array(deflatedBuf);
+              const packet = new Uint8Array(
+                hdrBytes.byteLength +
+                  newDictBytes.byteLength +
+                  STREAM_OPEN_BYTES.byteLength +
+                  deflatedBytes.byteLength +
+                  STREAM_CLOSE_BYTES.byteLength
+              );
+              let pp = 0;
+              packet.set(hdrBytes, pp);
+              pp += hdrBytes.byteLength;
+              packet.set(newDictBytes, pp);
+              pp += newDictBytes.byteLength;
+              packet.set(STREAM_OPEN_BYTES, pp);
+              pp += STREAM_OPEN_BYTES.byteLength;
+              packet.set(deflatedBytes, pp);
+              pp += deflatedBytes.byteLength;
+              packet.set(STREAM_CLOSE_BYTES, pp);
+              enqueueWrite(async () => {
+                newXRefOffsets[item.objNum] = writer.byteCursor;
+                await writer.writeBytes(packet);
+              });
+              return;
+            }
+          }
+        } catch {
+          // Fall through cleanly to verbatim copy
+        }
+      }
       if (streamLen <= 256 * 1024) {
         // Coalesce small non-image stream (header + dict + stream + payload + endstream) into ONE single write!
         const view = await reader.readRange(streamStart, streamLen);

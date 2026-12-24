@@ -22,8 +22,11 @@ import {
 import {
   applySubtleDownscaleSharpenRgba,
   cleanDocumentPaperRgba,
+  deflateZlibBytes,
   encodeRgbaWithMozJpegWasm,
+  isLikelyNeutralDocumentPageRgba,
   isRgbaEffectivelyGrayscale,
+  tryEncodePureText1BitFlateRgba,
 } from '../../utilities/processors/heavyEngines/compressJpegWasm';
 
 interface PdfJsImageDecodersModule {
@@ -105,6 +108,13 @@ export type CompressWorkerJob =
         targetSizeBytes?: number;
         /** STRICTLY Smallest Size only: protect all vector text, colors, design & watermarks while compressing photos harder */
         smallestTextPriority?: boolean;
+        /** Optional CTM clarity margin multiplier (defaults to 1.12; Normal quality-driven mode uses 1.04 for exact iLovePDF/Smallpdf DPI parity) */
+        ctmMargin?: number;
+        /** Normal quality-driven mode: uniform crisp downscale sharpening & smarter DCT anti-bloat threshold */
+        qualityDrivenSharp?: boolean;
+        /** Brand-new Normal Smart Compressor (6-pillar: knee-point calibration, neutral paper clean, 1-bit Flate, font/stream Flate, ahex-dct) */
+        normalSmartMode?: boolean;
+        normalPreset?: 'balanced' | 'smallest' | 'max-quality';
       };
     }
   | {
@@ -130,7 +140,7 @@ export type CompressWorkerJob =
       sourceFile?: File;
       fileStart?: number;
       fileLen?: number;
-      streamKind: 'dct' | 'flate-dct' | 'a85-dct' | 'jpx' | 'flate' | 'raw';
+      streamKind: 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'jpx' | 'flate' | 'raw';
       srcWidth: number;
       srcHeight: number;
       colorType: 'rgb' | 'gray' | 'cmyk';
@@ -317,6 +327,36 @@ function decodeAscii85(input: Uint8Array): Uint8Array | null {
       if (keep >= 2) out.push((val >>> 16) & 255);
       if (keep >= 3) out.push((val >>> 8) & 255);
     }
+    return new Uint8Array(out);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decode PDF ASCIIHex stream payload cleanly (used for chained filters like [/ASCIIHexDecode /DCTDecode]).
+ */
+function decodeAsciiHex(input: Uint8Array): Uint8Array | null {
+  try {
+    const out: number[] = [];
+    let hi = -1;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (ch === 62) break; // '>' EOD marker
+      if (ch <= 32) continue; // whitespace
+      let v = -1;
+      if (ch >= 48 && ch <= 57) v = ch - 48;
+      else if (ch >= 65 && ch <= 70) v = ch - 55;
+      else if (ch >= 97 && ch <= 102) v = ch - 87;
+      else return null;
+      if (hi < 0) {
+        hi = v;
+      } else {
+        out.push((hi << 4) | v);
+        hi = -1;
+      }
+    }
+    if (hi >= 0) out.push(hi << 4);
     return new Uint8Array(out);
   } catch {
     return null;
@@ -2092,7 +2132,8 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
       } else if (
         job.streamKind === 'dct' ||
         job.streamKind === 'flate-dct' ||
-        job.streamKind === 'a85-dct'
+        job.streamKind === 'a85-dct' ||
+        job.streamKind === 'ahex-dct'
       ) {
         // ZERO-COPY DIRECT FILE SLICE PATH for standard DCT JPEGs (0 main-thread memcpy, 0 JS ArrayBuffer allocation!):
         // Browser's native C++ libjpeg-turbo decodes directly from the OS file descriptor with fast IDCT scaling!
@@ -2110,6 +2151,10 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
             const decodedA85 = decodeAscii85(rawBytes);
             if (!decodedA85 || decodedA85.byteLength < 64) throw new Error('Invalid ASCII85 JPEG');
             dctBytes = decodedA85;
+          } else if (job.streamKind === 'ahex-dct') {
+            const decodedHex = decodeAsciiHex(rawBytes);
+            if (!decodedHex || decodedHex.byteLength < 64) throw new Error('Invalid ASCIIHex JPEG');
+            dctBytes = decodedHex;
           } else {
             dctBytes = rawBytes;
           }
@@ -2754,7 +2799,7 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
         ref: PDFRef;
         stream: PDFRawStream;
         dict: PDFDict;
-        kind: 'dct' | 'flate-dct' | 'a85-dct' | 'flate' | 'a85-flate' | 'raw' | 'jpx';
+        kind: 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'flate' | 'a85-flate' | 'raw' | 'jpx';
         width: number;
         height: number;
         bpc: number;
@@ -2773,7 +2818,7 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
         /** Pristine pre-Pass-1 source retained for zero-generation-loss iterative refinement, then freed before save */
         origStream: PDFRawStream | null;
         origDict: PDFDict | null;
-        origKind: 'dct' | 'flate-dct' | 'a85-dct' | 'flate' | 'a85-flate' | 'raw' | 'jpx';
+        origKind: 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'flate' | 'a85-flate' | 'raw' | 'jpx';
         origWidth: number;
         origHeight: number;
       };
@@ -2968,6 +3013,7 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
         } else if (filterChain.length === 2) {
           if (filterChain[0] === flateName && filterChain[1] === dctName) kind = 'flate-dct';
           else if (filterChain[0] === ascii85Name && filterChain[1] === dctName) kind = 'a85-dct';
+          else if (filterChain[0] === PDFName.of('ASCIIHexDecode') && filterChain[1] === dctName) kind = 'ahex-dct';
           else if (filterChain[0] === ascii85Name && filterChain[1] === flateName) kind = 'a85-flate';
         }
         if (!kind) continue;
@@ -3001,7 +3047,7 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
           !hasVisibleVectorText &&
           (maxPageCoverage >= 0.65 || (maxPageCoverage === 0 && Math.max(width, height) >= 900));
 
-        if (kind === 'dct' || kind === 'flate-dct' || kind === 'a85-dct' || kind === 'jpx') {
+        if (kind === 'dct' || kind === 'flate-dct' || kind === 'a85-dct' || kind === 'ahex-dct' || kind === 'jpx') {
           if (kind !== 'jpx' && (!csInfo.safeForDct || !csInfo.decoding)) continue;
           const allowedNonIdentity =
             csInfo.decoding?.type === 'cmyk' ||
@@ -3139,8 +3185,15 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
           : 0;
 
       let baseMaxEdge = Math.max(480, job.options.maxImageEdgePx || 2400);
-      let baseTargetDpi = Math.max(84, Math.min(300, job.options.targetDpi || 175));
+      let baseTargetDpi = Math.max(72, Math.min(300, job.options.targetDpi || 150));
       let baseQ = Math.max(0.26, Math.min(0.94, job.options.quality));
+      const ctmMargin =
+        typeof job.options.ctmMargin === 'number' && job.options.ctmMargin >= 1.0 && job.options.ctmMargin <= 1.25
+          ? job.options.ctmMargin
+          : 1.12;
+      const isQualityDrivenSharp = Boolean(job.options.qualityDrivenSharp);
+      const isNormalSmart = Boolean(job.options.normalSmartMode);
+      const normalPreset = job.options.normalPreset || 'balanced';
 
       const fastMozMode = candidates.length > 8 || inputByteLength > 3 * 1024 * 1024;
 
@@ -3235,7 +3288,7 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
               }
             }
           }
-        } else if (srcKind === 'dct' || srcKind === 'flate-dct' || srcKind === 'a85-dct') {
+        } else if (srcKind === 'dct' || srcKind === 'flate-dct' || srcKind === 'a85-dct' || srcKind === 'ahex-dct') {
           let dctRaw: Uint8Array | null = null;
           if (srcKind === 'dct') {
             dctRaw = srcStream.contents;
@@ -3245,6 +3298,8 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
             dctRaw = decodePDFRawStream(PDFRawStream.of(tempDict, srcStream.contents)).decode();
           } else if (srcKind === 'a85-dct') {
             dctRaw = decodeAscii85(srcStream.contents);
+          } else if (srcKind === 'ahex-dct') {
+            dctRaw = decodeAsciiHex(srcStream.contents);
           }
           if (dctRaw && dctRaw.byteLength > 64) {
             // For CMYK JPEGs (CorelDRAW/InDesign/Acrobat), use PDF.js JpegImage first so PDF /Decode inversion is 100% accurate!
@@ -3425,6 +3480,144 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
       // Samples across 8 cumulative-byte quantiles (immune to outlier cover PNGs!) so Pass-1 locks onto
       // the exact highest sharp DPI & MozJPEG MS-SSIM quality that hits the target budget with ZERO generation loss!
       let calibratedRatio = 0.5;
+      if (isNormalSmart && !hasTargetBudget && candidates.length > 0) {
+        // Brand-New Normal Smart Quality-First Knee-Point Calibration (NO fixed % ratio targets!):
+        // Samples up to 6 representative images across byte quantiles, cleans neutral paper backgrounds,
+        // and locks onto the sharpest perceptual knee point where size drops sharply BEFORE blur begins!
+        postProgress(id, 18, 'Calibrating sharpest quality knee-point...');
+        const normalPoolBytes = candidates.reduce((s, c) => s + c.origSize, 0);
+        const qMarks = [0.1, 0.28, 0.48, 0.68, 0.84, 0.94];
+        const idxSet = new Set<number>();
+        if (candidates.length <= 6) {
+          for (let idx = 0; idx < candidates.length; idx++) idxSet.add(idx);
+        } else {
+          let cum = 0;
+          let qp = 0;
+          for (let idx = 0; idx < candidates.length && qp < qMarks.length; idx++) {
+            cum += candidates[idx].origSize;
+            while (qp < qMarks.length && cum >= normalPoolBytes * qMarks[qp]) {
+              idxSet.add(idx);
+              qp++;
+            }
+          }
+          if (idxSet.size === 0) idxSet.add(0);
+        }
+        const normalSamples: Array<{
+          rgba: Uint8ClampedArray;
+          w: number;
+          h: number;
+          isGray: boolean;
+        }> = [];
+        const sweepDpi =
+          normalPreset === 'max-quality'
+            ? Math.max(196, Math.min(240, baseTargetDpi))
+            : normalPreset === 'smallest'
+            ? hasVisibleVectorText
+              ? Math.max(108, Math.min(138, baseTargetDpi))
+              : Math.max(128, Math.min(144, baseTargetDpi))
+            : Math.max(140, Math.min(165, baseTargetDpi));
+        const sweepEdge =
+          normalPreset === 'max-quality'
+            ? Math.min(Math.max(baseMaxEdge, 2200), 2800)
+            : normalPreset === 'smallest'
+            ? hasVisibleVectorText
+              ? Math.min(baseMaxEdge, 1520)
+              : Math.min(baseMaxEdge, 1780)
+            : Math.min(Math.max(baseMaxEdge, 1750), 2050);
+
+        for (const sIdx of idxSet) {
+          const sItem = candidates[sIdx];
+          let decBmp: ImageBitmap | null = null;
+          let decTmp: OffscreenCanvas | null = null;
+          let drawTmp: OffscreenCanvas | null = null;
+          try {
+            const dec = await decodeCandidateSource(sItem, false);
+            decBmp = dec.bmp;
+            decTmp = dec.tempSrcCanvas;
+            if (!dec.srcObj) continue;
+            const canScale = !sItem.smaskShared;
+            let scale = 1;
+            if (canScale) {
+              scale = Math.min(1, sweepEdge / Math.max(1, Math.max(dec.srcW, dec.srcH)));
+              if (sItem.displayWidthPt && sItem.displayHeightPt) {
+                const nW = Math.max(Math.min(dec.srcW, 96), Math.ceil((sItem.displayWidthPt / 72) * sweepDpi * 1.05));
+                const nH = Math.max(Math.min(dec.srcH, 96), Math.ceil((sItem.displayHeightPt / 72) * sweepDpi * 1.05));
+                const ctmS = Math.min(1, Math.max(nW / Math.max(1, dec.srcW), nH / Math.max(1, dec.srcH)));
+                if (ctmS < scale) scale = ctmS;
+              }
+            }
+            const tw = Math.max(16, Math.round(dec.srcW * scale));
+            const th = Math.max(16, Math.round(dec.srcH * scale));
+            drawTmp = renderDownscaledOffscreen(dec.srcObj, dec.srcW, dec.srcH, tw, th, sItem.smaskRef ? null : '#ffffff');
+            const dCtx = drawTmp.getContext('2d', { willReadFrequently: true });
+            if (!dCtx) continue;
+            const idata = dCtx.getImageData(0, 0, tw, th);
+            const isNeutralDoc = !sItem.smaskRef && isLikelyNeutralDocumentPageRgba(idata.data, tw, th);
+            const isGray = sItem.color.type === 'gray' || isRgbaEffectivelyGrayscale(idata.data, tw, th);
+            if (isNeutralDoc) {
+              cleanDocumentPaperRgba(idata.data, { cleanPaperBackground: true });
+            }
+            if (scale < 0.8 && job.options.sharpenBoost !== false) {
+              applySubtleDownscaleSharpenRgba(idata.data, tw, th, isNeutralDoc ? 0.16 : 0.12);
+            }
+            normalSamples.push({ rgba: idata.data, w: tw, h: th, isGray });
+          } catch {
+            // ignore unreadable sample
+          } finally {
+            if (decBmp) {
+              try {
+                decBmp.close();
+              } catch {
+                // ignore
+              }
+            }
+            releaseOffscreen(decTmp);
+            releaseOffscreen(drawTmp);
+          }
+        }
+
+        const qLadder =
+          normalPreset === 'max-quality'
+            ? [0.8, 0.72, 0.64]
+            : normalPreset === 'smallest'
+            ? [0.54, 0.46, 0.4, 0.34]
+            : [0.68, 0.58, 0.5, 0.44];
+        let bestQ = qLadder[0];
+        if (normalSamples.length > 0) {
+          let prevBytes = 0;
+          for (let li = 0; li < qLadder.length; li++) {
+            const qVal = qLadder[li];
+            let sumBytes = 0;
+            for (const fr of normalSamples) {
+              const enc = await encodeRgbaWithMozJpegWasm(fr.rgba, fr.w, fr.h, {
+                quality: qVal,
+                grayscale: fr.isGray,
+                crispChroma: false,
+                fastMode: true,
+              });
+              sumBytes += enc ? enc.bytes.byteLength : Math.round((fr.w * fr.h) / 4);
+            }
+            if (li === 0) {
+              prevBytes = Math.max(1, sumBytes);
+              bestQ = qVal;
+            } else {
+              const stepSaving = (prevBytes - sumBytes) / Math.max(1, prevBytes);
+              // Step down only while marginal size drop stays meaningful (>= 11% per Q step);
+              // for 'smallest' allow down to 8% savings while keeping readable floor >= 0.34!
+              const kneeThreshold = normalPreset === 'smallest' ? 0.08 : 0.11;
+              if (stepSaving >= kneeThreshold) {
+                bestQ = qVal;
+                prevBytes = Math.max(1, sumBytes);
+              } else {
+                break;
+              }
+            }
+          }
+        }
+        baseTargetDpi = sweepDpi;
+        baseMaxEdge = sweepEdge;
+        baseQ = bestQ;
+      }
       if (totalImageBudget > 0 && totalCandidateImageBytes > 0 && candidates.length > 0) {
         postProgress(id, 18, 'Balancing clarity & file size...');
         // In Smallest Size Text-Priority mode, sample non-watermark images so protected logos/watermarks never skew photo calibration
@@ -3544,8 +3737,8 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
                   const longest = Math.max(ds.srcW, ds.srcH);
                   scale = Math.min(1, tier.edge / Math.max(1, longest));
                   if (ds.item.displayWidthPt && ds.item.displayHeightPt) {
-                    const neededW = Math.max(Math.min(ds.srcW, 96), Math.ceil((ds.item.displayWidthPt / 72) * tier.dpi * 1.12));
-                    const neededH = Math.max(Math.min(ds.srcH, 96), Math.ceil((ds.item.displayHeightPt / 72) * tier.dpi * 1.12));
+                    const neededW = Math.max(Math.min(ds.srcW, 96), Math.ceil((ds.item.displayWidthPt / 72) * tier.dpi * ctmMargin));
+                    const neededH = Math.max(Math.min(ds.srcH, 96), Math.ceil((ds.item.displayHeightPt / 72) * tier.dpi * ctmMargin));
                     const ctmScale = Math.min(1, Math.max(neededW / Math.max(1, ds.srcW), neededH / Math.max(1, ds.srcH)));
                     if (ctmScale < scale) scale = ctmScale;
                   }
@@ -3779,10 +3972,10 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
               imgQ = Math.max(imgQ, 0.76);
               imgTargetBytes = 0;
             } else if (item.isFullPageTextScan) {
-              // Scanned page where Hindi/English/10-language text is inside pixels: keep readable floor while hitting 10–30%!
-              imgDpi = Math.max(imgDpi, 78);
-              imgMaxEdge = Math.max(imgMaxEdge, 800);
-              imgQ = Math.max(imgQ, 0.26);
+              // Scanned page where Hindi/English/10-language text is inside pixels: keep readable floor while hitting compact size!
+              imgDpi = Math.max(imgDpi, isQualityDrivenSharp ? 96 : 78);
+              imgMaxEdge = Math.max(imgMaxEdge, isQualityDrivenSharp ? 1120 : 800);
+              imgQ = Math.max(imgQ, isQualityDrivenSharp ? 0.44 : 0.26);
             }
           }
 
@@ -3813,8 +4006,8 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
               scale = edgeScale;
 
               if (item.displayWidthPt && item.displayHeightPt) {
-                const neededW = Math.max(Math.min(srcW, 96), Math.ceil((item.displayWidthPt / 72) * imgDpi * 1.12));
-                const neededH = Math.max(Math.min(srcH, 96), Math.ceil((item.displayHeightPt / 72) * imgDpi * 1.12));
+                const neededW = Math.max(Math.min(srcW, 96), Math.ceil((item.displayWidthPt / 72) * imgDpi * ctmMargin));
+                const neededH = Math.max(Math.min(srcH, 96), Math.ceil((item.displayHeightPt / 72) * imgDpi * ctmMargin));
                 const ctmScale = Math.min(1, Math.max(neededW / Math.max(1, srcW), neededH / Math.max(1, srcH)));
                 if (ctmScale < scale) scale = ctmScale;
               }
@@ -3881,9 +4074,28 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
                   cleanPaperBackground: false, // keep photos natural inside vector PDFs
                 });
                 wCtx.putImageData(imgData, 0, 0);
-              } else if (scale < 0.65 && job.options.sharpenBoost !== false && imgQ > 0.42) {
-                // Only apply ultra-gentle edge recovery on heavily downscaled images at medium/high Q; zero ringing or byte bloat at low Q!
-                applySubtleDownscaleSharpenRgba(workingRgba, targetW, targetH, 0.1);
+              } else if (
+                isNormalSmart &&
+                !item.smaskRef &&
+                isLikelyNeutralDocumentPageRgba(workingRgba, targetW, targetH)
+              ) {
+                // Clean pure-white neutral scanner haze (>245) without touching ink or colorful photos!
+                cleanDocumentPaperRgba(workingRgba, { cleanPaperBackground: true });
+                if (job.options.sharpenBoost !== false && scale < 0.85 && imgQ >= 0.32) {
+                  applySubtleDownscaleSharpenRgba(workingRgba, targetW, targetH, 0.16);
+                }
+                wCtx.putImageData(imgData, 0, 0);
+              } else if (
+                job.options.sharpenBoost !== false &&
+                (isQualityDrivenSharp ? scale < 0.8 && imgQ >= 0.42 : scale < 0.65 && imgQ > 0.42)
+              ) {
+                // Halo-free thresholded edge recovery on downscaled document/photo frames (ignores flat paper/sky noise)
+                applySubtleDownscaleSharpenRgba(
+                  workingRgba,
+                  targetW,
+                  targetH,
+                  isQualityDrivenSharp ? 0.16 : 0.1
+                );
               }
             }
 
@@ -3910,8 +4122,9 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
             };
 
             let usedQ = imgQ;
-            // Use 4:2:0 for embedded JPEGs; reserve 4:4:4 for lossless/Flate Max Quality!
-            const useCrisp444 = passBudget === 0 && usedQ >= 0.88 && item.kind !== 'dct';
+            // Use 4:2:0 for embedded JPEGs; reserve 4:4:4 for lossless/Flate high quality!
+            const useCrisp444 =
+              passBudget === 0 && usedQ >= (isQualityDrivenSharp ? 0.84 : 0.88) && item.kind !== 'dct';
             let encoded = await encodeCurrentWorking(usedQ, useCrisp444);
             let jpgBytes = encoded.bytes;
             let encodedIsGray = encoded.isGrayscale;
@@ -3969,8 +4182,36 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
               }
             }
 
-            // Avoid generational JPEG re-compression loss for tiny <6% savings when not targeting a strict byte limit
-            const minReplaceRatio = passBudget > 0 || item.kind !== 'dct' ? 0.97 : 0.94;
+            // Normal Smart: test lossless 1-bit Flate on strictly bimodal B&W text scans (zero JPEG blur, 2x–4x smaller!)
+            let isBit1Flate = false;
+            if (
+              isNormalSmart &&
+              workingRgba &&
+              !item.smaskRef &&
+              !job.options.grayscale &&
+              !job.options.enhanceTextContrast &&
+              encodedIsGray &&
+              jpgBytes.byteLength > 2048
+            ) {
+              const bit1 = await tryEncodePureText1BitFlateRgba(workingRgba, targetW, targetH);
+              if (bit1 && bit1.byteLength < jpgBytes.byteLength * 0.94) {
+                jpgBytes = bit1;
+                isBit1Flate = true;
+              }
+            }
+
+            // Avoid generational JPEG re-compression loss for tiny savings when not targeting a strict byte limit
+            const minReplaceRatio = isNormalSmart
+              ? isBit1Flate || item.kind !== 'dct' || scale < 0.94
+                ? 0.985
+                : 0.96
+              : isQualityDrivenSharp
+              ? item.kind !== 'dct' || scale < 0.94
+                ? 0.96
+                : 0.92
+              : passBudget > 0 || item.kind !== 'dct'
+              ? 0.97
+              : 0.94;
             const shouldReplace =
               jpgBytes.byteLength < item.currentSize * minReplaceRatio ||
               Boolean(job.options.grayscale) ||
@@ -4013,21 +4254,22 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
               newDict.set(subtypeName, imageName);
               newDict.set(widthName, PDFNumber.of(targetW));
               newDict.set(heightName, PDFNumber.of(targetH));
-              newDict.set(csName, encodedIsGray ? grayName : rgbName);
-              newDict.set(bpcName, PDFNumber.of(8));
-              newDict.set(filterName, dctName);
+              newDict.set(csName, isBit1Flate || encodedIsGray ? grayName : rgbName);
+              newDict.set(bpcName, PDFNumber.of(isBit1Flate ? 1 : 8));
+              newDict.set(filterName, isBit1Flate ? flateName : dctName);
               newDict.set(PDFName.of('Length'), PDFNumber.of(jpgBytes.byteLength));
               newDict.delete(decodeParmsName);
               newDict.delete(predictorName);
               newDict.delete(decodeName);
               newDict.delete(PDFName.of('Intent'));
+              if (isBit1Flate) newDict.delete(PDFName.of('Interpolate'));
               if (stripOpaqueSmask) newDict.delete(smaskName);
 
               const replacedStream = PDFRawStream.of(newDict, jpgBytes);
               pdfDoc.context.assign(item.ref, replacedStream);
               item.stream = replacedStream;
               item.dict = newDict;
-              item.kind = 'dct';
+              item.kind = isBit1Flate ? 'flate' : 'dct';
               item.width = targetW;
               item.height = targetH;
               item.currentSize = jpgBytes.byteLength;
@@ -4215,6 +4457,41 @@ self.onmessage = async (event: MessageEvent<CompressWorkerJob>) => {
       }
 
       const appliedQuality = totalQCount > 0 ? Number((totalQSum / totalQCount).toFixed(2)) : 1;
+
+      // Normal Smart Pillar 3 & 4: losslessly Flate-compress any remaining uncompressed font, content, or vector streams!
+      if (isNormalSmart) {
+        const objStmN = PDFName.of('ObjStm');
+        const xrefN = PDFName.of('XRef');
+        const typeN = PDFName.of('Type');
+        const metadataN = PDFName.of('Metadata');
+        const xmlSubN = PDFName.of('XML');
+        const lengthN = PDFName.of('Length');
+        const currObjects = pdfDoc.context.enumerateIndirectObjects();
+        for (let oi = 0; oi < currObjects.length; oi++) {
+          const [ref, obj] = currObjects[oi];
+          if (!(obj instanceof PDFRawStream)) continue;
+          const d = obj.dict;
+          const st = d.get(typeN);
+          const sub = d.get(subtypeName);
+          if (st === objStmN || st === xrefN || sub === imageName) continue;
+          if (job.options.stripMetadata && (st === metadataN || sub === xmlSubN)) {
+            d.set(lengthN, PDFNumber.of(0));
+            d.delete(filterName);
+            pdfDoc.context.assign(ref, PDFRawStream.of(d, new Uint8Array(0)));
+            continue;
+          }
+          if (d.get(filterName) !== undefined) continue;
+          const rawLen = obj.contents.byteLength;
+          if (rawLen < 512 || rawLen > 12 * 1024 * 1024) continue;
+          const deflated = await deflateZlibBytes(obj.contents);
+          if (deflated && deflated.byteLength < rawLen * 0.88) {
+            d.set(filterName, flateName);
+            d.set(lengthN, PDFNumber.of(deflated.byteLength));
+            pdfDoc.context.assign(ref, PDFRawStream.of(d, deflated));
+          }
+          if (oi > 0 && oi % 120 === 0) await yieldWorker();
+        }
+      }
 
       if (streamOutputAsBlob) {
         postProgress(id, 82, 'Streaming large vector-optimized PDF to disk-backed Blob...');

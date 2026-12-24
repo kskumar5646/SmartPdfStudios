@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@jsquash/jpeg": "^1.6.0",
+    "@jsquash/png": "^3.1.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/qrcode": "^1.5.6",
     "@vitejs/plugin-react": "^6.1.1",
@@ -22,6 +23,7 @@
     "jspdf": "^4.2.1",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
+    "mupdf": "^1.28.6",
     "onnxruntime-web": "^1.31.1",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "3.11.174",
