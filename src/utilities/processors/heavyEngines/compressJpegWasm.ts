@@ -285,6 +285,7 @@ export function applySubtleDownscaleSharpenRgba(
   const rowStride = width;
   const maxY = height - 1;
   const maxX = width - 1;
+  const mulFixed = Math.round(strength * 256);
 
   for (let y = 1; y < maxY; y++) {
     const row = y * rowStride;
@@ -295,7 +296,7 @@ export function applySubtleDownscaleSharpenRgba(
       const diff = c - avg4;
       // Ignore tiny paper grain & smooth gradients (|diff| <= 4) so MozJPEG wastes zero bits on noise
       if (diff <= 4 && diff >= -4) continue;
-      let boost = Math.round(diff * strength);
+      let boost = (diff * mulFixed + 128) >> 8;
       if (boost > 20) boost = 20;
       else if (boost < -20) boost = -20;
 
@@ -394,7 +395,7 @@ export async function encodeRgbaWithMozJpegWasm(
   if (!mod) return null;
 
   const normalizedQ = params.quality <= 1.01 ? Math.round(params.quality * 100) : Math.round(params.quality);
-  const clampedQ = Math.max(10, Math.min(95, normalizedQ));
+  const clampedQ = Math.max(8, Math.min(95, normalizedQ));
   const useGray = Boolean(params.grayscale) || isRgbaEffectivelyGrayscale(rgba, width, height);
 
   // MozJpegColorSpace: GRAYSCALE = 1, RGB = 2, YCbCr = 3

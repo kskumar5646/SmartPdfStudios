@@ -377,6 +377,30 @@ export default function App() {
     };
   }, [currentLang]);
 
+  // Idle-preload the heavy ToolWorkspace chunk on the homepage so opening any tool feels instant
+  useEffect(() => {
+    if (activeTool || typeof window === 'undefined') return;
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+    if (conn?.saveData) return;
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const triggerPreload = () => {
+      void import('./components/ToolWorkspace').catch(() => {});
+    };
+
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(triggerPreload, { timeout: 2500 });
+      return () => {
+        if (typeof win.cancelIdleCallback === 'function') win.cancelIdleCallback(idleId);
+      };
+    }
+    const timer = window.setTimeout(triggerPreload, 1500);
+    return () => window.clearTimeout(timer);
+  }, [activeTool]);
+
   const t = useMemo(() => getDictionary(currentLang), [currentLang, localeTick]);
   const currentLangObj = SUPPORTED_LANGUAGES.find((l) => l.code === currentLang);
   const isRtl = currentLangObj?.dir === 'rtl';

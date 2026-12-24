@@ -127,8 +127,8 @@ export function buildLargeFileErrorGuidance(params: {
       ? `बड़ी PDF फाइल (${displayMb} MB) के लिए मानक पेज-रेंडर लिमिट पार हुई`
       : `Standard PDF page reader hit a buffer offset limit on ${displayMb} MB`;
     reasonMsg = isHi
-      ? '1.5 GB से बड़ी फाइलों पर मानक PDF रेंडरर ब्राउज़र की 32-बिट ऑफ़सेट सीमा से बाहर जा सकता है। इनके लिए Ultra-Scale Direct (10 GB+) इंजन आवश्यक है।'
-      : 'Files larger than 1.5–2 GB can exceed standard browser PDF reader buffer offset limits. Use Ultra-Scale Direct (10 GB+) zero-buffer streaming instead.';
+      ? '1.5 GB से बड़ी फाइलों पर मानक PDF रेंडरर ब्राउज़र की 32-बिट ऑफ़सेट सीमा से बाहर जा सकता है। इनके लिए Ultra-Scale Direct (10 GB+) या Compress by Part का उपयोग करें।'
+      : 'Files larger than 1.5–2 GB can exceed standard browser PDF reader buffer offset limits. Use Ultra-Scale Direct (10 GB+) or Compress by Part disk streaming instead.';
   } else if (reasonCode === 'heap-budget-exceeded' || reasonCode === 'low-ram-2gb' || reasonCode === 'low-ram-4gb') {
     reasonMsg = isHi
       ? `आपके वर्तमान ब्राउज़र टैब की खाली मेमोरी (${ramHint}) इस ${displayMb} MB फाइल के लिए कम पड़ गई।`
@@ -149,8 +149,8 @@ export function buildLargeFileErrorGuidance(params: {
     if (toolId === 'compress-pdf' || toolId === 'pdf-compressor') {
       if (reasonCode === 'giant-pdf-offset-limit' || maxBytes >= 1.5 * 1024 * 1024 * 1024) {
         return isHi
-          ? 'ऑप्शन में "Ultra-Scale Direct (10 GB+ & 1M+ Pages)" को ON रखें (या बहुत ज़्यादा अलग-अलग हिस्सों के लिए "Compress by Part" चुनें) और दोबारा प्रोसेस करें।'
-          : 'Keep "Ultra-Scale Direct (10 GB+ & 1M+ Pages)" enabled in Options (or use "Compress by Part" with Save Directly to Disk) and run again.';
+          ? 'ऑप्शन में "Ultra-Scale Direct (10 GB+ & 1M+ Pages)" या "Compress by Part" को ON करें और दोबारा प्रोसेस करें।'
+          : 'Enable "Ultra-Scale Direct (10 GB+ & 1M+ Pages)" or "Compress by Part" in Options and run again.';
       }
       return isHi
         ? 'Vector Lossless मोड व High-MB Crash Guard चालू करें, या Target Page Range (जैसे 1-40, 41-80) डालकर हिस्सों में कम्प्रैस करें।'

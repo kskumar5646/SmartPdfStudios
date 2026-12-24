@@ -537,6 +537,9 @@ export default defineConfig(() => {
           chunkFileNames: 'assets/c-[hash].js',
           assetFileNames: 'assets/a-[hash][extname]',
           manualChunks(id) {
+            if (id.includes('vite/preload-helper') || id.includes('commonjsHelpers')) {
+              return 'preload';
+            }
             if (!id.includes('node_modules')) return;
             if (id.includes('pdfjs-dist')) return 'v1';
             if (id.includes('tesseract.js')) return 'v2';

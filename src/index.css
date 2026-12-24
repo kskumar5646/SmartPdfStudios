@@ -651,7 +651,7 @@
 }
 
 .runner-stage-gpu {
-  contain: layout style;
+  contain: layout style paint;
 }
 
 .runner-carrier-gpu {

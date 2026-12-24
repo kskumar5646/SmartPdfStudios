@@ -185,22 +185,47 @@ const DYNAMIC_TEMPLATES: Partial<
   ],
 };
 
+const TRANSLATION_CACHE: Partial<Record<SupportedLanguage, Map<string, string>>> = {};
+const MAX_CACHE_ENTRIES_PER_LANG = 1024;
+
 export function translateUiPhrase(text: string, lang: SupportedLanguage): string {
   if (!text || lang === 'en') return text;
   const dict = LOADED_DICTIONARIES[lang];
   if (!dict) return text;
 
-  if (text in dict) return dict[text];
-  const normalized = normalizePhrase(text);
-  if (normalized in dict) return dict[normalized];
+  let cache = TRANSLATION_CACHE[lang];
+  if (!cache) {
+    cache = new Map<string, string>();
+    TRANSLATION_CACHE[lang] = cache;
+  }
+  const cached = cache.get(text);
+  if (cached !== undefined) return cached;
 
-  const rules = DYNAMIC_TEMPLATES[lang];
-  if (rules) {
-    for (const [regex, formatter] of rules) {
-      const match = normalized.match(regex);
-      if (match) return formatter(...match);
+  let result = text;
+  if (text in dict) {
+    result = dict[text];
+  } else {
+    const normalized = normalizePhrase(text);
+    if (normalized in dict) {
+      result = dict[normalized];
+    } else {
+      const rules = DYNAMIC_TEMPLATES[lang];
+      if (rules) {
+        for (const [regex, formatter] of rules) {
+          const match = normalized.match(regex);
+          if (match) {
+            result = formatter(...match);
+            break;
+          }
+        }
+      }
     }
   }
 
-  return text;
+  if (cache.size >= MAX_CACHE_ENTRIES_PER_LANG) {
+    cache.clear();
+  }
+  cache.set(text, result);
+  return result;
 }
+

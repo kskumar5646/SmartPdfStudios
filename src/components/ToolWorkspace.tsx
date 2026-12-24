@@ -8,6 +8,11 @@ import { FEATURE_TRANSLATIONS } from '../translations/featureTranslations';
 import { isToolCompatibleWithOutput } from '../tools/toolSearchHelper';
 import { BeforeAfterPreview } from './BeforeAfterPreview';
 import { ProcessingProgressCard } from './ProcessingProgressCard';
+import {
+  emitLiveProgress,
+  getLiveProgressSnapshot,
+  resetLiveProgress,
+} from './workspace/liveProgressBus';
 import { FolderImagePickerModal } from './FolderImagePickerModal';
 
 const OrganizePdfWorkspace = lazy(() => import('./OrganizePdfWorkspace'));
@@ -435,6 +440,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [compressFastLargeFileSafe, setCompressFastLargeFileSafe] = useState<boolean>(true);
   const [compressByPart, setCompressByPart] = useState<boolean>(false);
   const [compressUltraScaleDirect, setCompressUltraScaleDirect] = useState<boolean>(false);
+  const [compressDirectFileHandle, setCompressDirectFileHandle] = useState<FileSystemFileHandle | undefined>(undefined);
   const [compressOutputFilename, setCompressOutputFilename] = useState<string>('');
   const [compressInputPassword, setCompressInputPassword] = useState<string>('');
   const [compressShowPassword, setCompressShowPassword] = useState<boolean>(false);
@@ -1122,21 +1128,21 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     };
   }, [tool.id, initialFiles]);
 
-  // Auto-enable Ultra-Scale Direct (unless Compress by Part is selected) when a >= 1.5 GB PDF is loaded in Compress PDF
-  const giantUltraAutoKeyRef = useRef<string>('');
+  // Auto-enable Ultra-Scale Direct v4 (unless Compress by Part is selected) when a >= 1.5 GB PDF is loaded
+  const ultraDirectAutoKeyRef = useRef<string>('');
   useEffect(() => {
     if (tool.id !== 'compress-pdf' && tool.id !== 'pdf-compressor') {
-      giantUltraAutoKeyRef.current = '';
+      ultraDirectAutoKeyRef.current = '';
       return;
     }
     const giantFile = files.find((f) => f.size >= 1.5 * 1024 * 1024 * 1024);
     if (!giantFile) {
-      giantUltraAutoKeyRef.current = '';
+      ultraDirectAutoKeyRef.current = '';
       return;
     }
     const key = `${giantFile.name}:${giantFile.size}`;
-    if (giantUltraAutoKeyRef.current !== key) {
-      giantUltraAutoKeyRef.current = key;
+    if (ultraDirectAutoKeyRef.current !== key) {
+      ultraDirectAutoKeyRef.current = key;
       if (!compressByPart) {
         setCompressUltraScaleDirect(true);
       }
@@ -2615,6 +2621,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     }
 
     setRemoveBgFallbackUsed(false);
+    resetLiveProgress(12, 'Preparing files and allocating browser memory...');
     setProcessingState({
       status: 'processing',
       progress: 12,
@@ -2677,11 +2684,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             password: compressUnlockPwd,
             throwOnPasswordRequired,
             onProgress: (p, m) =>
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress || 12, p),
-                stageMessage: m,
-              })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress || 12, p), m),
           });
           if (res.wasAutoUnlocked) anyUnlocked = true;
           unlockedList.push(res.file);
@@ -2811,11 +2814,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         }));
         const merged = await mergePdfAdvanced(entries, {
           onProgress: (pct, msg) =>
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(99, 90 + Math.round(pct * 0.09))),
-              stageMessage: msg,
-            })),
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(99, 90 + Math.round(pct * 0.09))), msg),
         });
         return {
           blob: merged.blob ?? uint8ArrayToBlob(merged.bytes),
@@ -3294,7 +3293,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           safetyMode: mergeSafetyMode,
           directFileHandle: pickedMergeFileHandle,
           onProgress: (progress, stageMessage) => {
-            setProcessingState((prev) => ({ ...prev, progress, stageMessage }));
+            emitLiveProgress(progress, stageMessage);
           },
         });
 
@@ -3355,9 +3354,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             compressByParts: compressByPart,
             ultraScaleDirect: compressUltraScaleDirect,
             partCount: 10,
-            directFileHandle: compressByPart || compressUltraScaleDirect ? pickedDirectFileHandle : undefined,
+            directFileHandle: compressUltraScaleDirect ? compressDirectFileHandle : compressByPart ? pickedDirectFileHandle : undefined,
             onProgress: (progress, stageMessage) => {
-              setProcessingState((prev) => ({ ...prev, progress, stageMessage }));
+              emitLiveProgress(progress, stageMessage);
             },
           });
 
@@ -3385,17 +3384,24 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 ? `✓ Within ${compressTargetValue} ${compressTargetUnit} • `
                 : `Closest fit • `
               : '';
+          const floorBadge = res.hitQualityFloor ? 'Crisp clarity floor preserved • ' : '';
+          const mixBadge =
+            res.textImagesCount && res.photoImagesCount
+              ? `Mixed (${res.textImagesCount} text / ${res.photoImagesCount} photo) • `
+              : '';
           const partsBadge = res.partsProcessed ? `${res.partsProcessed} parts merged • ` : '';
+
+          const diagSuffix = res.diagnosticSummary ? ` • ${res.diagnosticSummary}` : '';
 
           setProcessingState({
             status: 'success',
             progress: 100,
-            stageMessage: `${directSavedBadge}${targetBadge}${partsBadge}${res.processedPages} page${res.processedPages > 1 ? 's' : ''} • ${methodLabel}`,
+            stageMessage: `${directSavedBadge}${targetBadge}${floorBadge}${mixBadge}${partsBadge}${res.processedPages} page${res.processedPages > 1 ? 's' : ''} • ${methodLabel}${diagSuffix}`,
             resultUrl: url,
             previewUrl,
             resultFileName:
-              res.savedDirectlyToDisk && pickedDirectFileHandle?.name
-                ? pickedDirectFileHandle.name
+              res.savedDirectlyToDisk && (compressDirectFileHandle?.name || pickedDirectFileHandle?.name)
+                ? compressDirectFileHandle?.name || pickedDirectFileHandle?.name || `${cleanOutName || `compressed_${baseName}`}.pdf`
                 : `${cleanOutName || `compressed_${baseName}`}.pdf`,
             originalSize: res.originalSize,
             resultSize: blob.size || res.compressedSize,
@@ -3441,11 +3447,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 partCount: 10,
                 onProgress: (p, msg) => {
                   const overall = Math.round(((i + p / 100) / files.length) * 90);
-                  setProcessingState((prev) => ({
-                    ...prev,
-                    progress: Math.max(10, overall),
-                    stageMessage: `[${i + 1}/${files.length}] ${f.name}: ${msg}`,
-                  }));
+                  emitLiveProgress(Math.max(10, overall), `[${i + 1}/${files.length}] ${f.name}: ${msg}`);
                 },
               });
               checkBatchCancelled();
@@ -3454,11 +3456,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               await zipBuilder.addFile(buildUniqueZipEntryName(`compressed_${f.name}`, usedZipNames), entryBlob);
               await disposeOpfsBlobNow(entryBlob);
             }
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: 96,
-              stageMessage: 'Finalizing compressed PDFs ZIP archive...',
-            }));
+            emitLiveProgress(96, 'Finalizing compressed PDFs ZIP archive...');
             zipBlob = await zipBuilder.finish('application/zip');
           } catch (batchErr) {
             await zipBuilder.abort().catch(() => {});
@@ -3490,18 +3488,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               partCount: 10,
               onProgress: (p, msg) => {
                 const overall = Math.round(((i + p / 100) / files.length) * 90);
-                setProcessingState((prev) => ({
-                  ...prev,
-                  progress: Math.max(10, overall),
-                  stageMessage: `[${i + 1}/${files.length}] ${f.name}: ${msg}`,
-                }));
+                emitLiveProgress(Math.max(10, overall), `[${i + 1}/${files.length}] ${f.name}: ${msg}`);
               },
             });
             totalPagesProcessed += res.processedPages;
             zip.file(buildUniqueZipEntryName(`compressed_${f.name}`, usedZipNames), res.blob || res.bytes);
           }
 
-          setProcessingState((prev) => ({ ...prev, progress: 94, stageMessage: 'Packaging compressed PDFs into ZIP archive...' }));
+          emitLiveProgress(94, 'Packaging compressed PDFs into ZIP archive...');
           zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
         }
 
@@ -3523,7 +3517,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       // 7. Split PDF (Ultra-Scale 10 GB+ / 1M+ Pages + 4 GB Mobile Cool Guard + 7 Modes + Direct-to-Disk/Folder)
       if (tool.id === 'split-pdf') {
         if (files.length === 0) throw new Error('Please select a PDF file.');
-        setProcessingState((prev) => ({ ...prev, progress: 15, stageMessage: 'Initializing Ultra-Scale zero-copy PDF splitter...' }));
+        emitLiveProgress(15, 'Initializing Ultra-Scale zero-copy PDF splitter...');
 
         const res = await splitPdfAdvanced(files[0], {
           mode: splitMode,
@@ -3539,11 +3533,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           directFileHandle: pickedSplitFileHandle,
           directDirectoryHandle: pickedSplitDirectoryHandle,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(12, Math.min(99, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(12, Math.min(99, pct)), msg);
           },
         });
 
@@ -3662,11 +3652,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               compactMode: 'custom',
               customOrderInput: compactKeepStr,
               onProgress: (pct, msg) =>
-                setProcessingState((prev) => ({
-                  ...prev,
-                  progress: Math.max(prev.progress, Math.min(98, pct)),
-                  stageMessage: msg,
-                })),
+                emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg),
             });
             const url = createTrackedBlobUrl(blob);
             setProcessingState({
@@ -3723,11 +3709,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const diskPlan = remainingPages.map((p) => ({ sourcePage: p as number | 'blank', rotation: 0 }));
           const blob = await runFastOrganizePdfEngine(files[0], diskPlan, {
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(98, removeMode === 'blank' ? 58 + Math.round(pct * 0.4) : pct)),
-                stageMessage: msg,
-              })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, removeMode === 'blank' ? 58 + Math.round(pct * 0.4) : pct)), msg),
           });
           const url = createTrackedBlobUrl(blob);
           const removedList = Array.from(toRemoveSet).sort((a, b) => a - b);
@@ -3853,7 +3835,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               finalOutPages = outputPages;
             },
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, pct), msg),
           });
           const url = createTrackedBlobUrl(blob);
           setProcessingState({
@@ -4020,7 +4002,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 compactMode: 'custom',
                 customOrderInput: compactSeq,
                 onProgress: (pct, msg) =>
-                  setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+                  emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, pct), msg),
               });
               const url = createTrackedBlobUrl(blob);
               setProcessingState({
@@ -4084,7 +4066,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const diskPlan = finalOrder.map((p) => ({ sourcePage: p as number | 'blank', rotation: 0 }));
           const blob = await runFastOrganizePdfEngine(files[0], diskPlan, {
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, pct), msg),
           });
           const url = createTrackedBlobUrl(blob);
           setProcessingState({
@@ -4149,7 +4131,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             customRange: rotationCustomPages,
             perPageOverrides: hasPerPageOverrides ? rotatePerPageAngles : undefined,
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, pct), msg),
           });
           const url = createTrackedBlobUrl(blob);
           setProcessingState({
@@ -4231,11 +4213,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           tileDensity: watermarkTileDensity,
           compressOutput: watermarkCompressOutput,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
           },
         });
         const url = createTrackedBlobUrl(blob);
@@ -4278,7 +4256,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             marginPreset: pageNumberMargin,
             pageRange: pageNumberRange,
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, pct), msg),
           });
           const url = createTrackedBlobUrl(blob);
           setProcessingState({
@@ -4413,7 +4391,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const blob = await cropPdfDiskSlicedEngine(files[0], {
             ...cropConfig,
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, pct), msg),
           });
           const url = createTrackedBlobUrl(blob);
           setProcessingState({
@@ -4466,7 +4444,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             marginPt: resizeMarginPt,
             pageRange: resizePageRange,
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, pct), stageMessage: msg })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, pct), msg),
           });
           const url = createTrackedBlobUrl(blob);
           setProcessingState({
@@ -4539,11 +4517,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             safetyMode: tool.id === 'jpg-to-pdf' ? imgToPdfSafetyMode : 'auto',
             directFileHandle: pickedImgToPdfFileHandle,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: pct,
-                stageMessage: msg,
-              }));
+              emitLiveProgress(pct, msg);
             },
           });
 
@@ -4661,11 +4635,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               transparentBg: tool.id === 'pdf-to-png' && imageTransparentBg,
               maxPreviewPages: previewGallery.length < 16 ? 4 : 0,
               onProgress: (pct, msg) => {
-                setProcessingState((prev) => ({
-                  ...prev,
-                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
-                  stageMessage: `${prefix}${msg}`,
-                }));
+                emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
               },
             });
 
@@ -4742,11 +4712,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           maxPreviewPages: 16,
           directFileHandle: pickedPdfToImgFileHandle,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
           },
         });
 
@@ -4807,11 +4773,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             layoutMode: imgOcrLayoutMode,
             mergeBrokenLines: imgOcrMergeLines,
             onProgress: (pct, statusText) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: pct,
-                stageMessage: statusText,
-              }));
+              emitLiveProgress(pct, statusText);
             },
           });
           setOcrStats({
@@ -4870,11 +4832,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               preprocess: ocrPdfPreprocess,
               layoutMode: ocrPdfLayoutMode,
               onProgress: (pct, msg) => {
-                setProcessingState((prev) => ({
-                  ...prev,
-                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
-                  stageMessage: `${prefix}${msg}`,
-                }));
+                emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
               },
             });
             totalPagesSum += extracted.totalPages;
@@ -4927,11 +4885,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           layoutMode: ocrPdfLayoutMode,
           directFileHandle: pickedOcrFileHandle,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: pct,
-              stageMessage: msg,
-            }));
+            emitLiveProgress(pct, msg);
           },
         });
         setOcrStats({
@@ -5015,11 +4969,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 safetyMode: wordSafetyMode,
                 splitMode: wordSplitMode,
                 onProgress: (pct, msg) => {
-                  setProcessingState((prev) => ({
-                    ...prev,
-                    progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
-                    stageMessage: `${prefix}${msg}`,
-                  }));
+                  emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
                 },
               });
               totalPagesSum += res.totalPagesConverted;
@@ -5038,11 +4988,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 pageRange: wordPageRange,
                 language: ocrPdfLang,
                 onProgress: (pct, msg) => {
-                  setProcessingState((prev) => ({
-                    ...prev,
-                    progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
-                    stageMessage: `${prefix}${msg}`,
-                  }));
+                  emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
                 },
               });
               batchItems.push({
@@ -5095,11 +5041,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             splitMode: wordSplitMode,
             directFileHandle: pickedWordFileHandle,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(98, pct)),
-                stageMessage: msg,
-              }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
             },
           });
 
@@ -5151,11 +5093,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           pageRange: wordPageRange,
           language: ocrPdfLang,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
           },
         });
         const url = createTrackedBlobUrl(wordBlob);
@@ -5210,11 +5148,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               skipBlankRows: excelSkipBlankRows,
               includePageDividers: excelIncludePageDividers,
               onProgress: (pct, msg) =>
-                setProcessingState((prev) => ({
-                  ...prev,
-                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
-                  stageMessage: `${prefix}${msg}`,
-                })),
+                emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`),
             });
             if (firstPreview.length === 0 && excelRes.previewRows.length > 0) {
               firstPreview = excelRes.previewRows;
@@ -5262,11 +5196,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           skipBlankRows: excelSkipBlankRows,
           includePageDividers: excelIncludePageDividers,
           onProgress: (pct, msg) =>
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            })),
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg),
         });
         setExcelPreviewRows(excelRes.previewRows);
         const url = createTrackedBlobUrl(excelRes.blob);
@@ -5312,11 +5242,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               includeCoverSlide: pptIncludeCover,
               language: ocrPdfLang,
               onProgress: (pct, msg) => {
-                setProcessingState((prev) => ({
-                  ...prev,
-                  progress: Math.max(prev.progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))),
-                  stageMessage: `${prefix}${msg}`,
-                }));
+                emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(93, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
               },
             });
             batchItems.push({ blob: pptBlob, fileName: `${fBase}.pptx` });
@@ -5356,11 +5282,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           includeCoverSlide: pptIncludeCover,
           language: ocrPdfLang,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
           },
         });
         const url = createTrackedBlobUrl(pptBlob);
@@ -5404,11 +5326,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             orientation: docOrientation,
             showPageNumbers: docShowPageNumbers,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
-                stageMessage: `${prefix}${msg}`,
-              }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
             },
           });
           converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
@@ -5468,11 +5386,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             rowLimit: excelPdfRowLimit > 0 ? excelPdfRowLimit : undefined,
             skipEmptyRows: excelPdfSkipEmptyRows,
             onProgress: (pct, msg) =>
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
-                stageMessage: `${prefix}${msg}`,
-              })),
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`),
           });
           converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
         }
@@ -5523,11 +5437,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             theme: pptTheme,
             layoutMode: pptToPdfMode,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
-                stageMessage: `${prefix}${msg}`,
-              }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
             },
           });
           converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
@@ -5811,7 +5721,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 pageRange: redactPageRange,
                 onProgress: (pct, msg) => {
                   const mapped = 60 + Math.round(pct * 0.38);
-                  setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, Math.min(98, mapped)), stageMessage: msg }));
+                  emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, mapped)), msg);
                 },
               });
               blob = baked.blob;
@@ -5928,11 +5838,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           includeMetadata: compareIncludeMetadata,
           renderVisualThumbs: compareRenderVisuals && maxCompareSize <= 250 * 1024 * 1024,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
           },
         });
         setComparisonResult(comp);
@@ -5993,11 +5899,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           includeFonts: infoIncludeFonts,
           includeAllPages: infoIncludeAllPages,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(95, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(95, pct)), msg);
           },
         });
         setInspectedInfo(info);
@@ -6064,11 +5966,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           contextChars: searchContextChars,
           outputFormat: searchOutputFormat,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(96, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(96, pct)), msg);
           },
         });
         setSearchMatchesResult(res.matches);
@@ -6401,7 +6299,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           pageRange: protectPageRange,
           flattenDpi: protectFlattenDpi,
           onProgress: (progress, stageMessage) => {
-            setProcessingState((prev) => ({ ...prev, progress, stageMessage }));
+            emitLiveProgress(progress, stageMessage);
           },
         });
 
@@ -6455,11 +6353,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             flattenForms: unlockFlattenForms,
             pageRange: unlockPageRange,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(98, pct)),
-                stageMessage: msg,
-              }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
             },
           }
         );
@@ -6579,11 +6473,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           customPageRange: sigCustomRange,
           compressOutput: sigCompressOutput,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
           },
         });
 
@@ -6664,7 +6554,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             stripMetadata: flattenStripMeta,
             pageRange: flattenPageRange,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({ ...prev, progress: Math.max(prev.progress, Math.min(98, pct)), stageMessage: msg }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
             },
           });
           blob = res.blob ?? uint8ArrayToBlob(res.bytes);
@@ -7038,11 +6928,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             orientation: docOrientation,
             showPageNumbers: docShowPageNumbers,
             onProgress: (pct: number, msg: string) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
-                stageMessage: `${prefix}${msg}`,
-              }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
             },
           };
           let pdfBlob: Blob;
@@ -7107,11 +6993,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             rowLimit: excelPdfRowLimit > 0 ? excelPdfRowLimit : undefined,
             skipEmptyRows: excelPdfSkipEmptyRows,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
-                stageMessage: `${prefix}${msg}`,
-              }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
             },
           });
           converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
@@ -7158,11 +7040,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           const pdfBlob = await odpToPdfDocument(f, {
             theme: pptTheme,
             onProgress: (pct, msg) => {
-              setProcessingState((prev) => ({
-                ...prev,
-                progress: Math.max(prev.progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))),
-                stageMessage: `${prefix}${msg}`,
-              }));
+              emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(96, basePct + Math.round((pct / 100) * spanPct))), `${prefix}${msg}`);
             },
           });
           converted.push({ blob: pdfBlob, baseName: f.name.replace(/\.[^/.]+$/, '') });
@@ -7196,11 +7074,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         const blob = await zipToPdfDocument(files[0], {
           includeManifest: zipIncludeManifest,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(98, pct)),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(98, pct)), msg);
           },
         });
         const url = createTrackedBlobUrl(blob);
@@ -7309,11 +7183,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           includeFonts: false,
           includeAllPages: false,
           onProgress: (pct, msg) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, Math.min(40, Math.round(15 + pct * 0.25))),
-              stageMessage: msg,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, Math.min(40, Math.round(15 + pct * 0.25))), msg);
           },
         });
         checkBatchCancelled();
@@ -7640,11 +7510,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           format: outFmt,
           quality: imgExportQuality,
           onProgress: (percent, stageMessage) => {
-            setProcessingState((prev) => ({
-              ...prev,
-              progress: Math.max(prev.progress, percent),
-              stageMessage,
-            }));
+            emitLiveProgress(Math.max(getLiveProgressSnapshot().progress, percent), stageMessage);
           },
         });
         setRemoveBgFallbackUsed(res.engineUsed === 'flood-fill-fallback');
@@ -8072,14 +7938,14 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
       const rawMsg = err instanceof Error ? err.message : 'An error occurred during processing.';
       const isTaggedMemoryError = rawMsg.startsWith('__DEVICE_MEMORY_UNSUPPORTED__:');
-      const isUltraScaleActiveForCompress =
+      const isUltraActive =
         (tool.id === 'compress-pdf' || tool.id === 'pdf-compressor') &&
         !compressByPart &&
         (compressUltraScaleDirect || files.some((f) => f.size >= 1.5 * 1024 * 1024 * 1024));
       const isOffsetRangeError =
         (err instanceof RangeError || /offset is out of bounds|invalid typed array length/i.test(rawMsg)) &&
         files.some((f) => f.size >= 1.5 * 1024 * 1024 * 1024) &&
-        !isUltraScaleActiveForCompress;
+        !isUltraActive;
       const reasonCode = isTaggedMemoryError
         ? rawMsg.split(':')[1]
         : isOffsetRangeError
@@ -13802,7 +13668,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       {
                         id: 'recommended',
                         title: t.ws.balanced,
-                        desc: tx('Optimal balance between small size & crisp readability (150 DPI / 78%)'),
+                        desc: tx('Under 50% size with sharpest mixed text & photo quality'),
                         q: 0.78,
                         d: 150,
                         m: 'smart-hybrid' as const,
@@ -13810,7 +13676,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       {
                         id: 'extreme',
                         title: t.ws.smallestSize,
-                        desc: tx('Maximum KB/MB reduction for portals, forms & email (96 DPI / 50%)'),
+                        desc: tx('10–15% target size with crisp anti-blur readability'),
                         q: 0.5,
                         d: 96,
                         m: 'raster-compress' as const,
@@ -13985,10 +13851,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {/* 2A. Ultra-Scale Direct v3 (10 GB+ & 1,000,000+ Pages Zero-Freeze Stream Engine) */}
+                {/* 2A. Ultra-Scale Direct v4 (Uniform-Clarity Mixed Text & Photo Stream Engine) */}
                 {(() => {
                   const primarySize = files[0]?.size || 0;
                   const isGiantPdf = primarySize >= 1024 * 1024 * 1024;
+                  const isLargeMobileRisk = primarySize >= 400 * 1024 * 1024;
                   const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
                   const isMobileOrTabAuto = (() => {
                     if (typeof navigator === 'undefined') return false;
@@ -13996,20 +13863,23 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     const uaMob = (navigator as unknown as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile;
                     const maxTouch = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
                     const isIpadOs = /Macintosh|Mac OS X/i.test(ua) && maxTouch > 1;
-                    if (uaMob === true || isIpadOs || /Android|iPhone|iPad|iPod|Mobile|Tablet|Silk|PlayBook|Kindle/i.test(ua)) {
-                      return true;
-                    }
-                    if (maxTouch > 1 && typeof window !== 'undefined') {
-                      const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
-                      const fine = window.matchMedia?.('(pointer: fine)')?.matches ?? false;
-                      const minDim = Math.min(window.screen?.width || 1920, window.screen?.height || 1080);
-                      return coarse && !fine && minDim <= 1366;
-                    }
-                    return false;
+                    return uaMob === true || isIpadOs || /Android|iPhone|iPad|iPod|Mobile|Tablet|Silk|PlayBook|Kindle/i.test(ua);
                   })();
+                  const devMem =
+                    typeof navigator !== 'undefined'
+                      ? ((navigator as unknown as { deviceMemory?: number }).deviceMemory || (isMobileOrTabAuto ? 4 : 8))
+                      : 4;
                   const autoWorkers = isMobileOrTabAuto
-                    ? Math.max(2, Math.min(6, cores >= 8 ? 5 : cores >= 6 ? 4 : 2))
+                    ? Math.max(2, Math.min(6, cores >= 8 && devMem >= 6 ? 5 : cores >= 6 ? 4 : 2))
                     : Math.max(4, Math.min(12, cores));
+                  const canPickDirectDisk =
+                    typeof window !== 'undefined' && 'showSaveFilePicker' in window && !isMobileOrTabAuto;
+                  const showGrayscaleTip =
+                    compressUltraScaleDirect &&
+                    !compressGrayscale &&
+                    compressMode !== 'lossless' &&
+                    compressMode !== 'target-size' &&
+                    (quality <= 0.6 || compressMode === 'raster-compress');
                   const sizeLabel =
                     primarySize >= 1024 * 1024 * 1024
                       ? `${(primarySize / (1024 * 1024 * 1024)).toFixed(2)} GB`
@@ -14017,75 +13887,153 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         ? `${Math.round(primarySize / (1024 * 1024))} MB`
                         : null;
                   return (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !compressUltraScaleDirect;
-                        setCompressUltraScaleDirect(next);
-                        if (next) setCompressByPart(false);
-                      }}
-                      aria-pressed={compressUltraScaleDirect}
-                      className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
-                        compressUltraScaleDirect
-                          ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
-                          : isGiantPdf
-                            ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
-                            : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-bold">
-                            {tx('Ultra-Scale Direct (10 GB+ & 1M+ Pages)')}
-                          </span>
-                          <span
-                            className={`text-[10px] font-semibold ${
-                              compressUltraScaleDirect ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
-                            }`}
-                          >
-                            · {autoWorkers}× {isMobileOrTabAuto ? tx('Mobile/Tab Auto') : tx('Turbo Workers')}
-                          </span>
-                          {isGiantPdf && !compressByPart && (
-                            <span
-                              className={`text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded ${
-                                compressUltraScaleDirect
-                                  ? 'bg-white/20 text-white'
-                                  : 'bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300'
-                              }`}
-                            >
-                              {compressUltraScaleDirect ? tx('Auto-Active for 1 GB+') : tx('Recommended for 1.5 GB+')}
-                            </span>
-                          )}
-                          {sizeLabel && (
-                            <span
-                              className={`text-[10px] font-mono font-semibold ${
-                                compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
-                              }`}
-                            >
-                              · {sizeLabel}
-                            </span>
-                          )}
-                        </div>
-                        <p
-                          className={`text-[11px] mt-1 leading-snug ${
-                            compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
-                          {tx(
-                            'Zero-freeze byte scanner + single-pass OPFS disk streaming for up to 10 GB & 1,000,000 pages. Targets ~50% Balanced / 10–20% Smallest & crisp Grayscale/B&W across all devices.'
-                          )}
-                        </p>
-                      </div>
-                      <span
-                        className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !compressUltraScaleDirect;
+                          setCompressUltraScaleDirect(next);
+                          if (next) setCompressByPart(false);
+                        }}
+                        aria-pressed={compressUltraScaleDirect}
+                        className={`w-full p-3 rounded-xl text-left border transition cursor-pointer flex items-start justify-between gap-3 ${
                           compressUltraScaleDirect
-                            ? 'bg-white text-[#072a66] border-white'
-                            : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            ? 'bg-[#072a66] text-white border-[#072a66] dark:bg-[#0c3b8c] dark:border-blue-400/50 shadow-sm'
+                            : isGiantPdf
+                              ? 'bg-blue-50/70 dark:bg-slate-800/80 text-[#172b4d] dark:text-slate-200 border-blue-300 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-800'
+                              : 'bg-slate-50 dark:bg-slate-800/60 text-[#172b4d] dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                         }`}
                       >
-                        {compressUltraScaleDirect ? tx('ON') : tx('OFF')}
-                      </span>
-                    </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold">
+                              {tx('Ultra-Scale Direct (10 GB+ & 1M+ Pages)')}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold ${
+                                compressUltraScaleDirect ? 'text-sky-200' : 'text-[#0b5ed7] dark:text-sky-400'
+                              }`}
+                            >
+                              · {autoWorkers}× {isMobileOrTabAuto ? tx('Mobile Auto') : tx('Turbo Workers')}
+                            </span>
+                            {isGiantPdf && !compressByPart && (
+                              <span
+                                className={`text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded ${
+                                  compressUltraScaleDirect
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-[#072a66]/10 dark:bg-blue-500/20 text-[#072a66] dark:text-blue-300'
+                                }`}
+                              >
+                                {compressUltraScaleDirect ? tx('Auto-Active') : tx('Recommended')}
+                              </span>
+                            )}
+                            {sizeLabel && (
+                              <span
+                                className={`text-[10px] font-mono font-semibold ${
+                                  compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                · {sizeLabel}
+                              </span>
+                            )}
+                          </div>
+                          <p
+                            className={`text-[11px] mt-1 leading-snug ${
+                              compressUltraScaleDirect ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {tx(
+                              'Uniform sharpness on every page (mixed text + photo detection). Locked profile aims under 50% in Balanced and 10–15% in Smallest with anti-blur clarity protection.'
+                            )}
+                          </p>
+                        </div>
+                        <span
+                          className={`shrink-0 mt-0.5 inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            compressUltraScaleDirect
+                              ? 'bg-white text-[#072a66] border-white'
+                              : 'bg-white dark:bg-slate-900 text-[#172b4d] dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {compressUltraScaleDirect ? tx('ON') : tx('OFF')}
+                        </span>
+                      </button>
+
+                      {/* Optional Desktop Direct-to-Disk Streaming (user opt-in only — zero auto popups!) */}
+                      {compressUltraScaleDirect && canPickDirectDisk && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-blue-50/70 dark:bg-slate-800/70 border border-blue-200 dark:border-blue-800/50 text-[11px] text-[#172b4d] dark:text-slate-200">
+                          <span className="min-w-0 truncate">
+                            {compressDirectFileHandle
+                              ? `${tx('Direct-to-Disk ready')}: ${compressDirectFileHandle.name}`
+                              : tx('Optional for 2 GB–10 GB+: Stream output directly to your PC disk (0 download wait).')}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {compressDirectFileHandle && (
+                              <button
+                                type="button"
+                                onClick={() => setCompressDirectFileHandle(undefined)}
+                                className="font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+                              >
+                                {tx('Clear')}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const picker = (window as unknown as {
+                                    showSaveFilePicker?: (opts: {
+                                      suggestedName?: string;
+                                      types?: Array<{ description: string; accept: Record<string, string[]> }>;
+                                    }) => Promise<FileSystemFileHandle>;
+                                  }).showSaveFilePicker;
+                                  if (!picker) return;
+                                  const base = (files[0]?.name || 'compressed').replace(/\.pdf$/i, '');
+                                  const handle = await picker({
+                                    suggestedName: `${compressOutputFilename.trim().replace(/\.pdf$/i, '') || `compressed_${base}`}.pdf`,
+                                    types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+                                  });
+                                  setCompressDirectFileHandle(handle);
+                                } catch {
+                                  // User cancelled picker cleanly
+                                }
+                              }}
+                              className="font-bold text-[#0b5ed7] dark:text-sky-300 hover:underline cursor-pointer"
+                            >
+                              {compressDirectFileHandle ? tx('Change File') : tx('Choose Save Location')}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Smart optional Grayscale / B&W suggestion (keeps color ON by default) */}
+                      {showGrayscaleTip && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 text-[11px] text-amber-900 dark:text-amber-200">
+                          <span>
+                            {tx('Color stays preserved. Tip: For book/scan PDFs, Grayscale B&W makes 10–15% output much sharper.')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCompressGrayscale(true);
+                              setCompressEnhanceContrast(true);
+                              setCompressSharpenBoost(true);
+                            }}
+                            className="shrink-0 font-bold text-[#072a66] dark:text-sky-300 hover:underline cursor-pointer"
+                          >
+                            {tx('Enable Crisp B&W')}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Safe mobile storage hint on very large files */}
+                      {compressUltraScaleDirect && isMobileOrTabAuto && isLargeMobileRisk && (
+                        <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+                          {tx(
+                            'Mobile storage guard is active. If free browser storage is low, split the PDF into smaller batches using Split PDF before compressing.'
+                          )}
+                        </div>
+                      )}
+                    </div>
                   );
                 })()}
 
@@ -24560,8 +24508,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         <ProcessingProgressCard
           active={processingState.status === 'processing'}
           completed={processingState.status === 'success'}
+          useLiveBus={true}
           progress={processingState.progress}
-          stageMessage={tx(processingState.stageMessage)}
+          stageMessage={processingState.stageMessage}
           fileLabel={
             files.length === 1
               ? files[0].name
@@ -24647,20 +24596,27 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       {processingState.resultFileName || tool.name}
                     </div>
                     {processingState.originalSize && processingState.resultSize ? (
-                      <div className="text-xs sm:text-sm text-[#64748b] dark:text-slate-400 mt-0.5">
-                        {formatBytes(processingState.originalSize)} → {formatBytes(processingState.resultSize)}{' '}
-                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                          (
-                          {processingState.originalSize > processingState.resultSize
-                            ? `${Math.round(
-                                ((processingState.originalSize - processingState.resultSize) /
-                                  processingState.originalSize) *
-                                  100
-                              )}% ${t.ws.smallerBadge}`
-                            : t.ws.optimizedBadge}
-                          )
-                        </span>
-                      </div>
+                      <>
+                        <div className="text-xs sm:text-sm text-[#64748b] dark:text-slate-400 mt-0.5">
+                          {formatBytes(processingState.originalSize)} → {formatBytes(processingState.resultSize)}{' '}
+                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                            (
+                            {processingState.originalSize > processingState.resultSize
+                              ? `${Math.round(
+                                  ((processingState.originalSize - processingState.resultSize) /
+                                    processingState.originalSize) *
+                                    100
+                                )}% ${t.ws.smallerBadge}`
+                              : t.ws.optimizedBadge}
+                            )
+                          </span>
+                        </div>
+                        {processingState.stageMessage && (
+                          <div className="text-[11px] text-[#64748b] dark:text-slate-400 mt-0.5 break-words">
+                            {tx(processingState.stageMessage)}
+                          </div>
+                        )}
+                      </>
                     ) : (
                       <div className="text-xs text-[#64748b] dark:text-slate-400 mt-0.5">
                         {processingState.stageMessage ? tx(processingState.stageMessage) : t.completed}

@@ -3,6 +3,7 @@ import { Check, ChevronRight, Clock, DownloadCloud, Loader2, X } from 'lucide-re
 import { SupportedLanguage } from '../types';
 import { formatBytes } from '../utilities/processors/shared';
 import { translateUiPhrase } from '../translations/workspaceUiPhrases';
+import { getLiveProgressSnapshot, subscribeLiveProgress } from './workspace/liveProgressBus';
 
 export interface ProcessingProgressCardProps {
   progress: number;
@@ -17,6 +18,8 @@ export interface ProcessingProgressCardProps {
   active?: boolean;
   /** True when the tool finished successfully so the 2s 100% finish celebration plays */
   completed?: boolean;
+  /** Subscribe to the zero-re-render live progress bus while active */
+  useLiveBus?: boolean;
   className?: string;
 }
 
@@ -531,9 +534,9 @@ const RunnerRoadStage: React.FC<RunnerRoadStageProps> = React.memo(
                 </>
               )}
 
-              {/* Ground shadow pinned flush on top of the road surface */}
+              {/* Ground shadow pinned flush on top of the road surface (no per-frame blur rasterization during scroll) */}
               <div
-                className={`absolute left-1/2 -ml-3.5 bottom-0 w-7 h-1.5 rounded-full bg-[#041b3c]/35 dark:bg-black/55 blur-[0.8px] ${
+                className={`absolute left-1/2 -ml-3.5 bottom-0 w-7 h-1.5 rounded-full bg-[#041b3c]/25 dark:bg-black/45 ${
                   isComplete
                     ? 'opacity-45'
                     : isJumping
@@ -755,10 +758,34 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
   cancelLabel,
   active = true,
   completed = false,
+  useLiveBus = false,
   className = '',
 }) => {
   const isHi = currentLang === 'hi';
-  const rawClampedProgress = Math.max(0, Math.min(100, Math.round(progress || 0)));
+  const [livePayload, setLivePayload] = useState<{ progress: number; stageMessage: string } | null>(
+    () => (useLiveBus && active ? getLiveProgressSnapshot() : null)
+  );
+
+  useEffect(() => {
+    if (!useLiveBus || !active) {
+      setLivePayload(null);
+      return;
+    }
+    const snap = getLiveProgressSnapshot();
+    if (snap.progress > 0 || snap.stageMessage) {
+      setLivePayload(snap);
+    }
+    return subscribeLiveProgress((next) => {
+      setLivePayload(next);
+    });
+  }, [useLiveBus, active]);
+
+  const effectiveProgress = useLiveBus && active && livePayload ? livePayload.progress : progress;
+  const effectiveStageMessage =
+    useLiveBus && active && livePayload && livePayload.stageMessage
+      ? livePayload.stageMessage
+      : stageMessage;
+  const rawClampedProgress = Math.max(0, Math.min(100, Math.round(effectiveProgress || 0)));
 
   const [phase, setPhase] = useState<CardPhase>(() => (active ? 'running' : 'idle'));
   const [runId, setRunId] = useState<number>(0);
@@ -826,11 +853,11 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
   // Sync incoming real target progress without causing teleportation
   useEffect(() => {
     targetPctRef.current = rawClampedProgress;
-    const parsed = parsePageProgressDetails(stageMessage || '');
+    const parsed = parsePageProgressDetails(effectiveStageMessage || '');
     hasLivePageCountRef.current = Boolean(
       parsed && typeof parsed.currentPage === 'number' && typeof parsed.totalPages === 'number' && parsed.totalPages >= 10
     );
-  }, [rawClampedProgress, stageMessage]);
+  }, [rawClampedProgress, effectiveStageMessage]);
 
   // Lifecycle state transitions: idle -> running -> finishing (smooth sprint to 100%) -> celebrating -> fading -> idle
   useEffect(() => {
@@ -1072,23 +1099,23 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
   }, [fileLabel, fileCount, totalBytes, isHi]);
 
   const pageProgressInfo = useMemo(
-    () => (isComplete ? null : parsePageProgressDetails(stageMessage || '')),
-    [stageMessage, isComplete]
+    () => (isComplete ? null : parsePageProgressDetails(effectiveStageMessage || '')),
+    [effectiveStageMessage, isComplete]
   );
 
   const localizedStageMessage = useMemo(() => {
-    const raw = (stageMessage || '').trim();
+    const raw = (effectiveStageMessage || '').trim();
     if (!raw || currentLang === 'en') return raw;
     return translateUiPhrase(raw, currentLang);
-  }, [stageMessage, currentLang]);
+  }, [effectiveStageMessage, currentLang]);
 
   const isEngineDownloadStage = useMemo(() => {
     if (isComplete || phase !== 'running') return false;
-    const raw = `${stageMessage || ''} ${localizedStageMessage}`;
+    const raw = `${effectiveStageMessage || ''} ${localizedStageMessage}`;
     return /downloading.*(?:model|language pack|pack|cutout)|loading ocr engine core|initializing (?:neural|ocr|.*ocr) engine|कटआउट मॉडल|भाषा पैक|इंजन कोर|मॉडल डाउनलोड|model potongan|paket bahasa|mesin ocr|descargando|freistellungsmodell|sprachpaket|téléchargement|baixando|загрузка|تحميل|正在下载|モデル|言語/i.test(
       raw
     );
-  }, [stageMessage, localizedStageMessage, isComplete, phase]);
+  }, [effectiveStageMessage, localizedStageMessage, isComplete, phase]);
 
   const engineDownloadHintText = useMemo(() => {
     const hints: Partial<Record<SupportedLanguage, string>> = {
@@ -1130,14 +1157,14 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
     <div
       role="status"
       aria-live="polite"
-      className={`rounded-2xl bg-white dark:bg-[#091830] border shadow-sm space-y-3.5 transition-all duration-300 ease-out overflow-hidden ${
+      className={`rounded-2xl bg-white dark:bg-[#091830] border shadow-sm space-y-3.5 transition-[opacity,transform,border-color] duration-200 ease-out overflow-hidden [contain:layout_style_paint] ${
         isComplete
           ? 'border-emerald-200/90 dark:border-emerald-500/30'
           : 'border-slate-200/90 dark:border-sky-400/20'
       } ${
         phase === 'fading'
-          ? 'max-h-0 !py-0 !my-0 !mt-0 !mb-0 border-transparent opacity-0 -translate-y-1 pointer-events-none'
-          : `max-h-[480px] p-4 sm:p-5 opacity-100 translate-y-0 ${className}`
+          ? 'h-0 !py-0 !my-0 !mt-0 !mb-0 border-transparent opacity-0 -translate-y-1 pointer-events-none'
+          : `p-4 sm:p-5 opacity-100 translate-y-0 ${className}`
       }`}
     >
       {/* Top Row: Icon + Stage/File Context on left, Bold % + Cancel on right */}
@@ -1281,7 +1308,7 @@ export const ProcessingProgressCard: React.FC<ProcessingProgressCardProps> = ({
           runId={runId}
           realProgress={rawClampedProgress}
           displayProgress={displayProgress}
-          stageMessage={stageMessage}
+          stageMessage={effectiveStageMessage}
           isHi={isHi}
         />
       </div>

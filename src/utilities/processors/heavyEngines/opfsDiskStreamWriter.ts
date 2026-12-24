@@ -183,18 +183,35 @@ export class SequentialDiskReader {
   private file: File;
   private windowSize: number;
   private enablePrefetch: boolean;
+  private retainPrevWindow: boolean;
   private buf: Uint8Array | null = null;
   private bufStart = 0;
   private bufEnd = 0;
+  private prevBuf: Uint8Array | null = null;
+  private prevBufStart = 0;
+  private prevBufEnd = 0;
   private nextBufPromise: Promise<{ start: number; buf: Uint8Array } | null> | null = null;
   private nextBufStart = -1;
   private disposed = false;
   private readLock: Promise<void> | null = null;
 
-  constructor(file: File, windowSize = SEQ_READAHEAD_BYTES, enablePrefetch = false) {
+  constructor(file: File, windowSize = SEQ_READAHEAD_BYTES, enablePrefetch = false, retainPrevWindow = false) {
     this.file = file;
     this.windowSize = Math.max(1024 * 1024, windowSize);
     this.enablePrefetch = enablePrefetch;
+    this.retainPrevWindow = retainPrevWindow;
+  }
+
+  private rotatePrevWindow(): void {
+    if (this.retainPrevWindow && this.buf && this.bufEnd > this.bufStart) {
+      this.prevBuf = this.buf;
+      this.prevBufStart = this.bufStart;
+      this.prevBufEnd = this.bufEnd;
+    } else {
+      this.prevBuf = null;
+      this.prevBufStart = 0;
+      this.prevBufEnd = 0;
+    }
   }
 
   private schedulePrefetch(fromOffset: number): void {
@@ -221,11 +238,18 @@ export class SequentialDiskReader {
 
   /** Pure side-effect-free hot-window peek for shared dual-cursor reads (does not alter prefetch cursors). */
   peekSyncIfHot(start: number, len: number): Uint8Array | null {
-    if (!this.buf || len <= 0 || start < this.bufStart) return null;
+    if (len <= 0) return null;
     const safeEnd = Math.min(this.file.size, start + len);
-    if (safeEnd > this.bufEnd || safeEnd <= start) return null;
-    const rel = start - this.bufStart;
-    return this.buf.subarray(rel, rel + (safeEnd - start));
+    if (safeEnd <= start) return null;
+    if (this.buf && start >= this.bufStart && safeEnd <= this.bufEnd) {
+      const rel = start - this.bufStart;
+      return this.buf.subarray(rel, rel + (safeEnd - start));
+    }
+    if (this.retainPrevWindow && this.prevBuf && start >= this.prevBufStart && safeEnd <= this.prevBufEnd) {
+      const rel = start - this.prevBufStart;
+      return this.prevBuf.subarray(rel, rel + (safeEnd - start));
+    }
+    return null;
   }
 
   /**
@@ -241,7 +265,7 @@ export class SequentialDiskReader {
     if (
       this.enablePrefetch &&
       !this.nextBufPromise &&
-      rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 4)
+      rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 3)
     ) {
       this.schedulePrefetch(this.bufEnd);
     }
@@ -266,8 +290,8 @@ export class SequentialDiskReader {
     // Fast path: fully inside current read-ahead window (0 IPC calls, 0 allocations, 0 locks!)
     if (!this.readLock && this.buf && safeStart >= this.bufStart && safeEnd <= this.bufEnd) {
       const rel = safeStart - this.bufStart;
-      // Trigger background prefetch of next window once we pass 45% of the current window
-      if (this.enablePrefetch && !this.nextBufPromise && rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 4)) {
+      // Trigger background prefetch of next window once we pass 37.5% of the current window
+      if (this.enablePrefetch && !this.nextBufPromise && rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 3)) {
         this.schedulePrefetch(this.bufEnd);
       }
       return this.buf.subarray(rel, rel + actualLen);
@@ -293,7 +317,7 @@ export class SequentialDiskReader {
       // Re-check hot window after acquiring lock (a concurrent reader may have already loaded it!)
       if (this.buf && safeStart >= this.bufStart && safeEnd <= this.bufEnd) {
         const rel = safeStart - this.bufStart;
-        if (this.enablePrefetch && !this.nextBufPromise && rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 4)) {
+        if (this.enablePrefetch && !this.nextBufPromise && rel >= (this.buf.byteLength >>> 1) - (this.buf.byteLength >>> 3)) {
           this.schedulePrefetch(this.bufEnd);
         }
         return this.buf.subarray(rel, rel + actualLen);
@@ -334,6 +358,7 @@ export class SequentialDiskReader {
             const stitched = new Uint8Array(tailLen + headLen);
             stitched.set(curBuf.subarray(tailStart, tailStart + tailLen), 0);
             stitched.set(prefetched.buf.subarray(0, headLen), tailLen);
+            this.rotatePrevWindow();
             this.buf = prefetched.buf;
             this.bufStart = pStart;
             this.bufEnd = pEnd;
@@ -354,6 +379,7 @@ export class SequentialDiskReader {
           const pStart = prefetched.start;
           const pEnd = pStart + prefetched.buf.byteLength;
           if (safeStart >= pStart && safeEnd <= pEnd) {
+            this.rotatePrevWindow();
             this.buf = prefetched.buf;
             this.bufStart = pStart;
             this.bufEnd = pEnd;
@@ -372,6 +398,7 @@ export class SequentialDiskReader {
       this.nextBufStart = -1;
       const fetchEnd = Math.min(this.file.size, safeStart + this.windowSize);
       const ab = await this.file.slice(safeStart, fetchEnd).arrayBuffer();
+      this.rotatePrevWindow();
       this.buf = new Uint8Array(ab);
       this.bufStart = safeStart;
       this.bufEnd = safeStart + this.buf.byteLength;
@@ -393,6 +420,9 @@ export class SequentialDiskReader {
     this.buf = null;
     this.bufStart = 0;
     this.bufEnd = 0;
+    this.prevBuf = null;
+    this.prevBufStart = 0;
+    this.prevBufEnd = 0;
     this.nextBufPromise = null;
     this.nextBufStart = -1;
   }
@@ -1215,8 +1245,11 @@ export class OpfsDiskStreamWriter {
   private async enqueueOpfsWrite(bytes: Uint8Array): Promise<void> {
     if (bytes.byteLength === 0) return;
 
+    // Synchronous directSyncHandle writes consume the view immediately without retaining it
+    // (zero-copy!). Async workers/writables still need a standalone tightly-sized ArrayBuffer.
     const view =
-      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+      this.directSyncHandle ||
+      (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer)
         ? bytes
         : bytes.slice();
 
@@ -1654,7 +1687,7 @@ export class OpfsDiskStreamWriter {
       if (this.directFileHandle && (await this.ensureDirectFileWritable())) {
         await this.writeDirectChunk(bytes.slice(), true);
       } else if (this.opfsMode === 'active') {
-        await this.enqueueOpfsWrite(bytes.slice());
+        await this.enqueueOpfsWrite(this.directSyncHandle ? bytes : bytes.slice());
       } else {
         this.pushBlobSegment(new Blob([bytes.slice() as unknown as BlobPart]));
       }
@@ -1768,8 +1801,9 @@ export class OpfsDiskStreamWriter {
     if (this.opfsMode === 'active') {
       await this.flushStage();
       let written = 0;
-      for (let pos = safeStart; pos < safeEnd; pos += OPFS_STAGE_BYTES) {
-        const end = Math.min(safeEnd, pos + OPFS_STAGE_BYTES);
+      const chunkStep = this.stageCap;
+      for (let pos = safeStart; pos < safeEnd; pos += chunkStep) {
+        const end = Math.min(safeEnd, pos + chunkStep);
         const step = end - pos;
 
         // If OPFS seamlessly switched to disabled mid-loop due to quota headroom, finish remaining via zero-copy slice!
@@ -1802,7 +1836,7 @@ export class OpfsDiskStreamWriter {
         await this.enqueueOpfsWrite(bytes);
         written += step;
         this.byteCursor += step;
-        if (onSliceProgress && (written % (OPFS_STAGE_BYTES * 2) === 0 || written >= actualLen)) {
+        if (onSliceProgress && (written % (chunkStep * 2) === 0 || written >= actualLen)) {
           onSliceProgress(written, actualLen);
         }
         await this.yieldIfNeeded();

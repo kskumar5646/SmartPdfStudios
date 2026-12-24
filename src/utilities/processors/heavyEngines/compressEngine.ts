@@ -82,7 +82,7 @@ export interface CompressPdfOptions {
   sharedTier2Calibration?: { dpi: number; quality: number };
   /** Opt-in user-picked OS FileSystemFileHandle for Direct-to-Disk streaming (Compress by Part / Ultra-Scale Direct ONLY) */
   directFileHandle?: FileSystemFileHandle;
-  /** Clean-sheet Ultra-Scale Direct v3 Engine for up to 10 GB+ & 1,000,000+ pages */
+  /** Clean-sheet Ultra-Scale Direct v4 Engine (Uniform-Clarity Mixed-Content Stream, 10 GB+ & 1M+ pages) */
   ultraScaleDirect?: boolean;
   onProgress?: (progress: number, message: string) => void;
 }
@@ -103,6 +103,10 @@ export interface CompressPdfResult {
   withinTarget?: boolean;
   partsProcessed?: number;
   savedDirectlyToDisk?: boolean;
+  textImagesCount?: number;
+  photoImagesCount?: number;
+  hitQualityFloor?: boolean;
+  diagnosticSummary?: string;
 }
 
 function createCompressWorker(): Worker {
@@ -1124,13 +1128,13 @@ function computeAutoCompressionCeiling(
 ): number {
   const pageFraction = Math.max(0.01, Math.min(1, selectedPageCount / Math.max(1, totalPages)));
   const proportionalOriginal = Math.max(16384, Math.round(originalFileBytes * pageFraction));
-  // Smooth monotonic target ratio from quality (25% -> ~13%, 50% -> ~18%, 78% -> ~43%, 92% -> ~78%)
+  // Smooth monotonic target ratio from quality (25% -> ~11.5%, 50% -> ~16%, 78% -> ~43%, 92% -> ~78%)
   const qNorm = Math.max(0.25, Math.min(0.95, quality));
   const targetRatio =
     qNorm <= 0.6
-      ? 0.13 + ((qNorm - 0.25) / 0.35) * 0.11
+      ? 0.115 + ((qNorm - 0.25) / 0.35) * 0.065
       : qNorm <= 0.85
-      ? 0.27 + ((qNorm - 0.6) / 0.25) * 0.26
+      ? 0.26 + ((qNorm - 0.6) / 0.25) * 0.23
       : 0.64 + ((qNorm - 0.85) / 0.1) * 0.2;
   const minFloorPerPage = qNorm <= 0.6 ? 10 * 1024 : qNorm <= 0.84 ? 20 * 1024 : 32 * 1024;
   return Math.min(
@@ -4780,10 +4784,13 @@ export async function compressPdfAdvancedEngine(
     const baseTransformRatio = isMaxPreset
       ? 0.68
       : isSmallestPreset
-      ? Math.max(0.18, Math.min(0.32, (0.17 + ((quality - 0.25) / 0.35) * 0.1) * (0.7 + 0.3 * dpiFactor)))
-      : Math.max(0.28, Math.min(0.58, (0.29 + ((quality - 0.6) / 0.25) * 0.22) * (0.7 + 0.3 * dpiFactor)));
+      ? Math.max(0.11, Math.min(0.19, (0.125 + ((quality - 0.25) / 0.35) * 0.06) * (0.7 + 0.3 * dpiFactor)))
+      : Math.max(0.28, Math.min(0.46, (0.27 + ((quality - 0.6) / 0.25) * 0.22) * (0.7 + 0.3 * dpiFactor)));
     const transformGoalBytes = Math.max(32768, Math.round(effectiveOriginalSize * baseTransformRatio));
-    const transformRawTarget = Math.max(49152, Math.round(transformGoalBytes * 1.16));
+    const transformRawTarget = Math.min(
+      Math.round(effectiveOriginalSize * (isSmallestPreset ? 0.2 : isMaxPreset ? 0.85 : 0.495)),
+      Math.max(49152, Math.round(transformGoalBytes * 1.12))
+    );
 
     // When ONLY Crisp Text Contrast Boost is ON (NOT Grayscale), preserve 100% razor-sharp vector text on digital PDFs!
     // When Grayscale (B&W) is ON, always render full pages through 1-channel Grayscale MozJPEG at 165-250 DPI so
@@ -4959,19 +4966,22 @@ export async function compressPdfAdvancedEngine(
     const isSmallestPreset = quality <= 0.6;
     const isTextPrioritySmallest = isSmallestPreset && !options.grayscale && !options.enhanceTextContrast;
 
-    // Smooth monotonic ratio from quality (25% -> ~13%, 50% -> ~19%, 75% -> ~34%, 95% -> ~52%) nudged by DPI
+    // Smooth monotonic ratio from quality (25% -> ~11%, 50% -> ~15.3%, 75% -> ~32%, 95% -> ~50%) nudged by DPI
     const deepBaseRatio =
       quality <= 0.6
-        ? 0.13 + ((quality - 0.25) / 0.35) * 0.1
-        : 0.23 + ((quality - 0.6) / 0.35) * 0.3;
+        ? 0.11 + ((quality - 0.25) / 0.35) * 0.065
+        : 0.2 + ((quality - 0.6) / 0.35) * 0.3;
     const deepTargetRatio = Math.max(
-      0.12,
-      Math.min(0.6, deepBaseRatio * (0.65 + 0.35 * dpiFactor))
+      0.1,
+      Math.min(isSmallestPreset ? 0.18 : 0.56, deepBaseRatio * (0.65 + 0.35 * dpiFactor))
     );
     const smallestGoalBytes = Math.max(16384, Math.round(effectiveOriginalSize * deepTargetRatio));
     const smallestMaxAcceptBytes = Math.max(
       24576,
-      Math.round(effectiveOriginalSize * Math.min(0.68, deepTargetRatio + 0.1))
+      Math.round(
+        effectiveOriginalSize *
+          Math.min(isSmallestPreset ? 0.2 : 0.62, deepTargetRatio + (isSmallestPreset ? 0.04 : 0.08))
+      )
     );
 
     let vectorBackupBytes: Uint8Array | null = null;
@@ -5012,8 +5022,11 @@ export async function compressPdfAdvancedEngine(
         }
         const acceptDiskSmall =
           dsSize <= smallestMaxAcceptBytes ||
-          (diskSmall.optimizedImagesCount > 0 && dsSize <= effectiveOriginalSize * Math.min(0.45, deepTargetRatio + 0.14)) ||
-          (isHighMbCrashGuardActive && diskSmall.optimizedImagesCount > 0 && dsSize <= effectiveOriginalSize * 0.62);
+          (diskSmall.optimizedImagesCount > 0 &&
+            dsSize <=
+              effectiveOriginalSize *
+                (isSmallestPreset ? 0.2 : Math.min(0.45, deepTargetRatio + 0.1))) ||
+          (isHighMbCrashGuardActive && diskSmall.optimizedImagesCount > 0 && dsSize <= effectiveOriginalSize * 0.38);
         if (dsSize <= originalSize && acceptDiskSmall) {
           const savedBytes = originalSize - dsSize;
           return finalize({
@@ -5107,12 +5120,18 @@ export async function compressPdfAdvancedEngine(
     const readabilityFloorBytes =
       vectorBackupRes && knownPagesEst > 0
         ? Math.min(
-            Math.round(effectiveOriginalSize * Math.min(0.62, deepTargetRatio + 0.06)),
-            knownPagesEst * (isTextPrioritySmallest ? 22 : 12) * 1024
+            Math.round(
+              effectiveOriginalSize *
+                Math.min(isSmallestPreset ? 0.19 : 0.56, deepTargetRatio + 0.025)
+            ),
+            knownPagesEst * (isTextPrioritySmallest ? 16 : 10) * 1024
           )
         : 16384;
     const effectiveSmallestGoal = Math.max(smallestGoalBytes, readabilityFloorBytes);
-    const effectiveSmallestRaw = Math.max(smallestMaxAcceptBytes, Math.round(effectiveSmallestGoal * 1.14));
+    const effectiveSmallestRaw = Math.min(
+      Math.round(effectiveOriginalSize * (isSmallestPreset ? 0.2 : 0.62)),
+      Math.max(smallestMaxAcceptBytes, Math.round(effectiveSmallestGoal * 1.1))
+    );
 
     if (originalSize > 55 * 1024 * 1024) {
       options.onProgress?.(
@@ -5238,16 +5257,22 @@ export async function compressPdfAdvancedEngine(
   const isMaxQuality = quality >= 0.85;
   const isSmallestSlider = quality <= 0.6;
   const hybridBaseRatio = isSmallestSlider
-    ? 0.14 + ((quality - 0.25) / 0.35) * 0.11
-    : 0.27 + ((quality - 0.6) / 0.25) * 0.24;
+    ? 0.115 + ((quality - 0.25) / 0.35) * 0.06
+    : 0.26 + ((quality - 0.6) / 0.25) * 0.22;
   const hybridTargetRatio = Math.max(
-    0.13,
-    Math.min(0.62, hybridBaseRatio * (0.65 + 0.35 * dpiFactor))
+    0.11,
+    Math.min(isSmallestSlider ? 0.18 : 0.46, hybridBaseRatio * (0.65 + 0.35 * dpiFactor))
   );
   const balancedTargetBytes = Math.max(16384, Math.round(effectiveOriginalSize * hybridTargetRatio));
   const balancedAcceptCeiling = Math.max(
     24576,
-    Math.round(effectiveOriginalSize * Math.min(0.68, hybridTargetRatio + (isSmallestSlider ? 0.1 : 0.09)))
+    Math.round(
+      effectiveOriginalSize *
+        Math.min(
+          isSmallestSlider ? 0.2 : 0.495,
+          hybridTargetRatio + (isSmallestSlider ? 0.035 : 0.055)
+        )
+    )
   );
 
   const maxEdgeFromDpi =
@@ -5289,8 +5314,10 @@ export async function compressPdfAdvancedEngine(
         ? dsSize < originalSize * 0.98 || diskRes.optimizedImagesCount > 0
         : dsSize <= balancedAcceptCeiling ||
           (diskRes.optimizedImagesCount > 0 &&
-            dsSize <= effectiveOriginalSize * (isSmallestSlider ? 0.38 : Math.max(0.62, hybridTargetRatio + 0.16))) ||
-          (isHighMbCrashGuardActive && dsSize <= effectiveOriginalSize * 0.88);
+            dsSize <=
+              effectiveOriginalSize *
+                (isSmallestSlider ? 0.2 : Math.min(0.495, hybridTargetRatio + 0.06))) ||
+          (isHighMbCrashGuardActive && dsSize <= effectiveOriginalSize * 0.72);
       if (acceptDiskSliced && dsSize <= originalSize) {
         const savedBytes = originalSize - dsSize;
         return finalize({
@@ -5379,7 +5406,11 @@ export async function compressPdfAdvancedEngine(
           vectorSize <= balancedAcceptCeiling ||
           (Boolean(vectorOpt.hasVisibleVectorText) &&
             vectorOpt.optimizedImagesCount > 0 &&
-            vectorSize <= Math.min(effectiveOriginalSize * 0.64, balancedAcceptCeiling * 1.15));
+            vectorSize <=
+              Math.min(
+                effectiveOriginalSize * (isSmallestSlider ? 0.2 : 0.495),
+                balancedAcceptCeiling
+              ));
         if (withinVectorCeiling && vectorSize <= originalSize) {
           const savedBytes = originalSize - vectorSize;
           return finalize({
@@ -5504,10 +5535,13 @@ export async function compressPdfAdvancedEngine(
 
   // Stage 2 Fallback (pure scans / unsupported codecs / files where vector couldn't converge near target)
   const balancedFloorBytes = Math.min(
-    Math.round(effectiveOriginalSize * Math.min(0.65, hybridTargetRatio + 0.05)),
+    Math.round(effectiveOriginalSize * (isSmallestSlider ? 0.185 : 0.475)),
     Math.max(balancedTargetBytes, knownProcessedPages * (isSmallestSlider ? 10 : 14) * 1024)
   );
-  const balancedRawCeiling = Math.max(balancedAcceptCeiling, Math.round(balancedFloorBytes * 1.06));
+  const balancedRawCeiling = Math.min(
+    Math.round(effectiveOriginalSize * (isSmallestSlider ? 0.2 : 0.495)),
+    Math.max(balancedAcceptCeiling, Math.round(balancedFloorBytes * 1.05))
+  );
 
   if (originalSize > 55 * 1024 * 1024) {
     options.onProgress?.(45, 'Balancing clarity & size for compact output...');

@@ -1,22 +1,28 @@
 /// <reference lib="webworker" />
 /**
- * Ultra-Scale Direct v3 — Isolated Parallel Image Transcode & Calibration Worker
+ * Ultra-Scale Direct v4 — Clean-Sheet High-Throughput Image & Stream Worker
  *
- * Strictly isolated from Compress by Part v2 & Merge PDF.
- *  - Zero pdf-lib / pdf.js / DOM dependencies (< 5 ms boot, ~3 MB RAM/worker).
- *  - Persistent GPU & CPU OffscreenCanvas reuse across 1,000,000+ images (zero GC churn).
- *  - Zero-readback hardware GPU JPEG path (`convertToBlob`) for Balanced & Max Quality (~15x faster!).
- *  - MozJPEG WASM (`ultraFast` MS-SSIM + true 1-channel `DeviceGray`) for Smallest (10–20%) & Grayscale/B&W.
+ * Engineered for 10 GB+ / 1,000,000+ page PDFs across 4 GB / 6 GB phones,
+ * tablets, laptops, and desktops:
+ *   - Single-pass Flate inflate + branchless PNG predictor unfiltering (never decodes twice).
+ *   - Direct Uint32Array box downsampling (zero inner-loop division, integer CMYK).
+ *   - LUT-accelerated 1/2/4-bit gray & indexed unpacking.
+ *   - Zero-readback GPU OffscreenCanvas.convertToBlob for ultra-fast Balanced / Best Quality.
+ *   - MozJPEG WASM (MS-SSIM QT2 + DeviceGray + fast paper cleanup) for Smallest & Best Quality B&W.
+ *   - Strict OffscreenCanvas & RGBA scratch trimming to prevent OOM on 4 GB / 6 GB mobile devices.
+ *   - Lazy JPEG 2000 (/JPXDecode) & inverted CMYK JPEG decoding via pdfjs-dist.
+ *   - Worker-side Deflate & binary PDF content-stream grayscale converter.
  */
 
 import {
-  encodeRgbaWithMozJpegWasm,
-  cleanDocumentPaperRgba,
-  applySubtleDownscaleSharpenRgba,
   applyFastGrayscaleCleanAndSharpenRgba,
+  applySubtleDownscaleSharpenRgba,
+  cleanDocumentPaperRgba,
+  encodeRgbaWithMozJpegWasm,
+  isRgbaEffectivelyGrayscale,
 } from '../../utilities/processors/heavyEngines/compressJpegWasm';
 
-export type UltraImageStreamKind = 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'flate' | 'raw';
+export type UltraImageStreamKind = 'dct' | 'flate-dct' | 'a85-dct' | 'ahex-dct' | 'flate' | 'raw' | 'jpx';
 export type UltraImageColorType = 'rgb' | 'gray' | 'cmyk' | 'indexed';
 
 export interface UltraImageCalibrateProfile {
@@ -29,14 +35,14 @@ export interface UltraImageTranscodeJob {
   kind: 'transcode';
   id: number;
   rawBuffer?: ArrayBuffer;
-  sourceFile?: File;
   fileStart?: number;
   fileLen?: number;
   streamKind: UltraImageStreamKind;
   srcWidth: number;
   srcHeight: number;
   colorType: UltraImageColorType;
-  bitsPerComponent?: number;
+  bitsPerComponent: number;
+  invertDecode?: boolean;
   palette?: Uint8Array;
   paletteBase?: 'rgb' | 'gray';
   predictor?: number;
@@ -45,13 +51,13 @@ export interface UltraImageTranscodeJob {
   quality: number;
   maxDimPx: number;
   scaleFactor?: number;
-  useMozJpeg?: boolean;
+  useMozJpeg: boolean;
   grayscale: boolean;
   enhanceTextContrast: boolean;
-  cleanPaper?: boolean;
+  cleanPaper: boolean;
   sharpenBoost: boolean;
-  fastScale?: boolean;
-  autoMonoDetect?: boolean;
+  fastScale: boolean;
+  crispChroma?: boolean;
   originalBytes: number;
   keepThreshold?: number;
 }
@@ -60,26 +66,26 @@ export interface UltraImageCalibrateJob {
   kind: 'calibrate';
   id: number;
   rawBuffer?: ArrayBuffer;
-  sourceFile?: File;
   fileStart?: number;
   fileLen?: number;
   streamKind: UltraImageStreamKind;
   srcWidth: number;
   srcHeight: number;
   colorType: UltraImageColorType;
-  bitsPerComponent?: number;
+  bitsPerComponent: number;
+  invertDecode?: boolean;
   palette?: Uint8Array;
   paletteBase?: 'rgb' | 'gray';
   predictor?: number;
   predictorColors?: number;
   predictorColumns?: number;
-  useMozJpeg?: boolean;
+  useMozJpeg: boolean;
   grayscale: boolean;
   enhanceTextContrast: boolean;
-  cleanPaper?: boolean;
+  cleanPaper: boolean;
   sharpenBoost: boolean;
-  fastScale?: boolean;
-  autoMonoDetect?: boolean;
+  fastScale: boolean;
+  crispChroma?: boolean;
   profiles: UltraImageCalibrateProfile[];
 }
 
@@ -87,24 +93,36 @@ export interface UltraImageDeflateJob {
   kind: 'deflate';
   id: number;
   rawBuffer?: ArrayBuffer;
-  sourceFile?: File;
   fileStart?: number;
   fileLen?: number;
+  forceReturn?: boolean;
 }
 
 export interface UltraImageGrayscaleContentJob {
   kind: 'grayscale-content';
   id: number;
   rawBuffer?: ArrayBuffer;
-  sourceFile?: File;
   fileStart?: number;
   fileLen?: number;
   isFlate: boolean;
-  grayscale?: boolean;
-  enhanceTextContrast: boolean;
+  enhanceTextContrast?: boolean;
+}
+
+export interface UltraImageInitFileJob {
+  kind: 'init-file';
+  id: number;
+  file: File;
+  maxSlots?: number;
+}
+
+export interface UltraImageWarmMozJob {
+  kind: 'warm-moz';
+  id: number;
 }
 
 export type UltraImageWorkerRequest =
+  | UltraImageInitFileJob
+  | UltraImageWarmMozJob
   | UltraImageTranscodeJob
   | UltraImageCalibrateJob
   | UltraImageDeflateJob
@@ -114,7 +132,7 @@ export interface UltraImageTranscodeReply {
   kind: 'transcode';
   id: number;
   ok: boolean;
-  skipped?: boolean;
+  skipped: boolean;
   jpgBuffer?: ArrayBuffer;
   outWidth?: number;
   outHeight?: number;
@@ -132,143 +150,227 @@ export interface UltraImageDeflateReply {
   kind: 'deflate';
   id: number;
   ok: boolean;
-  compressedBuffer?: ArrayBuffer;
+  outBuffer?: ArrayBuffer;
 }
 
 export interface UltraImageGrayscaleContentReply {
   kind: 'grayscale-content';
   id: number;
   ok: boolean;
-  changed: boolean;
   outBuffer?: ArrayBuffer;
   outFlate?: boolean;
 }
 
+export interface UltraImageInitFileReply {
+  kind: 'init-file';
+  id: number;
+  ok: boolean;
+}
+
+export interface UltraImageWarmMozReply {
+  kind: 'warm-moz';
+  id: number;
+  ok: boolean;
+}
+
 export type UltraImageWorkerResponse =
+  | UltraImageInitFileReply
+  | UltraImageWarmMozReply
   | UltraImageTranscodeReply
   | UltraImageCalibrateReply
   | UltraImageDeflateReply
   | UltraImageGrayscaleContentReply;
 
-const ctxSelf: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobalScope;
+// ============================================================================
+// Worker Context, Canvas Slot Pool & Memory Guards
+// ============================================================================
+
+const ctxSelf = self as unknown as DedicatedWorkerGlobalScope;
+const IS_LITTLE_ENDIAN = (() => {
+  const b = new ArrayBuffer(4);
+  new Uint32Array(b)[0] = 0x01020304;
+  return new Uint8Array(b)[0] === 4;
+})();
+
+const MAX_RETAINED_CANVAS_PX = 2048 * 2048;
+const MAX_RETAINED_SCRATCH_BYTES = 8 * 1024 * 1024;
 
 interface CanvasSlot {
-  gpuCanvas: OffscreenCanvas | null;
-  gpuCtx: OffscreenCanvasRenderingContext2D | null;
+  canvas: OffscreenCanvas | null;
+  ctx: OffscreenCanvasRenderingContext2D | null;
   cpuCanvas: OffscreenCanvas | null;
   cpuCtx: OffscreenCanvasRenderingContext2D | null;
   rgbaScratch: Uint8ClampedArray<ArrayBuffer> | null;
   lumScratch: Uint8Array | null;
 }
 
-const SLOT_COUNT = 3;
-const slots: CanvasSlot[] = Array.from({ length: SLOT_COUNT }, () => ({
-  gpuCanvas: null,
-  gpuCtx: null,
+const MAX_SLOTS = 3;
+let activeSlotCount = 2;
+const slots: CanvasSlot[] = Array.from({ length: MAX_SLOTS }, () => ({
+  canvas: null,
+  ctx: null,
   cpuCanvas: null,
   cpuCtx: null,
   rgbaScratch: null,
   lumScratch: null,
 }));
-const freeSlots: number[] = [2, 1, 0];
-const slotWaiters: Array<(slotIdx: number) => void> = [];
+const freeSlots: number[] = [1, 0];
+const slotWaiters: Array<(idx: number) => void> = [];
+let registeredSourceFile: File | null = null;
+let mozWarmed = false;
+
+function configureSlotCount(n: number): void {
+  const clamped = Math.max(1, Math.min(MAX_SLOTS, Math.floor(n)));
+  if (clamped === activeSlotCount) return;
+  activeSlotCount = clamped;
+  freeSlots.length = 0;
+  for (let i = clamped - 1; i >= 0; i--) freeSlots.push(i);
+}
 
 function acquireSlot(): Promise<number> {
   if (freeSlots.length > 0) return Promise.resolve(freeSlots.pop()!);
   return new Promise((resolve) => slotWaiters.push(resolve));
 }
 
-function releaseSlot(slotIdx: number): void {
+function releaseSlot(idx: number): void {
   const waiter = slotWaiters.shift();
-  if (waiter) waiter(slotIdx);
-  else freeSlots.push(slotIdx);
+  if (waiter) waiter(idx);
+  else if (idx < activeSlotCount) freeSlots.push(idx);
 }
 
 function getSlotCanvas(
   slot: CanvasSlot,
   w: number,
-  h: number,
-  forPixelRead: boolean
+  h: number
 ): { canvas: OffscreenCanvas; ctx: OffscreenCanvasRenderingContext2D } | null {
   if (typeof OffscreenCanvas === 'undefined') return null;
-  if (forPixelRead) {
-    if (!slot.cpuCanvas) {
-      slot.cpuCanvas = new OffscreenCanvas(w, h);
-      slot.cpuCtx = slot.cpuCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
-    } else {
-      if (slot.cpuCanvas.width !== w) slot.cpuCanvas.width = w;
-      if (slot.cpuCanvas.height !== h) slot.cpuCanvas.height = h;
-      if (!slot.cpuCtx) slot.cpuCtx = slot.cpuCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
-    }
-    return slot.cpuCtx ? { canvas: slot.cpuCanvas, ctx: slot.cpuCtx } : null;
+  if (!slot.canvas || !slot.ctx) {
+    slot.canvas = new OffscreenCanvas(w, h);
+    slot.ctx = slot.canvas.getContext('2d', { alpha: false });
+  } else if (slot.canvas.width !== w || slot.canvas.height !== h) {
+    slot.canvas.width = w;
+    slot.canvas.height = h;
   }
-
-  if (!slot.gpuCanvas) {
-    slot.gpuCanvas = new OffscreenCanvas(w, h);
-    slot.gpuCtx = slot.gpuCanvas.getContext('2d', { alpha: false, willReadFrequently: false });
-  } else {
-    if (slot.gpuCanvas.width !== w) slot.gpuCanvas.width = w;
-    if (slot.gpuCanvas.height !== h) slot.gpuCanvas.height = h;
-    if (!slot.gpuCtx) slot.gpuCtx = slot.gpuCanvas.getContext('2d', { alpha: false, willReadFrequently: false });
-  }
-  return slot.gpuCtx ? { canvas: slot.gpuCanvas, ctx: slot.gpuCtx } : null;
+  return slot.ctx ? { canvas: slot.canvas, ctx: slot.ctx } : null;
 }
 
-function getSlotRgbaScratch(slot: CanvasSlot, neededBytes: number): Uint8ClampedArray<ArrayBuffer> {
-  if (!slot.rgbaScratch || slot.rgbaScratch.length < neededBytes) {
-    slot.rgbaScratch = new Uint8ClampedArray(neededBytes);
+function getSlotCpuCanvas(
+  slot: CanvasSlot,
+  w: number,
+  h: number
+): { canvas: OffscreenCanvas; ctx: OffscreenCanvasRenderingContext2D } | null {
+  if (typeof OffscreenCanvas === 'undefined') return null;
+  if (!slot.cpuCanvas || !slot.cpuCtx) {
+    slot.cpuCanvas = new OffscreenCanvas(w, h);
+    slot.cpuCtx = slot.cpuCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  } else if (slot.cpuCanvas.width !== w || slot.cpuCanvas.height !== h) {
+    slot.cpuCanvas.width = w;
+    slot.cpuCanvas.height = h;
   }
-  return slot.rgbaScratch.length === neededBytes
+  return slot.cpuCtx ? { canvas: slot.cpuCanvas, ctx: slot.cpuCtx } : null;
+}
+
+function getSlotRgbaScratch(slot: CanvasSlot, byteLen: number): Uint8ClampedArray<ArrayBuffer> {
+  if (!slot.rgbaScratch || slot.rgbaScratch.byteLength < byteLen) {
+    slot.rgbaScratch = new Uint8ClampedArray(byteLen);
+  }
+  return slot.rgbaScratch.byteLength === byteLen
     ? slot.rgbaScratch
-    : slot.rgbaScratch.subarray(0, neededBytes);
+    : slot.rgbaScratch.subarray(0, byteLen);
 }
 
-function getSlotLumScratch(slot: CanvasSlot, totalPx: number): Uint8Array {
-  if (!slot.lumScratch || slot.lumScratch.length < totalPx) {
-    slot.lumScratch = new Uint8Array(totalPx);
+function getSlotLumScratch(slot: CanvasSlot, pxCount: number): Uint8Array {
+  if (!slot.lumScratch || slot.lumScratch.byteLength < pxCount) {
+    slot.lumScratch = new Uint8Array(pxCount);
   }
-  return slot.lumScratch;
+  return slot.lumScratch.byteLength === pxCount
+    ? slot.lumScratch
+    : slot.lumScratch.subarray(0, pxCount);
 }
 
 function trimOversizedSlot(slot: CanvasSlot): void {
-  if (slot.gpuCanvas && slot.gpuCanvas.width * slot.gpuCanvas.height > 4_000_000) {
-    slot.gpuCanvas.width = 1;
-    slot.gpuCanvas.height = 1;
+  if (slot.canvas && slot.canvas.width * slot.canvas.height > MAX_RETAINED_CANVAS_PX) {
+    slot.canvas.width = 1;
+    slot.canvas.height = 1;
   }
-  if (slot.cpuCanvas && slot.cpuCanvas.width * slot.cpuCanvas.height > 4_000_000) {
+  if (slot.cpuCanvas && slot.cpuCanvas.width * slot.cpuCanvas.height > MAX_RETAINED_CANVAS_PX) {
     slot.cpuCanvas.width = 1;
     slot.cpuCanvas.height = 1;
   }
-  if (slot.rgbaScratch && slot.rgbaScratch.length > 16_000_000) {
+  if (slot.rgbaScratch && slot.rgbaScratch.byteLength > MAX_RETAINED_SCRATCH_BYTES) {
     slot.rgbaScratch = null;
   }
-  if (slot.lumScratch && slot.lumScratch.length > 4_000_000) {
+  if (slot.lumScratch && slot.lumScratch.byteLength > MAX_RETAINED_CANVAS_PX) {
     slot.lumScratch = null;
   }
 }
 
-const IS_LITTLE_ENDIAN = (() => {
-  const b = new Uint8Array(new Uint32Array([0x11223344]).buffer);
-  return b[0] === 0x44;
-})();
+// ============================================================================
+// Lazy pdfjs-dist Decoders (only loaded for /JPXDecode or inverted CMYK JPEG)
+// ============================================================================
 
-async function readJobBytes(
-  job: UltraImageTranscodeJob | UltraImageCalibrateJob | UltraImageDeflateJob | UltraImageGrayscaleContentJob
-): Promise<Uint8Array> {
+interface PdfJsImageDecoders {
+  JpxImage?: new () => {
+    width: number;
+    height: number;
+    componentsCount?: number;
+    tiles?: Array<{ items: Uint8Array | Uint8ClampedArray; width: number; height: number; left?: number; top?: number }>;
+    parse(data: Uint8Array): void;
+  };
+  JpegImage?: new (opts?: { decodeTransform?: Int32Array }) => {
+    width: number;
+    height: number;
+    parse(data: Uint8Array): void;
+    getData(opts: { width: number; height: number; forceRGBA?: boolean; isSourcePDF?: boolean }): Uint8Array | null;
+  };
+}
+
+let cachedDecodersPromise: Promise<PdfJsImageDecoders | null> | null = null;
+function getPdfJsImageDecoders(): Promise<PdfJsImageDecoders | null> {
+  if (!cachedDecodersPromise) {
+    cachedDecodersPromise = (async () => {
+      try {
+        // @ts-expect-error pdfjs-dist does not ship .d.ts for image_decoders/pdf.image_decoders.js
+        const mod = (await import('pdfjs-dist/image_decoders/pdf.image_decoders.js')) as unknown as {
+          default?: PdfJsImageDecoders;
+          JpxImage?: PdfJsImageDecoders['JpxImage'];
+          JpegImage?: PdfJsImageDecoders['JpegImage'];
+        };
+        const resolved = mod?.default ?? mod;
+        const out: PdfJsImageDecoders = {
+          JpxImage: resolved?.JpxImage || mod?.JpxImage,
+          JpegImage: resolved?.JpegImage || mod?.JpegImage,
+        };
+        return out.JpxImage || out.JpegImage ? out : null;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return cachedDecodersPromise;
+}
+
+// ============================================================================
+// Binary Helpers, Fast Inflate/Deflate & ASCII Stream Decoders
+// ============================================================================
+
+async function readJobBytes(job: {
+  rawBuffer?: ArrayBuffer;
+  fileStart?: number;
+  fileLen?: number;
+}): Promise<Uint8Array> {
   if (job.rawBuffer) return new Uint8Array(job.rawBuffer);
-  if (job.sourceFile && job.fileStart !== undefined && job.fileLen !== undefined && job.fileLen > 0) {
-    const ab = await job.sourceFile.slice(job.fileStart, job.fileStart + job.fileLen).arrayBuffer();
+  if (registeredSourceFile && job.fileStart !== undefined && job.fileLen && job.fileLen > 0) {
+    const ab = await registeredSourceFile.slice(job.fileStart, job.fileStart + job.fileLen).arrayBuffer();
     return new Uint8Array(ab);
   }
   return new Uint8Array(0);
 }
 
 async function inflateNative(raw: Uint8Array): Promise<Uint8Array> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('DecompressionStream unavailable');
-  }
-  const run = async (fmt: 'deflate' | 'deflate-raw'): Promise<Uint8Array> => {
-    const ds = new DecompressionStream(fmt);
+  if (typeof DecompressionStream === 'undefined' || raw.byteLength === 0) return raw;
+  const run = async (format: 'deflate' | 'deflate-raw') => {
+    const ds = new DecompressionStream(format);
     const writer = ds.writable.getWriter();
     const outPromise = new Response(ds.readable).arrayBuffer();
     await writer.write(raw as unknown as BufferSource);
@@ -278,92 +380,97 @@ async function inflateNative(raw: Uint8Array): Promise<Uint8Array> {
   try {
     return await run('deflate');
   } catch {
-    return await run('deflate-raw');
+    try {
+      return await run('deflate-raw');
+    } catch {
+      return raw;
+    }
   }
 }
 
-function decodeAscii85(raw: Uint8Array): Uint8Array {
-  const out = new Uint8Array(raw.length);
-  let pos = 0;
+async function deflateNativeBuffer(raw: Uint8Array, forceReturn = false): Promise<ArrayBuffer | null> {
+  if (typeof CompressionStream === 'undefined' || raw.byteLength === 0) return null;
+  try {
+    const cs = new CompressionStream('deflate');
+    const writer = cs.writable.getWriter();
+    const outPromise = new Response(cs.readable).arrayBuffer();
+    await writer.write(raw as unknown as BufferSource);
+    await writer.close();
+    const outAb = await outPromise;
+    if (!forceReturn && outAb.byteLength >= raw.byteLength * 0.92) return null;
+    return outAb;
+  } catch {
+    return null;
+  }
+}
+
+function decodeAsciiHex(src: Uint8Array): Uint8Array {
+  const out = new Uint8Array(Math.ceil(src.length / 2));
+  let hi = -1;
+  let o = 0;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === 0x3e) break; // '>'
+    let v = -1;
+    if (c >= 48 && c <= 57) v = c - 48;
+    else if (c >= 65 && c <= 70) v = c - 55;
+    else if (c >= 97 && c <= 102) v = c - 87;
+    else continue;
+    if (hi < 0) hi = v;
+    else {
+      out[o++] = (hi << 4) | v;
+      hi = -1;
+    }
+  }
+  if (hi >= 0) out[o++] = hi << 4;
+  return out.subarray(0, o);
+}
+
+function decodeAscii85(src: Uint8Array): Uint8Array {
+  const out = new Uint8Array(Math.ceil((src.length * 4) / 5) + 4);
   const tuple = [0, 0, 0, 0, 0];
   let count = 0;
-  for (let i = 0; i < raw.length; i++) {
-    const b = raw[i];
-    if (b <= 32) continue;
-    if (b === 0x7e && i + 1 < raw.length && raw[i + 1] === 0x3e) break;
-    if (b === 0x7a && count === 0) {
-      out[pos++] = 0;
-      out[pos++] = 0;
-      out[pos++] = 0;
-      out[pos++] = 0;
+  let o = 0;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c <= 32) continue;
+    if (c === 126 && src[i + 1] === 62) break; // '~>'
+    if (c === 122 && count === 0) {
+      out[o++] = 0;
+      out[o++] = 0;
+      out[o++] = 0;
+      out[o++] = 0;
       continue;
     }
-    if (b < 33 || b > 117) continue;
-    tuple[count++] = b - 33;
+    if (c < 33 || c > 117) continue;
+    tuple[count++] = c - 33;
     if (count === 5) {
-      let val =
-        tuple[0] * 52200625 +
-        tuple[1] * 614125 +
-        tuple[2] * 7225 +
-        tuple[3] * 85 +
-        tuple[4];
-      out[pos + 3] = val & 0xff;
+      let val = (((tuple[0] * 85 + tuple[1]) * 85 + tuple[2]) * 85 + tuple[3]) * 85 + tuple[4];
+      out[o + 3] = val & 0xff;
       val >>>= 8;
-      out[pos + 2] = val & 0xff;
+      out[o + 2] = val & 0xff;
       val >>>= 8;
-      out[pos + 1] = val & 0xff;
+      out[o + 1] = val & 0xff;
       val >>>= 8;
-      out[pos] = val & 0xff;
-      pos += 4;
+      out[o] = val & 0xff;
+      o += 4;
       count = 0;
     }
   }
   if (count > 1) {
-    for (let k = count; k < 5; k++) tuple[k] = 84;
-    let val =
-      tuple[0] * 52200625 +
-      tuple[1] * 614125 +
-      tuple[2] * 7225 +
-      tuple[3] * 85 +
-      tuple[4];
-    for (let k = 0; k < count - 1; k++) {
-      out[pos++] = (val >>> (24 - k * 8)) & 0xff;
-    }
+    for (let j = count; j < 5; j++) tuple[j] = 84;
+    let val = (((tuple[0] * 85 + tuple[1]) * 85 + tuple[2]) * 85 + tuple[3]) * 85 + tuple[4];
+    const emit = count - 1;
+    if (emit >= 1) out[o++] = (val >>> 24) & 0xff;
+    if (emit >= 2) out[o++] = (val >>> 16) & 0xff;
+    if (emit >= 3) out[o++] = (val >>> 8) & 0xff;
   }
-  return out.subarray(0, pos);
+  return out.subarray(0, o);
 }
 
-function decodeAsciiHex(raw: Uint8Array): Uint8Array {
-  const out = new Uint8Array(Math.ceil(raw.length / 2));
-  let pos = 0;
-  let hi = -1;
-  for (let i = 0; i < raw.length; i++) {
-    const b = raw[i];
-    if (b === 0x3e) break;
-    let nib = -1;
-    if (b >= 48 && b <= 57) nib = b - 48;
-    else if (b >= 65 && b <= 70) nib = b - 55;
-    else if (b >= 97 && b <= 102) nib = b - 87;
-    else continue;
-    if (hi < 0) hi = nib;
-    else {
-      out[pos++] = (hi << 4) | nib;
-      hi = -1;
-    }
-  }
-  if (hi >= 0) out[pos++] = hi << 4;
-  return out.subarray(0, pos);
-}
-
-function paeth(a: number, b: number, c: number): number {
-  const p = a + b - c;
-  const pa = Math.abs(p - a);
-  const pb = Math.abs(p - b);
-  const pc = Math.abs(p - c);
-  if (pa <= pb && pa <= pc) return a;
-  if (pb <= pc) return b;
-  return c;
-}
+// ============================================================================
+// Branchless PNG / TIFF Predictor Unfilter (Hoisted Filter Loop, Zero Math.abs)
+// ============================================================================
 
 function unfilterPredictor(
   data: Uint8Array,
@@ -380,9 +487,10 @@ function unfilterPredictor(
     const out = new Uint8Array(rows * rowBytes);
     for (let r = 0; r < rows; r++) {
       const off = r * rowBytes;
-      for (let x = 0; x < rowBytes; x++) {
-        out[off + x] =
-          x < colors ? data[off + x] : (data[off + x] + out[off + x - colors]) & 0xff;
+      const prefix = colors < rowBytes ? colors : rowBytes;
+      for (let x = 0; x < prefix; x++) out[off + x] = data[off + x];
+      for (let x = prefix; x < rowBytes; x++) {
+        out[off + x] = (data[off + x] + out[off + x - colors]) & 0xff;
       }
     }
     return out;
@@ -394,21 +502,67 @@ function unfilterPredictor(
     const rows = Math.floor(data.length / stride);
     const out = new Uint8Array(rows * rawRowLen);
     for (let r = 0; r < rows; r++) {
-      const inOff = r * stride;
+      const inStart = r * stride + 1;
       const outOff = r * rawRowLen;
       const prevOff = (r - 1) * rawRowLen;
-      const f = data[inOff];
-      for (let x = 0; x < rawRowLen; x++) {
-        const cur = data[inOff + 1 + x];
-        const left = x >= bpp ? out[outOff + x - bpp] : 0;
-        const up = r > 0 ? out[prevOff + x] : 0;
-        const upLeft = r > 0 && x >= bpp ? out[prevOff + x - bpp] : 0;
-        let v = cur;
-        if (f === 1) v = (cur + left) & 0xff;
-        else if (f === 2) v = (cur + up) & 0xff;
-        else if (f === 3) v = (cur + ((left + up) >> 1)) & 0xff;
-        else if (f === 4) v = (cur + paeth(left, up, upLeft)) & 0xff;
-        out[outOff + x] = v;
+      const f = data[inStart - 1];
+      if (f === 0) {
+        out.set(data.subarray(inStart, inStart + rawRowLen), outOff);
+      } else if (f === 1) {
+        const prefix = bpp < rawRowLen ? bpp : rawRowLen;
+        for (let x = 0; x < prefix; x++) out[outOff + x] = data[inStart + x];
+        for (let x = prefix; x < rawRowLen; x++) {
+          out[outOff + x] = (data[inStart + x] + out[outOff + x - bpp]) & 0xff;
+        }
+      } else if (f === 2) {
+        if (r === 0) {
+          out.set(data.subarray(inStart, inStart + rawRowLen), outOff);
+        } else {
+          for (let x = 0; x < rawRowLen; x++) {
+            out[outOff + x] = (data[inStart + x] + out[prevOff + x]) & 0xff;
+          }
+        }
+      } else if (f === 3) {
+        const prefix = bpp < rawRowLen ? bpp : rawRowLen;
+        if (r === 0) {
+          for (let x = 0; x < prefix; x++) out[outOff + x] = data[inStart + x];
+          for (let x = prefix; x < rawRowLen; x++) {
+            out[outOff + x] = (data[inStart + x] + (out[outOff + x - bpp] >> 1)) & 0xff;
+          }
+        } else {
+          for (let x = 0; x < prefix; x++) {
+            out[outOff + x] = (data[inStart + x] + (out[prevOff + x] >> 1)) & 0xff;
+          }
+          for (let x = prefix; x < rawRowLen; x++) {
+            out[outOff + x] =
+              (data[inStart + x] + ((out[outOff + x - bpp] + out[prevOff + x]) >> 1)) & 0xff;
+          }
+        }
+      } else if (f === 4) {
+        const prefix = bpp < rawRowLen ? bpp : rawRowLen;
+        if (r === 0) {
+          for (let x = 0; x < prefix; x++) out[outOff + x] = data[inStart + x];
+          for (let x = prefix; x < rawRowLen; x++) {
+            out[outOff + x] = (data[inStart + x] + out[outOff + x - bpp]) & 0xff;
+          }
+        } else {
+          for (let x = 0; x < prefix; x++) {
+            out[outOff + x] = (data[inStart + x] + out[prevOff + x]) & 0xff;
+          }
+          for (let x = prefix; x < rawRowLen; x++) {
+            const a = out[outOff + x - bpp];
+            const b = out[prevOff + x];
+            const c = out[prevOff + x - bpp];
+            const p = a + b - c;
+            const pa = p >= a ? p - a : a - p;
+            const pb = p >= b ? p - b : b - p;
+            const pc = p >= c ? p - c : c - p;
+            const pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+            out[outOff + x] = (data[inStart + x] + pred) & 0xff;
+          }
+        }
+      } else {
+        out.set(data.subarray(inStart, inStart + rawRowLen), outOff);
       }
     }
     return out;
@@ -416,22 +570,23 @@ function unfilterPredictor(
   return data;
 }
 
-async function decodePixelsToRgba(
-  job: UltraImageTranscodeJob | UltraImageCalibrateJob,
-  raw: Uint8Array,
-  slot: CanvasSlot,
-  exactBufferForImageData = false
-): Promise<{ rgba: Uint8ClampedArray<ArrayBuffer>; w: number; h: number }> {
-  let pixels = job.streamKind === 'flate' ? await inflateNative(raw) : raw;
-  const bpc = job.bitsPerComponent || 8;
-  const spp =
-    job.colorType === 'indexed' || job.colorType === 'gray'
-      ? 1
-      : job.colorType === 'cmyk'
-        ? 4
-        : 3;
+// ============================================================================
+// Single-Pass Flate/Raw Decoding + Fast LUT Unpacking + Direct Box Downsample
+// ============================================================================
 
+async function inflateAndUnfilterFlateRaw(
+  job: UltraImageTranscodeJob | UltraImageCalibrateJob,
+  raw: Uint8Array
+): Promise<Uint8Array> {
+  let pixels = job.streamKind === 'flate' ? await inflateNative(raw) : raw;
   if (job.predictor && job.predictor > 1) {
+    const bpc = job.bitsPerComponent || 8;
+    const spp =
+      job.colorType === 'indexed' || job.colorType === 'gray'
+        ? 1
+        : job.colorType === 'cmyk'
+          ? 4
+          : 3;
     pixels = unfilterPredictor(
       pixels,
       job.predictor,
@@ -440,186 +595,273 @@ async function decodePixelsToRgba(
       job.predictorColumns || job.srcWidth
     );
   }
+  return pixels;
+}
 
+// Precomputed 32-bit RGBA LUTs for 1/2/4-bit gray & indexed unpacking
+const GRAY1_LUT = new Uint32Array([0xffffffff, 0xff000000]);
+const GRAY1_INV_LUT = new Uint32Array([0xff000000, 0xffffffff]);
+const GRAY2_LUT = new Uint32Array(
+  Array.from({ length: 4 }, (_, i) => {
+    const v = Math.round((i * 255) / 3);
+    return (0xff000000 | (v << 16) | (v << 8) | v) >>> 0;
+  })
+);
+const GRAY4_LUT = new Uint32Array(
+  Array.from({ length: 16 }, (_, i) => {
+    const v = Math.round((i * 255) / 15);
+    return (0xff000000 | (v << 16) | (v << 8) | v) >>> 0;
+  })
+);
+
+function buildIndexedLut32(pal: Uint8Array, isGrayPal: boolean): Uint32Array {
+  const baseComps = isGrayPal ? 1 : 3;
+  const maxEntry = Math.max(0, Math.floor(pal.byteLength / baseComps) - 1);
+  const lut = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const si = i <= maxEntry ? i : maxEntry;
+    if (isGrayPal) {
+      const v = pal[si] ?? 0;
+      lut[i] = (0xff000000 | (v << 16) | (v << 8) | v) >>> 0;
+    } else {
+      const po = si * 3;
+      const r = pal[po] ?? 0;
+      const g = pal[po + 1] ?? 0;
+      const b = pal[po + 2] ?? 0;
+      lut[i] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+    }
+  }
+  return lut;
+}
+
+function decodePixelsToRgba(
+  job: UltraImageTranscodeJob | UltraImageCalibrateJob,
+  pixels: Uint8Array,
+  slot: CanvasSlot,
+  exactBufferForImageData = false
+): { rgba: Uint8ClampedArray<ArrayBuffer>; w: number; h: number } {
+  const bpc = job.bitsPerComponent || 8;
   const w = job.srcWidth;
   const h = job.srcHeight;
   const totalPx = w * h;
   const rgba = exactBufferForImageData
     ? new Uint8ClampedArray(totalPx * 4)
     : getSlotRgbaScratch(slot, totalPx * 4);
-  const rgba32 =
-    IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0
-      ? new Uint32Array(rgba.buffer, rgba.byteOffset, totalPx)
-      : null;
+  const out32 = IS_LITTLE_ENDIAN ? new Uint32Array(rgba.buffer, rgba.byteOffset, totalPx) : null;
+  const rowBytes = Math.ceil((w * (job.colorType === 'indexed' || job.colorType === 'gray' ? 1 : job.colorType === 'cmyk' ? 4 : 3) * bpc) / 8);
 
-  if (job.colorType === 'indexed' && job.palette && job.palette.length > 0) {
-    const pal = job.palette;
-    const isGrayPal = job.paletteBase === 'gray';
+  if (job.colorType === 'indexed' && job.palette && job.palette.length > 0 && out32) {
+    const lut = buildIndexedLut32(job.palette, job.paletteBase === 'gray');
+    if (bpc === 8) {
+      const limit = Math.min(totalPx, pixels.byteLength);
+      for (let i = 0; i < limit; i++) out32[i] = lut[pixels[i]];
+      return { rgba, w, h };
+    }
     const mask = (1 << bpc) - 1;
-    const rowBytes = Math.ceil((w * bpc) / 8);
-    if (bpc === 8) {
-      const n = Math.min(totalPx, pixels.length);
-      if (rgba32) {
-        if (isGrayPal) {
-          for (let i = 0; i < n; i++) {
-            const g = pal[pixels[i]] ?? 0;
-            rgba32[i] = (0xff000000 | (g << 16) | (g << 8) | g) >>> 0;
-          }
-        } else {
-          for (let i = 0; i < n; i++) {
-            const p = pixels[i] * 3;
-            rgba32[i] =
-              (0xff000000 | ((pal[p + 2] ?? 0) << 16) | ((pal[p + 1] ?? 0) << 8) | (pal[p] ?? 0)) >>> 0;
-          }
-        }
-      } else {
-        for (let i = 0; i < n; i++) {
-          const idx = pixels[i];
-          const q = i * 4;
-          if (isGrayPal) {
-            const g = pal[idx] ?? 0;
-            rgba[q] = g;
-            rgba[q + 1] = g;
-            rgba[q + 2] = g;
-          } else {
-            const p = idx * 3;
-            rgba[q] = pal[p] ?? 0;
-            rgba[q + 1] = pal[p + 1] ?? 0;
-            rgba[q + 2] = pal[p + 2] ?? 0;
-          }
-          rgba[q + 3] = 255;
-        }
-      }
-    } else {
-      for (let y = 0; y < h; y++) {
-        const rowStart = y * rowBytes;
-        for (let x = 0; x < w; x++) {
-          const bitPos = x * bpc;
-          const b = pixels[rowStart + (bitPos >> 3)] ?? 0;
-          const shift = 8 - bpc - (bitPos & 7);
-          const idx = (b >> shift) & mask;
-          const q = (y * w + x) * 4;
-          if (isGrayPal) {
-            const g = pal[idx] ?? 0;
-            rgba[q] = g;
-            rgba[q + 1] = g;
-            rgba[q + 2] = g;
-          } else {
-            const p = idx * 3;
-            rgba[q] = pal[p] ?? 0;
-            rgba[q + 1] = pal[p + 1] ?? 0;
-            rgba[q + 2] = pal[p + 2] ?? 0;
-          }
-          rgba[q + 3] = 255;
-        }
+    for (let y = 0; y < h; y++) {
+      const srcRow = y * rowBytes;
+      const dstRow = y * w;
+      for (let x = 0; x < w; x++) {
+        const bitPos = x * bpc;
+        const byteIdx = srcRow + (bitPos >> 3);
+        const shift = 8 - bpc - (bitPos & 7);
+        const idx = byteIdx < pixels.byteLength ? (pixels[byteIdx] >> shift) & mask : 0;
+        out32[dstRow + x] = lut[idx];
       }
     }
-  } else if (job.colorType === 'gray') {
-    if (bpc === 8) {
-      const n = Math.min(totalPx, pixels.length);
-      if (rgba32) {
-        for (let i = 0; i < n; i++) {
-          const g = pixels[i];
-          rgba32[i] = (0xff000000 | (g << 16) | (g << 8) | g) >>> 0;
-        }
-      } else {
-        for (let i = 0; i < n; i++) {
-          const g = pixels[i];
-          const q = i * 4;
-          rgba[q] = g;
-          rgba[q + 1] = g;
-          rgba[q + 2] = g;
-          rgba[q + 3] = 255;
-        }
-      }
-    } else {
-      const mask = (1 << bpc) - 1;
-      const scale = 255 / mask;
-      const rowBytes = Math.ceil((w * bpc) / 8);
-      for (let y = 0; y < h; y++) {
-        const rowStart = y * rowBytes;
-        for (let x = 0; x < w; x++) {
-          const bitPos = x * bpc;
-          const b = pixels[rowStart + (bitPos >> 3)] ?? 0;
-          const shift = 8 - bpc - (bitPos & 7);
-          const g = Math.round(((b >> shift) & mask) * scale);
-          const q = (y * w + x) * 4;
-          rgba[q] = g;
-          rgba[q + 1] = g;
-          rgba[q + 2] = g;
-          rgba[q + 3] = 255;
-        }
-      }
-    }
-  } else if (job.colorType === 'cmyk') {
-    const n = Math.min(totalPx, pixels.length >> 2);
-    for (let i = 0; i < n; i++) {
-      const s = i * 4;
-      const invK = 255 - pixels[s + 3];
-      const r = ((255 - pixels[s]) * invK + 127) / 255;
-      const g = ((255 - pixels[s + 1]) * invK + 127) / 255;
-      const b = ((255 - pixels[s + 2]) * invK + 127) / 255;
-      const q = i * 4;
-      rgba[q] = r | 0;
-      rgba[q + 1] = g | 0;
-      rgba[q + 2] = b | 0;
-      rgba[q + 3] = 255;
-    }
-  } else {
-    const n = Math.min(totalPx, Math.floor(pixels.length / 3));
-    if (rgba32) {
-      for (let i = 0, s = 0; i < n; i++, s += 3) {
-        rgba32[i] =
-          (0xff000000 | (pixels[s + 2] << 16) | (pixels[s + 1] << 8) | pixels[s]) >>> 0;
-      }
-    } else {
-      for (let i = 0, s = 0, q = 0; i < n; i++, s += 3, q += 4) {
-        rgba[q] = pixels[s];
-        rgba[q + 1] = pixels[s + 1];
-        rgba[q + 2] = pixels[s + 2];
-        rgba[q + 3] = 255;
-      }
-    }
+    return { rgba, w, h };
   }
 
+  if (job.colorType === 'gray') {
+    if (bpc === 8 && out32) {
+      const limit = Math.min(totalPx, pixels.byteLength);
+      for (let i = 0; i < limit; i++) {
+        const v = pixels[i];
+        out32[i] = (0xff000000 | (v << 16) | (v << 8) | v) >>> 0;
+      }
+      return { rgba, w, h };
+    }
+    if (bpc === 1 && out32) {
+      const lut1 = job.invertDecode ? GRAY1_INV_LUT : GRAY1_LUT;
+      for (let y = 0; y < h; y++) {
+        const srcRow = y * rowBytes;
+        const dstRow = y * w;
+        for (let x = 0; x < w; x++) {
+          const byteIdx = srcRow + (x >> 3);
+          const bit = byteIdx < pixels.byteLength ? (pixels[byteIdx] >> (7 - (x & 7))) & 1 : 0;
+          out32[dstRow + x] = lut1[bit];
+        }
+      }
+      return { rgba, w, h };
+    }
+    if ((bpc === 2 || bpc === 4) && out32) {
+      const levels = (1 << bpc) - 1;
+      const lut = bpc === 2 ? GRAY2_LUT : GRAY4_LUT;
+      for (let y = 0; y < h; y++) {
+        const srcRow = y * rowBytes;
+        const dstRow = y * w;
+        for (let x = 0; x < w; x++) {
+          const bitPos = x * bpc;
+          const byteIdx = srcRow + (bitPos >> 3);
+          const shift = 8 - bpc - (bitPos & 7);
+          const val = byteIdx < pixels.byteLength ? (pixels[byteIdx] >> shift) & levels : 0;
+          out32[dstRow + x] = lut[val];
+        }
+      }
+      return { rgba, w, h };
+    }
+    // Generic fallback
+    const levels = (1 << bpc) - 1;
+    for (let y = 0; y < h; y++) {
+      const srcRow = y * rowBytes;
+      const dstRow = y * w * 4;
+      for (let x = 0; x < w; x++) {
+        const bitPos = x * bpc;
+        const byteIdx = srcRow + (bitPos >> 3);
+        const shift = 8 - bpc - (bitPos & 7);
+        const v = byteIdx < pixels.byteLength ? Math.round((((pixels[byteIdx] >> shift) & levels) * 255) / levels) : 0;
+        const di = dstRow + x * 4;
+        rgba[di] = v;
+        rgba[di + 1] = v;
+        rgba[di + 2] = v;
+        rgba[di + 3] = 255;
+      }
+    }
+    return { rgba, w, h };
+  }
+
+  if (job.colorType === 'cmyk') {
+    const inv = Boolean(job.invertDecode);
+    const limit = Math.min(totalPx, Math.floor(pixels.byteLength / 4));
+    if (out32) {
+      for (let i = 0; i < limit; i++) {
+        const si = i * 4;
+        const c = inv ? pixels[si] : 255 - pixels[si];
+        const m = inv ? pixels[si + 1] : 255 - pixels[si + 1];
+        const y = inv ? pixels[si + 2] : 255 - pixels[si + 2];
+        const invK = inv ? pixels[si + 3] : 255 - pixels[si + 3];
+        const r = ((c * invK + 127) * 257) >>> 16;
+        const g = ((m * invK + 127) * 257) >>> 16;
+        const b = ((y * invK + 127) * 257) >>> 16;
+        out32[i] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+      }
+    } else {
+      for (let i = 0; i < limit; i++) {
+        const si = i * 4;
+        const di = i * 4;
+        const c = inv ? pixels[si] : 255 - pixels[si];
+        const m = inv ? pixels[si + 1] : 255 - pixels[si + 1];
+        const y = inv ? pixels[si + 2] : 255 - pixels[si + 2];
+        const invK = inv ? pixels[si + 3] : 255 - pixels[si + 3];
+        rgba[di] = ((c * invK + 127) * 257) >>> 16;
+        rgba[di + 1] = ((m * invK + 127) * 257) >>> 16;
+        rgba[di + 2] = ((y * invK + 127) * 257) >>> 16;
+        rgba[di + 3] = 255;
+      }
+    }
+    return { rgba, w, h };
+  }
+
+  // DeviceRGB (8 bpc)
+  const limit = Math.min(totalPx, Math.floor(pixels.byteLength / 3));
+  if (out32) {
+    for (let i = 0; i < limit; i++) {
+      const si = i * 3;
+      out32[i] = (0xff000000 | (pixels[si + 2] << 16) | (pixels[si + 1] << 8) | pixels[si]) >>> 0;
+    }
+  } else {
+    for (let i = 0; i < limit; i++) {
+      const si = i * 3;
+      const di = i * 4;
+      rgba[di] = pixels[si];
+      rgba[di + 1] = pixels[si + 1];
+      rgba[di + 2] = pixels[si + 2];
+      rgba[di + 3] = 255;
+    }
+  }
   return { rgba, w, h };
 }
 
-async function tryDirectBoxDownsampleFlateRaw(
+function tryDirectBoxDownsampleRgba(
   job: UltraImageTranscodeJob | UltraImageCalibrateJob,
-  raw: Uint8Array,
+  pixels: Uint8Array,
   dstW: number,
   dstH: number
-): Promise<ImageData | null> {
+): Uint8ClampedArray<ArrayBuffer> | null {
   const bpc = job.bitsPerComponent || 8;
-  if (bpc !== 8) return null;
   const srcW = job.srcWidth;
   const srcH = job.srcHeight;
   if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return null;
   if (Math.max(srcW, srcH) <= Math.max(dstW, dstH) * 1.12) return null;
 
-  let pixels = job.streamKind === 'flate' ? await inflateNative(raw) : raw;
+  // Fast 1-bit grayscale direct box downsample (avoids 30-50 MB full-res RGBA allocation on 3000x4000 scans!)
+  if (bpc === 1 && job.colorType === 'gray') {
+    const rowBytes = (srcW + 7) >> 3;
+    if (pixels.byteLength < rowBytes * srcH) return null;
+    const outRgba = new Uint8ClampedArray(dstW * dstH * 4);
+    const out32 = IS_LITTLE_ENDIAN ? new Uint32Array(outRgba.buffer) : null;
+    const inv = Boolean(job.invertDecode);
+    const scaleX = srcW / dstW;
+    const scaleY = srcH / dstH;
+    const sx0Arr = new Int32Array(dstW);
+    const sx1Arr = new Int32Array(dstW);
+    for (let dx = 0; dx < dstW; dx++) {
+      const s0 = Math.floor(dx * scaleX);
+      sx0Arr[dx] = s0;
+      sx1Arr[dx] = Math.min(srcW, Math.max(s0 + 1, Math.min(s0 + 4, Math.ceil((dx + 1) * scaleX))));
+    }
+    for (let dy = 0; dy < dstH; dy++) {
+      const sy0 = Math.floor(dy * scaleY);
+      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
+      const dstRowPx = dy * dstW;
+      for (let dx = 0; dx < dstW; dx++) {
+        const sx0 = sx0Arr[dx];
+        const sx1 = sx1Arr[dx];
+        let black = 0;
+        let cnt = 0;
+        for (let sy = sy0; sy < sy1; sy++) {
+          const rowOff = sy * rowBytes;
+          for (let sx = sx0; sx < sx1; sx++) {
+            const bit = (pixels[rowOff + (sx >> 3)] >> (7 - (sx & 7))) & 1;
+            black += inv ? bit ^ 1 : bit;
+            cnt++;
+          }
+        }
+        const v = 255 - ((black * 255 + (cnt >> 1)) / cnt | 0);
+        if (out32) out32[dstRowPx + dx] = (0xff000000 | (v << 16) | (v << 8) | v) >>> 0;
+        else {
+          const di = (dstRowPx + dx) * 4;
+          outRgba[di] = v;
+          outRgba[di + 1] = v;
+          outRgba[di + 2] = v;
+          outRgba[di + 3] = 255;
+        }
+      }
+    }
+    return outRgba;
+  }
+
+  if (bpc !== 8) return null;
+
   const spp =
     job.colorType === 'indexed' || job.colorType === 'gray'
       ? 1
       : job.colorType === 'cmyk'
         ? 4
         : 3;
-
-  if (job.predictor && job.predictor > 1) {
-    pixels = unfilterPredictor(
-      pixels,
-      job.predictor,
-      job.predictorColors || spp,
-      8,
-      job.predictorColumns || srcW
-    );
-  }
   if (pixels.byteLength < srcW * srcH * spp) return null;
 
   const outRgba = new Uint8ClampedArray(dstW * dstH * 4);
+  const out32 = IS_LITTLE_ENDIAN ? new Uint32Array(outRgba.buffer) : null;
   const scaleX = srcW / dstW;
   const scaleY = srcH / dstH;
+  const sx0Arr = new Int32Array(dstW);
+  const sx1Arr = new Int32Array(dstW);
+  for (let dx = 0; dx < dstW; dx++) {
+    const s0 = Math.floor(dx * scaleX);
+    sx0Arr[dx] = s0;
+    sx1Arr[dx] = Math.min(srcW, Math.max(s0 + 1, Math.min(s0 + 4, Math.ceil((dx + 1) * scaleX))));
+  }
 
   if (job.colorType === 'indexed' && job.palette && job.palette.length > 0) {
     const pal = job.palette;
@@ -629,10 +871,10 @@ async function tryDirectBoxDownsampleFlateRaw(
     for (let dy = 0; dy < dstH; dy++) {
       const sy0 = Math.floor(dy * scaleY);
       const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
-      const dstRow = dy * dstW * 4;
+      const dstRowPx = dy * dstW;
       for (let dx = 0; dx < dstW; dx++) {
-        const sx0 = Math.floor(dx * scaleX);
-        const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.min(sx0 + 4, Math.ceil((dx + 1) * scaleX))));
+        const sx0 = sx0Arr[dx];
+        const sx1 = sx1Arr[dx];
         let rSum = 0;
         let gSum = 0;
         let bSum = 0;
@@ -656,14 +898,21 @@ async function tryDirectBoxDownsampleFlateRaw(
             cnt++;
           }
         }
-        const di = dstRow + dx * 4;
-        outRgba[di] = (rSum / cnt + 0.5) | 0;
-        outRgba[di + 1] = (gSum / cnt + 0.5) | 0;
-        outRgba[di + 2] = (bSum / cnt + 0.5) | 0;
-        outRgba[di + 3] = 255;
+        const half = cnt >> 1;
+        const r = ((rSum + half) / cnt) | 0;
+        const g = ((gSum + half) / cnt) | 0;
+        const b = ((bSum + half) / cnt) | 0;
+        if (out32) out32[dstRowPx + dx] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+        else {
+          const di = (dstRowPx + dx) * 4;
+          outRgba[di] = r;
+          outRgba[di + 1] = g;
+          outRgba[di + 2] = b;
+          outRgba[di + 3] = 255;
+        }
       }
     }
-    return new ImageData(outRgba, dstW, dstH);
+    return outRgba;
   }
 
   if (spp === 3) {
@@ -671,94 +920,130 @@ async function tryDirectBoxDownsampleFlateRaw(
     for (let dy = 0; dy < dstH; dy++) {
       const sy0 = Math.floor(dy * scaleY);
       const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
-      const dstRow = dy * dstW * 4;
+      const dstRowPx = dy * dstW;
       for (let dx = 0; dx < dstW; dx++) {
-        const sx0 = Math.floor(dx * scaleX);
-        const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.min(sx0 + 4, Math.ceil((dx + 1) * scaleX))));
+        const sx0 = sx0Arr[dx];
+        const sx1 = sx1Arr[dx];
         let rSum = 0;
         let gSum = 0;
         let bSum = 0;
         let cnt = 0;
         for (let sy = sy0; sy < sy1; sy++) {
-          const rowOff = sy * rowStride;
+          let p = sy * rowStride + sx0 * 3;
           for (let sx = sx0; sx < sx1; sx++) {
-            const si = rowOff + sx * 3;
-            rSum += pixels[si];
-            gSum += pixels[si + 1];
-            bSum += pixels[si + 2];
+            rSum += pixels[p];
+            gSum += pixels[p + 1];
+            bSum += pixels[p + 2];
+            p += 3;
             cnt++;
           }
         }
-        const di = dstRow + dx * 4;
-        outRgba[di] = (rSum / cnt + 0.5) | 0;
-        outRgba[di + 1] = (gSum / cnt + 0.5) | 0;
-        outRgba[di + 2] = (bSum / cnt + 0.5) | 0;
-        outRgba[di + 3] = 255;
+        const half = cnt >> 1;
+        const r = ((rSum + half) / cnt) | 0;
+        const g = ((gSum + half) / cnt) | 0;
+        const b = ((bSum + half) / cnt) | 0;
+        if (out32) out32[dstRowPx + dx] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+        else {
+          const di = (dstRowPx + dx) * 4;
+          outRgba[di] = r;
+          outRgba[di + 1] = g;
+          outRgba[di + 2] = b;
+          outRgba[di + 3] = 255;
+        }
       }
     }
-    return new ImageData(outRgba, dstW, dstH);
+    return outRgba;
   }
 
-  if (spp === 4) {
-    const rowStride = srcW * 4;
+  if (spp === 1) {
     for (let dy = 0; dy < dstH; dy++) {
       const sy0 = Math.floor(dy * scaleY);
       const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
-      const dstRow = dy * dstW * 4;
+      const dstRowPx = dy * dstW;
       for (let dx = 0; dx < dstW; dx++) {
-        const sx0 = Math.floor(dx * scaleX);
-        const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.min(sx0 + 4, Math.ceil((dx + 1) * scaleX))));
-        let rSum = 0;
-        let gSum = 0;
-        let bSum = 0;
+        const sx0 = sx0Arr[dx];
+        const sx1 = sx1Arr[dx];
+        let sum = 0;
         let cnt = 0;
         for (let sy = sy0; sy < sy1; sy++) {
-          const rowOff = sy * rowStride;
+          const rowOff = sy * srcW;
           for (let sx = sx0; sx < sx1; sx++) {
-            const si = rowOff + sx * 4;
-            const invK = 255 - pixels[si + 3];
-            rSum += ((255 - pixels[si]) * invK + 127) / 255;
-            gSum += ((255 - pixels[si + 1]) * invK + 127) / 255;
-            bSum += ((255 - pixels[si + 2]) * invK + 127) / 255;
+            sum += pixels[rowOff + sx];
             cnt++;
           }
         }
-        const di = dstRow + dx * 4;
-        outRgba[di] = (rSum / cnt + 0.5) | 0;
-        outRgba[di + 1] = (gSum / cnt + 0.5) | 0;
-        outRgba[di + 2] = (bSum / cnt + 0.5) | 0;
-        outRgba[di + 3] = 255;
+        const v = ((sum + (cnt >> 1)) / cnt) | 0;
+        if (out32) out32[dstRowPx + dx] = (0xff000000 | (v << 16) | (v << 8) | v) >>> 0;
+        else {
+          const di = (dstRowPx + dx) * 4;
+          outRgba[di] = v;
+          outRgba[di + 1] = v;
+          outRgba[di + 2] = v;
+          outRgba[di + 3] = 255;
+        }
       }
     }
-    return new ImageData(outRgba, dstW, dstH);
+    return outRgba;
   }
 
+  // CMYK (spp === 4)
+  const inv = Boolean(job.invertDecode);
+  const rowStride = srcW * 4;
   for (let dy = 0; dy < dstH; dy++) {
     const sy0 = Math.floor(dy * scaleY);
     const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.min(sy0 + 4, Math.ceil((dy + 1) * scaleY))));
-    const dstRow = dy * dstW * 4;
+    const dstRowPx = dy * dstW;
     for (let dx = 0; dx < dstW; dx++) {
-      const sx0 = Math.floor(dx * scaleX);
-      const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.min(sx0 + 4, Math.ceil((dx + 1) * scaleX))));
-      let vSum = 0;
+      const sx0 = sx0Arr[dx];
+      const sx1 = sx1Arr[dx];
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
       let cnt = 0;
       for (let sy = sy0; sy < sy1; sy++) {
-        const rowOff = sy * srcW;
+        let p = sy * rowStride + sx0 * 4;
         for (let sx = sx0; sx < sx1; sx++) {
-          vSum += pixels[rowOff + sx];
+          const c = inv ? pixels[p] : 255 - pixels[p];
+          const m = inv ? pixels[p + 1] : 255 - pixels[p + 1];
+          const y = inv ? pixels[p + 2] : 255 - pixels[p + 2];
+          const invK = inv ? pixels[p + 3] : 255 - pixels[p + 3];
+          rSum += ((c * invK + 127) * 257) >>> 16;
+          gSum += ((m * invK + 127) * 257) >>> 16;
+          bSum += ((y * invK + 127) * 257) >>> 16;
+          p += 4;
           cnt++;
         }
       }
-      const v = (vSum / cnt + 0.5) | 0;
-      const di = dstRow + dx * 4;
-      outRgba[di] = v;
-      outRgba[di + 1] = v;
-      outRgba[di + 2] = v;
-      outRgba[di + 3] = 255;
+      const half = cnt >> 1;
+      const r = ((rSum + half) / cnt) | 0;
+      const g = ((gSum + half) / cnt) | 0;
+      const b = ((bSum + half) / cnt) | 0;
+      if (out32) out32[dstRowPx + dx] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+      else {
+        const di = (dstRowPx + dx) * 4;
+        outRgba[di] = r;
+        outRgba[di + 1] = g;
+        outRgba[di + 2] = b;
+        outRgba[di + 3] = 255;
+      }
     }
   }
-  return new ImageData(outRgba, dstW, dstH);
+  return outRgba;
 }
+
+function tryDirectBoxDownsamplePixels(
+  job: UltraImageTranscodeJob | UltraImageCalibrateJob,
+  pixels: Uint8Array,
+  dstW: number,
+  dstH: number
+): ImageData | null {
+  const rgba = tryDirectBoxDownsampleRgba(job, pixels, dstW, dstH);
+  return rgba ? new ImageData(rgba, dstW, dstH) : null;
+}
+
+// ============================================================================
+// Geometry & Encoding
+// ============================================================================
 
 function computeTargetDimensions(
   srcW: number,
@@ -766,102 +1051,128 @@ function computeTargetDimensions(
   maxDimPx: number,
   scaleFactor?: number
 ): { outW: number; outH: number; downscaleRatio: number } {
-  const maxSrc = Math.max(srcW, srcH, 1);
-  let scale = maxDimPx > 0 ? Math.min(1, maxDimPx / maxSrc) : 1;
-  // Per-image readable floor: keep small/medium images (<= 720px) crisp while letting giant scans
-  // scale cleanly so Native C++ hits Balanced (~50%) and Smallest (10-20%) without slow WASM fallback.
-  if (scaleFactor && scaleFactor > 0 && scaleFactor < 1 && maxSrc > 720) {
-    const readableFloor = Math.min(maxSrc, Math.max(460, Math.round(maxDimPx * 0.76)));
-    const effectiveScaleFactor = Math.max(scaleFactor, readableFloor / maxSrc);
-    scale = Math.min(scale, effectiveScaleFactor);
-  }
-  const outW = Math.max(16, Math.round(srcW * scale));
-  const outH = Math.max(16, Math.round(srcH * scale));
-  return { outW, outH, downscaleRatio: outW / Math.max(1, srcW) };
+  const maxSrc = Math.max(srcW, srcH);
+  let ratio = 1;
+  if (scaleFactor && scaleFactor > 0 && scaleFactor < 1) ratio = Math.min(ratio, scaleFactor);
+  if (maxDimPx > 0 && maxSrc > maxDimPx) ratio = Math.min(ratio, maxDimPx / maxSrc);
+  const outW = Math.max(8, Math.round(srcW * ratio));
+  const outH = Math.max(8, Math.round(srcH * ratio));
+  return { outW, outH, downscaleRatio: ratio };
 }
 
 function getDecodeResizeDims(
   job: UltraImageTranscodeJob | UltraImageCalibrateJob
 ): { resizeW: number; resizeH: number } | null {
   if (job.srcWidth <= 0 || job.srcHeight <= 0) return null;
+  let targetMax = 0;
+  let targetSf = 0;
   if (job.kind === 'transcode') {
-    const { outW, outH } = computeTargetDimensions(
-      job.srcWidth,
-      job.srcHeight,
-      job.maxDimPx,
-      job.scaleFactor
-    );
-    if (outW < job.srcWidth || outH < job.srcHeight) {
-      return { resizeW: outW, resizeH: outH };
+    targetMax = job.maxDimPx;
+    targetSf = job.scaleFactor ?? 1;
+  } else {
+    for (const p of job.profiles) {
+      if (p.maxDimPx > targetMax) targetMax = p.maxDimPx;
+      if ((p.scaleFactor ?? 1) > targetSf) targetSf = p.scaleFactor ?? 1;
     }
-    return null;
   }
-
-  // Calibration: decode once at largest profile dimension if all profiles downscale
-  let maxW = 0;
-  let maxH = 0;
-  for (const p of job.profiles) {
-    const dims = computeTargetDimensions(job.srcWidth, job.srcHeight, p.maxDimPx, p.scaleFactor);
-    if (dims.outW > maxW) maxW = dims.outW;
-    if (dims.outH > maxH) maxH = dims.outH;
-  }
-  if (maxW > 0 && maxH > 0 && (maxW < job.srcWidth || maxH < job.srcHeight)) {
-    return { resizeW: maxW, resizeH: maxH };
-  }
-  return null;
+  const { outW, outH } = computeTargetDimensions(job.srcWidth, job.srcHeight, targetMax, targetSf || 1);
+  if (outW >= job.srcWidth && outH >= job.srcHeight) return null;
+  return { resizeW: outW, resizeH: outH };
 }
 
 async function createBitmapFast(
   source: ImageBitmapSource,
   resizeDims: { resizeW: number; resizeH: number } | null,
-  fastScale?: boolean
-): Promise<ImageBitmap> {
-  if (resizeDims) {
-    try {
+  fastScale: boolean
+): Promise<ImageBitmap | null> {
+  if (typeof createImageBitmap === 'undefined') return null;
+  try {
+    if (resizeDims) {
       return await createImageBitmap(source, {
-        imageOrientation: 'none',
         premultiplyAlpha: 'none',
         colorSpaceConversion: 'none',
         resizeWidth: resizeDims.resizeW,
         resizeHeight: resizeDims.resizeH,
         resizeQuality: fastScale ? 'low' : 'medium',
       });
-    } catch {
-      // Fallback if resize options aren't supported
     }
-  }
-  try {
     return await createImageBitmap(source, {
-      imageOrientation: 'none',
       premultiplyAlpha: 'none',
       colorSpaceConversion: 'none',
     });
   } catch {
-    return await createImageBitmap(source);
+    try {
+      return await createImageBitmap(source);
+    } catch {
+      return null;
+    }
   }
 }
 
 async function decodeToImageBitmap(
   job: UltraImageTranscodeJob | UltraImageCalibrateJob,
   raw: Uint8Array,
-  slot: CanvasSlot
+  slot: CanvasSlot,
+  predecodedFlateRaw?: Uint8Array,
+  skipDirectBox = false
 ): Promise<ImageBitmap | null> {
+  if (raw.byteLength === 0) return null;
   const resizeDims = getDecodeResizeDims(job);
 
-  // Zero-copy OS Blob decode path for standard DCT JPEGs when sourceFile range is supplied directly
-  if (
-    raw.byteLength === 0 &&
-    job.streamKind === 'dct' &&
-    job.sourceFile &&
-    job.fileStart !== undefined &&
-    job.fileLen !== undefined &&
-    job.fileLen > 0
-  ) {
-    const blob = job.sourceFile.slice(job.fileStart, job.fileStart + job.fileLen, 'image/jpeg');
-    return await createBitmapFast(blob, resizeDims, job.fastScale);
+  if (job.streamKind === 'jpx') {
+    if (raw.byteLength <= 32) return null;
+    const decoders = await getPdfJsImageDecoders();
+    if (!decoders?.JpxImage) return null;
+    try {
+      const jpx = new decoders.JpxImage();
+      jpx.parse(raw);
+      if (jpx.width < 16 || jpx.height < 16 || !jpx.tiles?.length) return null;
+      const jw = jpx.width;
+      const jh = jpx.height;
+      const comps = jpx.componentsCount || 3;
+      const fullRgba = new Uint8ClampedArray(jw * jh * 4);
+      new Uint32Array(fullRgba.buffer).fill(0xffffffff);
+      const inv = Boolean(job.invertDecode);
+      for (const tile of jpx.tiles) {
+        const tItems = tile.items;
+        const tw = tile.width;
+        const th = tile.height;
+        const ox = tile.left || 0;
+        const oy = tile.top || 0;
+        for (let y = 0; y < th; y++) {
+          const dy = oy + y;
+          if (dy < 0 || dy >= jh) continue;
+          for (let x = 0; x < tw; x++) {
+            const dx = ox + x;
+            if (dx < 0 || dx >= jw) continue;
+            const si = (y * tw + x) * comps;
+            const di = (dy * jw + dx) * 4;
+            if (comps === 1) {
+              const v = inv ? 255 - tItems[si] : tItems[si];
+              fullRgba[di] = v;
+              fullRgba[di + 1] = v;
+              fullRgba[di + 2] = v;
+            } else if (comps === 3) {
+              fullRgba[di] = tItems[si];
+              fullRgba[di + 1] = tItems[si + 1];
+              fullRgba[di + 2] = tItems[si + 2];
+            } else if (comps === 4) {
+              const cVal = inv ? tItems[si] : 255 - tItems[si];
+              const mVal = inv ? tItems[si + 1] : 255 - tItems[si + 1];
+              const yVal = inv ? tItems[si + 2] : 255 - tItems[si + 2];
+              const invK = inv ? tItems[si + 3] : 255 - tItems[si + 3];
+              fullRgba[di] = ((cVal * invK + 127) * 257) >>> 16;
+              fullRgba[di + 1] = ((mVal * invK + 127) * 257) >>> 16;
+              fullRgba[di + 2] = ((yVal * invK + 127) * 257) >>> 16;
+            }
+          }
+        }
+      }
+      return await createBitmapFast(new ImageData(fullRgba, jw, jh), resizeDims, job.fastScale);
+    } catch {
+      return null;
+    }
   }
-
-  if (raw.byteLength === 0) return null;
 
   if (
     job.streamKind === 'dct' ||
@@ -873,418 +1184,46 @@ async function decodeToImageBitmap(
     if (job.streamKind === 'flate-dct') jpegBytes = await inflateNative(raw);
     else if (job.streamKind === 'a85-dct') jpegBytes = decodeAscii85(raw);
     else if (job.streamKind === 'ahex-dct') jpegBytes = decodeAsciiHex(raw);
+    if (job.colorType === 'cmyk' && job.invertDecode) {
+      const decoders = await getPdfJsImageDecoders();
+      if (decoders?.JpegImage && jpegBytes.byteLength >= 64) {
+        try {
+          const decodeTransform = new Int32Array([-256, 255, -256, 255, -256, 255, -256, 255]);
+          const jpeg = new decoders.JpegImage({ decodeTransform });
+          jpeg.parse(jpegBytes);
+          if (jpeg.width >= 16 && jpeg.height >= 16) {
+            const rawDecoded = jpeg.getData({
+              width: jpeg.width,
+              height: jpeg.height,
+              forceRGBA: true,
+              isSourcePDF: true,
+            });
+            if (rawDecoded && rawDecoded.length >= jpeg.width * jpeg.height * 4) {
+              const clamped = new Uint8ClampedArray(jpeg.width * jpeg.height * 4);
+              clamped.set(rawDecoded.subarray(0, clamped.length));
+              return await createBitmapFast(new ImageData(clamped, jpeg.width, jpeg.height), resizeDims, job.fastScale);
+            }
+          }
+        } catch {
+          // fall through to native JPEG decode
+        }
+      }
+    }
     const blob = new Blob([jpegBytes as unknown as BlobPart], { type: 'image/jpeg' });
-    // Chromium libjpeg-turbo IDCT 1/2/4/8 hardware decode downscaling (~3x-6x faster!)
     return await createBitmapFast(blob, resizeDims, job.fastScale);
   }
 
-  if (resizeDims) {
-    const directImgData = await tryDirectBoxDownsampleFlateRaw(
-      job,
-      raw,
-      resizeDims.resizeW,
-      resizeDims.resizeH
-    );
-    if (directImgData) {
-      return await createBitmapFast(directImgData, null, job.fastScale);
-    }
+  const pixels = predecodedFlateRaw ?? (await inflateAndUnfilterFlateRaw(job, raw));
+  if (resizeDims && !skipDirectBox) {
+    const directImgData = tryDirectBoxDownsamplePixels(job, pixels, resizeDims.resizeW, resizeDims.resizeH);
+    if (directImgData) return await createBitmapFast(directImgData, null, job.fastScale);
   }
-
-  const { rgba, w, h } = await decodePixelsToRgba(job, raw, slot, true);
+  const { rgba, w, h } = decodePixelsToRgba(job, pixels, slot, true);
   return await createBitmapFast(new ImageData(rgba, w, h), resizeDims, job.fastScale);
-}
-
-async function deflateNativeBuffer(raw: Uint8Array, forceReturn = false): Promise<ArrayBuffer | null> {
-  if (typeof CompressionStream === 'undefined' || raw.byteLength === 0) return null;
-  try {
-    const cs = new CompressionStream('deflate');
-    const writer = cs.writable.getWriter();
-    const outPromise = new Response(cs.readable).arrayBuffer();
-    await writer.write(raw as unknown as BufferSource);
-    await writer.close();
-    const outAb = await outPromise;
-    if (!forceReturn && outAb.byteLength >= raw.byteLength * 0.92) return null;
-    return outAb;
-  } catch {
-    return null;
-  }
-}
-
-const ASCII_CONTENT_ENC = new TextEncoder();
-
-function mapGrayLum(y: number, enhanceTextContrast: boolean): number {
-  const clamped = y <= 0 ? 0 : y >= 1 ? 1 : y;
-  if (!enhanceTextContrast) return clamped;
-  // Crisp Black & White vector text + paper cleanup:
-  // Colored text/headings (luminance <= 0.78) snap to pure jet black (0),
-  // light background highlights (>= 0.88) snap to pure white (1).
-  if (clamped <= 0.78) return 0;
-  if (clamped >= 0.88) return 1;
-  return (clamped - 0.78) / 0.10;
-}
-
-function isPdfContentDelim(b: number): boolean {
-  return (
-    b <= 32 ||
-    b === 40 || // (
-    b === 41 || // )
-    b === 60 || // <
-    b === 62 || // >
-    b === 91 || // [
-    b === 93 || // ]
-    b === 123 || // {
-    b === 125 || // }
-    b === 47 || // /
-    b === 37 // %
-  );
-}
-
-function parseAsciiFloatSlice(u8: Uint8Array, s: number, e: number): number {
-  if (e <= s || e - s > 24) return NaN;
-  let i = s;
-  let neg = false;
-  if (u8[i] === 45) {
-    neg = true;
-    i++;
-  } else if (u8[i] === 43) {
-    i++;
-  }
-  if (i >= e) return NaN;
-  let val = 0;
-  let seenDigit = false;
-  let fracDiv = 0;
-  for (; i < e; i++) {
-    const c = u8[i];
-    if (c >= 48 && c <= 57) {
-      seenDigit = true;
-      const d = c - 48;
-      if (fracDiv === 0) val = val * 10 + d;
-      else {
-        val += d / fracDiv;
-        fracDiv *= 10;
-      }
-    } else if (c === 46 && fracDiv === 0) {
-      fracDiv = 10;
-    } else {
-      return NaN;
-    }
-  }
-  if (!seenDigit) return NaN;
-  return neg ? -val : val;
-}
-
-function eqAsciiWord(u8: Uint8Array, s: number, e: number, word: string): boolean {
-  if (e - s !== word.length) return false;
-  for (let i = 0; i < word.length; i++) {
-    if (u8[s + i] !== word.charCodeAt(i)) return false;
-  }
-  return true;
-}
-
-function findInlineImageEi(u8: Uint8Array, afterIdPos: number): number {
-  const len = u8.length;
-  for (let i = afterIdPos; i < len - 1; i++) {
-    if (u8[i] === 69 && u8[i + 1] === 73) {
-      const prevOk = i === 0 || u8[i - 1] <= 32;
-      const nextOk = i + 2 >= len || isPdfContentDelim(u8[i + 2]);
-      if (prevOk && nextOk) return i + 2;
-    }
-  }
-  return len;
-}
-
-const GRAY_0_FILL_BYTES = ASCII_CONTENT_ENC.encode('0 g');
-const GRAY_1_FILL_BYTES = ASCII_CONTENT_ENC.encode('1 g');
-const GRAY_0_STROKE_BYTES = ASCII_CONTENT_ENC.encode('0 G');
-const GRAY_1_STROKE_BYTES = ASCII_CONTENT_ENC.encode('1 G');
-
-const LEXER_STACK_CAP = 16;
-const lexStackStart = new Int32Array(LEXER_STACK_CAP);
-const lexStackNum = new Float64Array(LEXER_STACK_CAP);
-const lexStackIsNum = new Uint8Array(LEXER_STACK_CAP);
-const lexStackIsPat = new Uint8Array(LEXER_STACK_CAP);
-
-function encodeGrayOpBytes(lumOut: number, isStroke: boolean): Uint8Array {
-  if (lumOut <= 0.002) return isStroke ? GRAY_0_STROKE_BYTES : GRAY_0_FILL_BYTES;
-  if (lumOut >= 0.998) return isStroke ? GRAY_1_STROKE_BYTES : GRAY_1_FILL_BYTES;
-  const scaled = Math.round(lumOut * 1000);
-  if (scaled <= 0) return isStroke ? GRAY_0_STROKE_BYTES : GRAY_0_FILL_BYTES;
-  if (scaled >= 1000) return isStroke ? GRAY_1_STROKE_BYTES : GRAY_1_FILL_BYTES;
-  // Format "0.xxx g" or "0.xxx G" directly in ASCII bytes (0 string/TextEncoder allocations!)
-  const d1 = Math.floor(scaled / 100);
-  const d2 = Math.floor(scaled / 10) % 10;
-  const d3 = scaled % 10;
-  const fracLen = d3 !== 0 ? 3 : d2 !== 0 ? 2 : 1;
-  const out = new Uint8Array(4 + fracLen);
-  out[0] = 48; // '0'
-  out[1] = 46; // '.'
-  out[2] = 48 + d1;
-  if (fracLen >= 2) out[3] = 48 + d2;
-  if (fracLen >= 3) out[4] = 48 + d3;
-  out[2 + fracLen] = 32; // ' '
-  out[3 + fracLen] = isStroke ? 71 : 103; // 'G' : 'g'
-  return out;
-}
-
-/**
- * Converts ALL colored vector text, headings, strokes, paths, and ImageMask ink
- * inside a PDF content/Form stream to Grayscale or crisp Black & White.
- * Lexer-safe & Zero-GC: uses fixed circular typed arrays (0 per-token object allocations!).
- */
-function transformPdfContentStreamToGrayscale(
-  raw: Uint8Array,
-  enhanceTextContrast: boolean
-): Uint8Array | null {
-  const len = raw.length;
-  if (len < 4) return null;
-
-  // Ultra-fast byte pre-check: bail in microseconds if no color-setting letter exists
-  let maybeHasColorOp = false;
-  for (let i = 0; i < len; i++) {
-    const b = raw[i];
-    if (b === 103 || b === 71 || b === 107 || b === 75 || b === 99 || b === 67) {
-      // 'g','G','k','K','c' (sc/scn),'C' (SC/SCN)
-      maybeHasColorOp = true;
-      break;
-    }
-  }
-  if (!maybeHasColorOp) return null;
-
-  let stackCount = 0;
-  let stackWriteIdx = 0;
-  const pushLexTok = (start: number, num: number, isNum: boolean, isPat: boolean) => {
-    lexStackStart[stackWriteIdx] = start;
-    lexStackNum[stackWriteIdx] = num;
-    lexStackIsNum[stackWriteIdx] = isNum ? 1 : 0;
-    lexStackIsPat[stackWriteIdx] = isPat ? 1 : 0;
-    stackWriteIdx = (stackWriteIdx + 1) & 15;
-    if (stackCount < LEXER_STACK_CAP) stackCount++;
-  };
-  const getLexSlot = (backOffset: number): number =>
-    (stackWriteIdx - 1 - backOffset + LEXER_STACK_CAP) & 15;
-
-  const chunks: Uint8Array[] = [];
-  let lastFlush = 0;
-  let changed = false;
-  let bracketDepth = 0;
-  let inPatternFill = false;
-  let inPatternStroke = false;
-
-  const replaceSpanBytes = (from: number, to: number, replacementBytes: Uint8Array) => {
-    if (from > lastFlush) chunks.push(raw.subarray(lastFlush, from));
-    chunks.push(replacementBytes);
-    lastFlush = to;
-    changed = true;
-  };
-
-  let i = 0;
-  while (i < len) {
-    const ch = raw[i];
-    if (ch <= 32) {
-      i++;
-      continue;
-    }
-    // Comment % ...
-    if (ch === 37) {
-      while (i < len && raw[i] !== 10 && raw[i] !== 13) i++;
-      continue;
-    }
-    // Literal string (...) with escapes & nested parens
-    if (ch === 40) {
-      let depth = 1;
-      i++;
-      while (i < len && depth > 0) {
-        const c = raw[i];
-        if (c === 92) {
-          i += 2;
-          continue;
-        }
-        if (c === 40) depth++;
-        else if (c === 41) depth--;
-        i++;
-      }
-      if (bracketDepth === 0) {
-        pushLexTok(i - 1, NaN, false, false);
-      }
-      continue;
-    }
-    // <<...>> dict or <...> hex string
-    if (ch === 60) {
-      if (i + 1 < len && raw[i + 1] === 60) {
-        bracketDepth++;
-        i += 2;
-        continue;
-      }
-      const st = i;
-      i++;
-      while (i < len && raw[i] !== 62) i++;
-      if (i < len) i++;
-      if (bracketDepth === 0) {
-        pushLexTok(st, NaN, false, false);
-      }
-      continue;
-    }
-    if (ch === 62) {
-      if (i + 1 < len && raw[i + 1] === 62) {
-        if (bracketDepth > 0) bracketDepth--;
-        i += 2;
-        continue;
-      }
-      i++;
-      continue;
-    }
-    if (ch === 91 || ch === 123) {
-      bracketDepth++;
-      i++;
-      continue;
-    }
-    if (ch === 93 || ch === 125 || ch === 41) {
-      if (bracketDepth > 0) bracketDepth--;
-      i++;
-      continue;
-    }
-    // Name /...
-    if (ch === 47) {
-      const st = i;
-      i++;
-      while (i < len && !isPdfContentDelim(raw[i])) i++;
-      if (bracketDepth === 0) {
-        const isPat = eqAsciiWord(raw, st, i, '/Pattern');
-        pushLexTok(st, NaN, false, isPat);
-      }
-      continue;
-    }
-
-    // Number or Word operator
-    const st = i;
-    while (i < len && !isPdfContentDelim(raw[i])) i++;
-    if (bracketDepth > 0) continue;
-
-    const numVal = parseAsciiFloatSlice(raw, st, i);
-    if (!Number.isNaN(numVal)) {
-      pushLexTok(st, numVal, true, false);
-      continue;
-    }
-
-    const opLen = i - st;
-    if (opLen === 2 && raw[st] === 66 && raw[st + 1] === 73) {
-      // BI ... ID <binary> EI inline image
-      stackCount = 0;
-      stackWriteIdx = 0;
-      while (i < len - 2) {
-        if (raw[i] <= 32 && raw[i + 1] === 73 && raw[i + 2] === 68 && (i + 3 >= len || raw[i + 3] <= 32)) {
-          i = findInlineImageEi(raw, i + 4);
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-
-    if (opLen === 2 && (eqAsciiWord(raw, st, i, 'rg') || eqAsciiWord(raw, st, i, 'RG'))) {
-      if (stackCount >= 3) {
-        const sb = getLexSlot(0);
-        const sg = getLexSlot(1);
-        const sr = getLexSlot(2);
-        if (lexStackIsNum[sr] && lexStackIsNum[sg] && lexStackIsNum[sb]) {
-          const isStroke = raw[st] === 82;
-          const lum = 0.299 * lexStackNum[sr] + 0.587 * lexStackNum[sg] + 0.114 * lexStackNum[sb];
-          const yOut = mapGrayLum(lum, enhanceTextContrast);
-          replaceSpanBytes(lexStackStart[sr], i, encodeGrayOpBytes(yOut, isStroke));
-        }
-      }
-    } else if (opLen === 1 && (raw[st] === 107 || raw[st] === 75)) {
-      // k or K (CMYK)
-      if (stackCount >= 4) {
-        const sk = getLexSlot(0);
-        const sy = getLexSlot(1);
-        const sm = getLexSlot(2);
-        const sc = getLexSlot(3);
-        if (lexStackIsNum[sc] && lexStackIsNum[sm] && lexStackIsNum[sy] && lexStackIsNum[sk]) {
-          const isStroke = raw[st] === 75;
-          const kv = lexStackNum[sk];
-          const rr = (1 - lexStackNum[sc]) * (1 - kv);
-          const gg = (1 - lexStackNum[sm]) * (1 - kv);
-          const bb = (1 - lexStackNum[sy]) * (1 - kv);
-          const lum = 0.299 * rr + 0.587 * gg + 0.114 * bb;
-          const yOut = mapGrayLum(lum, enhanceTextContrast);
-          replaceSpanBytes(lexStackStart[sc], i, encodeGrayOpBytes(yOut, isStroke));
-        }
-      }
-    } else if (opLen === 1 && (raw[st] === 103 || raw[st] === 71)) {
-      // g or G (only boost in B&W / enhanceTextContrast mode)
-      if (enhanceTextContrast && stackCount >= 1) {
-        const sv = getLexSlot(0);
-        if (lexStackIsNum[sv]) {
-          const rawV = lexStackNum[sv];
-          const vClamped = rawV <= 0 ? 0 : rawV >= 1 ? 1 : rawV;
-          const vOut = mapGrayLum(vClamped, true);
-          if (Math.abs(vOut - vClamped) >= 0.015) {
-            const isStroke = raw[st] === 71;
-            replaceSpanBytes(lexStackStart[sv], i, encodeGrayOpBytes(vOut, isStroke));
-          }
-        }
-      }
-    } else if (opLen === 2 && (eqAsciiWord(raw, st, i, 'cs') || eqAsciiWord(raw, st, i, 'CS'))) {
-      const isStroke = raw[st] === 67;
-      const topIsPat = stackCount > 0 && lexStackIsPat[getLexSlot(0)] === 1;
-      if (isStroke) inPatternStroke = topIsPat;
-      else inPatternFill = topIsPat;
-    } else if (
-      (opLen === 2 && (eqAsciiWord(raw, st, i, 'sc') || eqAsciiWord(raw, st, i, 'SC'))) ||
-      (opLen === 3 && (eqAsciiWord(raw, st, i, 'scn') || eqAsciiWord(raw, st, i, 'SCN')))
-    ) {
-      const isStroke = raw[st] === 83;
-      const inPat = isStroke ? inPatternStroke : inPatternFill;
-      if (!inPat && stackCount >= 3) {
-        let numRun = 0;
-        for (let k = 0; k < stackCount; k++) {
-          if (lexStackIsNum[getLexSlot(k)]) numRun++;
-          else break;
-        }
-        if (numRun === 3) {
-          const sb = getLexSlot(0);
-          const sg = getLexSlot(1);
-          const sr = getLexSlot(2);
-          const lum = 0.299 * lexStackNum[sr] + 0.587 * lexStackNum[sg] + 0.114 * lexStackNum[sb];
-          const yOut = mapGrayLum(lum, enhanceTextContrast);
-          replaceSpanBytes(lexStackStart[sr], i, encodeGrayOpBytes(yOut, isStroke));
-        } else if (numRun === 4) {
-          const sk = getLexSlot(0);
-          const sy = getLexSlot(1);
-          const sm = getLexSlot(2);
-          const sc = getLexSlot(3);
-          const kv = lexStackNum[sk];
-          const rr = (1 - lexStackNum[sc]) * (1 - kv);
-          const gg = (1 - lexStackNum[sm]) * (1 - kv);
-          const bb = (1 - lexStackNum[sy]) * (1 - kv);
-          const lum = 0.299 * rr + 0.587 * gg + 0.114 * bb;
-          const yOut = mapGrayLum(lum, enhanceTextContrast);
-          replaceSpanBytes(lexStackStart[sc], i, encodeGrayOpBytes(yOut, isStroke));
-        }
-      }
-    }
-
-    stackCount = 0;
-    stackWriteIdx = 0;
-  }
-
-  if (!changed) return null;
-  if (lastFlush < len) chunks.push(raw.subarray(lastFlush, len));
-  let totalOut = 0;
-  for (const c of chunks) totalOut += c.byteLength;
-  const out = new Uint8Array(totalOut);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.byteLength;
-  }
-  return out;
 }
 
 async function encodeRawRgbaWithMozJpeg(
   rgba: Uint8ClampedArray,
-  slot: CanvasSlot,
   outW: number,
   outH: number,
   downscaleRatio: number,
@@ -1292,67 +1231,49 @@ async function encodeRawRgbaWithMozJpeg(
   opts: {
     grayscale: boolean;
     enhanceTextContrast: boolean;
-    cleanPaper?: boolean;
+    cleanPaper: boolean;
     sharpenBoost: boolean;
-  }
+    crispChroma?: boolean;
+  },
+  slot?: CanvasSlot
 ): Promise<{ buffer: ArrayBuffer; outW: number; outH: number; colorSpace: 'DeviceRGB' | 'DeviceGray' } | null> {
-  const clampedQ = Math.max(0.08, Math.min(0.95, profile.quality));
-  if (opts.grayscale) {
-    const needsSharpen = opts.sharpenBoost && (downscaleRatio <= 0.88 || opts.enhanceTextContrast);
-    if (opts.enhanceTextContrast || needsSharpen) {
-      const sharpenStrength = needsSharpen ? (opts.enhanceTextContrast ? 0.24 : 0.14) : 0;
-      applyFastGrayscaleCleanAndSharpenRgba(
-        rgba,
-        outW,
-        outH,
-        opts.enhanceTextContrast,
-        sharpenStrength,
-        sharpenStrength > 0 ? getSlotLumScratch(slot, outW * outH) : undefined
-      );
+  const isMono = opts.grayscale || isRgbaEffectivelyGrayscale(rgba, outW, outH);
+  const lumScratch = slot ? getSlotLumScratch(slot, outW * outH) : undefined;
+  if (isMono && (opts.cleanPaper || opts.enhanceTextContrast || opts.sharpenBoost)) {
+    const sharpStr = opts.sharpenBoost ? 0.34 : downscaleRatio < 0.85 ? 0.2 : opts.enhanceTextContrast ? 0.18 : 0;
+    applyFastGrayscaleCleanAndSharpenRgba(rgba, outW, outH, Boolean(opts.enhanceTextContrast), sharpStr, lumScratch);
+  } else {
+    if (opts.cleanPaper || opts.enhanceTextContrast) {
+      cleanDocumentPaperRgba(rgba, {
+        grayscale: isMono,
+        enhanceTextContrast: Boolean(opts.enhanceTextContrast),
+        cleanPaperBackground: Boolean(opts.cleanPaper),
+      });
     }
-  } else if (opts.enhanceTextContrast) {
-    cleanDocumentPaperRgba(rgba, {
-      grayscale: false,
-      enhanceTextContrast: true,
-      cleanPaperBackground: true,
-    });
-    if (opts.sharpenBoost) {
-      applySubtleDownscaleSharpenRgba(
-        rgba,
-        outW,
-        outH,
-        0.2,
-        getSlotLumScratch(slot, outW * outH)
-      );
+    if (opts.sharpenBoost || downscaleRatio < 0.85) {
+      applySubtleDownscaleSharpenRgba(rgba, outW, outH, opts.sharpenBoost ? 0.34 : 0.2, lumScratch);
     }
   }
-
-  const moz = await encodeRgbaWithMozJpegWasm(rgba, outW, outH, {
-    quality: clampedQ,
-    grayscale: opts.grayscale,
-    crispChroma: !opts.grayscale && clampedQ >= 0.55,
-    fastMode: true,
+  const encoded = await encodeRgbaWithMozJpegWasm(rgba, outW, outH, {
+    quality: profile.quality,
+    grayscale: isMono,
+    crispChroma: opts.crispChroma,
     ultraFast: true,
   });
-
-  if (moz && moz.bytes.byteLength >= 64) {
-    const ab =
-      moz.bytes.buffer instanceof ArrayBuffer &&
-      moz.bytes.byteOffset === 0 &&
-      moz.bytes.byteLength === moz.bytes.buffer.byteLength
-        ? moz.bytes.buffer
-        : (moz.bytes.buffer.slice(
-            moz.bytes.byteOffset,
-            moz.bytes.byteOffset + moz.bytes.byteLength
-          ) as ArrayBuffer);
-    return {
-      buffer: ab,
-      outW,
-      outH,
-      colorSpace: moz.isGrayscale ? 'DeviceGray' : 'DeviceRGB',
-    };
-  }
-  return null;
+  if (!encoded || encoded.bytes.byteLength < 64) return null;
+  // Zero-copy reuse: encodeRgbaWithMozJpegWasm already returns an owned copy outside WASM memory
+  const outBuf =
+    encoded.bytes.byteOffset === 0 &&
+    encoded.bytes.byteLength === encoded.bytes.buffer.byteLength &&
+    encoded.bytes.buffer instanceof ArrayBuffer
+      ? encoded.bytes.buffer
+      : encoded.bytes.slice().buffer;
+  return {
+    buffer: outBuf,
+    outW,
+    outH,
+    colorSpace: encoded.isGrayscale ? 'DeviceGray' : 'DeviceRGB',
+  };
 }
 
 async function encodeBitmap(
@@ -1365,37 +1286,31 @@ async function encodeBitmap(
     useMozJpeg: boolean;
     grayscale: boolean;
     enhanceTextContrast: boolean;
-    cleanPaper?: boolean;
+    cleanPaper: boolean;
     sharpenBoost: boolean;
-    fastScale?: boolean;
-    autoMonoDetect?: boolean;
+    fastScale: boolean;
+    crispChroma?: boolean;
   }
 ): Promise<{ buffer: ArrayBuffer; outW: number; outH: number; colorSpace: 'DeviceRGB' | 'DeviceGray' } | null> {
-  const { outW, outH, downscaleRatio } = computeTargetDimensions(
-    srcW,
-    srcH,
-    profile.maxDimPx,
-    profile.scaleFactor
-  );
+  const { outW, outH, downscaleRatio } = computeTargetDimensions(srcW, srcH, profile.maxDimPx, profile.scaleFactor);
   const clampedQ = Math.max(0.08, Math.min(0.95, profile.quality));
-  const isUnscaledFromBitmap = bitmap.width === outW && bitmap.height === outH;
+  const isUnscaled = bitmap.width === outW && bitmap.height === outH;
 
-  // Fast Path 1: Zero-readback Hardware GPU JPEG (`convertToBlob`, willReadFrequently: false!)
+  // Fast Path: lock-free per-worker CPU OffscreenCanvas convertToBlob (zero shared GPU IPC contention across 4-16 workers!)
   if (!opts.useMozJpeg) {
-    const needsFilter = opts.enhanceTextContrast && !opts.grayscale;
-    const target = getSlotCanvas(slot, outW, outH, false);
+    const target = getSlotCpuCanvas(slot, outW, outH);
     if (!target) return null;
     const { canvas, ctx } = target;
-    ctx.imageSmoothingEnabled = !isUnscaledFromBitmap;
-    if (!isUnscaledFromBitmap) {
-      ctx.imageSmoothingQuality = opts.fastScale ? 'low' : 'medium';
-    }
-    if (needsFilter) {
-      ctx.filter = 'contrast(1.16) brightness(1.02)';
-    }
-    ctx.drawImage(bitmap, 0, 0, outW, outH);
-    if (needsFilter) {
-      ctx.filter = 'none';
+    const needsFilter = opts.enhanceTextContrast && !opts.grayscale;
+    if (isUnscaled && !needsFilter) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bitmap, 0, 0);
+    } else {
+      ctx.imageSmoothingEnabled = !isUnscaled;
+      if (!isUnscaled) ctx.imageSmoothingQuality = opts.fastScale ? 'low' : 'medium';
+      if (needsFilter) ctx.filter = 'contrast(1.16) brightness(1.02)';
+      ctx.drawImage(bitmap, 0, 0, outW, outH);
+      if (needsFilter) ctx.filter = 'none';
     }
     const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: clampedQ });
     return {
@@ -1406,29 +1321,17 @@ async function encodeBitmap(
     };
   }
 
-  // Path 2: MozJPEG WASM (`ultraFast` MS-SSIM + 1-Channel `DeviceGray` + Crisp Paper Cleanup)
-  const target = getSlotCanvas(slot, outW, outH, true);
+  // Quality/Smallest/B&W Path: CPU-backed willReadFrequently canvas (zero GPU readback stalls!)
+  const target = getSlotCpuCanvas(slot, outW, outH);
   if (!target) return null;
   const { canvas, ctx } = target;
-  ctx.save();
-  ctx.imageSmoothingEnabled = !isUnscaledFromBitmap;
-  if (!isUnscaledFromBitmap) {
-    ctx.imageSmoothingQuality = opts.fastScale ? 'low' : 'medium';
-  }
+  ctx.imageSmoothingEnabled = !isUnscaled;
+  if (!isUnscaled) ctx.imageSmoothingQuality = opts.fastScale ? 'low' : 'medium';
   ctx.filter = 'none';
   ctx.drawImage(bitmap, 0, 0, outW, outH);
-  ctx.restore();
 
   const imgData = ctx.getImageData(0, 0, outW, outH);
-  const mozRes = await encodeRawRgbaWithMozJpeg(
-    imgData.data,
-    slot,
-    outW,
-    outH,
-    downscaleRatio,
-    profile,
-    opts
-  );
+  const mozRes = await encodeRawRgbaWithMozJpeg(imgData.data, outW, outH, downscaleRatio, profile, opts, slot);
   if (mozRes) return mozRes;
 
   ctx.putImageData(imgData, 0, 0);
@@ -1441,89 +1344,179 @@ async function encodeBitmap(
   };
 }
 
+/** Fast calibration-only size probe: reads `blob.size` directly without allocating/copying an ArrayBuffer! */
+async function measureBitmapEncodedSize(
+  bitmap: ImageBitmap,
+  slot: CanvasSlot,
+  srcW: number,
+  srcH: number,
+  profile: UltraImageCalibrateProfile,
+  opts: {
+    useMozJpeg: boolean;
+    grayscale: boolean;
+    enhanceTextContrast: boolean;
+    cleanPaper: boolean;
+    sharpenBoost: boolean;
+    fastScale: boolean;
+    crispChroma?: boolean;
+  }
+): Promise<number> {
+  if (opts.useMozJpeg) {
+    const res = await encodeBitmap(bitmap, slot, srcW, srcH, profile, opts);
+    return res ? res.buffer.byteLength : 0;
+  }
+  const { outW, outH } = computeTargetDimensions(srcW, srcH, profile.maxDimPx, profile.scaleFactor);
+  const clampedQ = Math.max(0.08, Math.min(0.95, profile.quality));
+  const target = getSlotCpuCanvas(slot, outW, outH);
+  if (!target) return 0;
+  const { canvas, ctx } = target;
+  const isUnscaled = bitmap.width === outW && bitmap.height === outH;
+  const needsFilter = opts.enhanceTextContrast && !opts.grayscale;
+  if (isUnscaled && !needsFilter) {
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(bitmap, 0, 0);
+  } else {
+    ctx.imageSmoothingEnabled = !isUnscaled;
+    if (!isUnscaled) ctx.imageSmoothingQuality = opts.fastScale ? 'low' : 'medium';
+    if (needsFilter) ctx.filter = 'contrast(1.16) brightness(1.02)';
+    ctx.drawImage(bitmap, 0, 0, outW, outH);
+    if (needsFilter) ctx.filter = 'none';
+  }
+  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: clampedQ });
+  return blob.size;
+}
+
+// ============================================================================
+// Binary PDF Content Stream Grayscale Converter (for vector text/shapes)
+// ============================================================================
+
+const ASCII_ENC = new TextEncoder();
+const LATIN1_DEC = new TextDecoder('latin1');
+const RE_GRAY_RGB = /(^|[\s\r\n])(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(rg|RG)(?=[\s\r\n/\[(<]|$)/g;
+const RE_GRAY_CMYK = /(^|[\s\r\n])(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(k|K)(?=[\s\r\n/\[(<]|$)/g;
+
+function hasContentColorOpByte(raw: Uint8Array): boolean {
+  const len = raw.byteLength;
+  for (let i = 0; i < len; i++) {
+    const b = raw[i];
+    // Quick scan for 'r' (rg), 'R' (RG), 'k', 'K' preceded by whitespace
+    if ((b === 114 || b === 82) && i + 1 < len && (raw[i + 1] === 103 || raw[i + 1] === 71)) {
+      if (i === 0 || raw[i - 1] <= 32) return true;
+    } else if (b === 107 || b === 75) {
+      if (i > 0 && raw[i - 1] <= 32 && (i + 1 >= len || raw[i + 1] <= 32 || raw[i + 1] === 47 || raw[i + 1] === 91 || raw[i + 1] === 40 || raw[i + 1] === 60)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function convertContentStreamBytesToGray(raw: Uint8Array, enhanceContrast: boolean): Uint8Array | null {
+  if (!hasContentColorOpByte(raw)) return null;
+  let text: string;
+  try {
+    text = LATIN1_DEC.decode(raw);
+  } catch {
+    return null;
+  }
+  let changed = false;
+  const lum = (r: number, g: number, b: number) => {
+    let v = Math.max(0, Math.min(1, 0.299 * r + 0.587 * g + 0.114 * b));
+    if (enhanceContrast) v = v < 0.42 ? v * 0.4 : v > 0.85 ? 1 : v;
+    return v.toFixed(3);
+  };
+  RE_GRAY_RGB.lastIndex = 0;
+  RE_GRAY_CMYK.lastIndex = 0;
+  const out = text
+    .replace(RE_GRAY_RGB, (_m, pre, r, g, b, op) => {
+      changed = true;
+      return `${pre}${lum(+r, +g, +b)} ${op === 'RG' ? 'G' : 'g'}`;
+    })
+    .replace(RE_GRAY_CMYK, (_m, pre, c, m, y, k, op) => {
+      changed = true;
+      const r = 1 - Math.min(1, +c + +k);
+      const g = 1 - Math.min(1, +m + +k);
+      const b = 1 - Math.min(1, +y + +k);
+      return `${pre}${lum(r, g, b)} ${op === 'K' ? 'G' : 'g'}`;
+    });
+  return changed ? ASCII_ENC.encode(out) : null;
+}
+
+// ============================================================================
+// Worker Message Router
+// ============================================================================
+
 ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
   const job = ev.data;
+  if (!job) return;
 
-  // Standalone parallel Deflate path (no canvas slot wait!)
-  if (job.kind === 'deflate') {
+  if (job.kind === 'init-file') {
+    registeredSourceFile = job.file;
+    if (job.maxSlots) configureSlotCount(job.maxSlots);
+    ctxSelf.postMessage({ kind: 'init-file', id: job.id, ok: true } satisfies UltraImageInitFileReply);
+    return;
+  }
+
+  if (job.kind === 'warm-moz') {
     try {
-      const raw = await readJobBytes(job);
-      const compressed = await deflateNativeBuffer(raw);
-      if (compressed && compressed.byteLength > 0) {
-        const reply: UltraImageDeflateReply = {
-          kind: 'deflate',
-          id: job.id,
-          ok: true,
-          compressedBuffer: compressed,
-        };
-        ctxSelf.postMessage(reply, [compressed]);
-      } else {
-        ctxSelf.postMessage({
-          kind: 'deflate',
-          id: job.id,
-          ok: false,
-        } satisfies UltraImageDeflateReply);
+      if (!mozWarmed) {
+        const tiny = new Uint8ClampedArray(8 * 8 * 4);
+        tiny.fill(255);
+        await encodeRgbaWithMozJpegWasm(tiny, 8, 8, {
+          quality: 0.75,
+          grayscale: false,
+          ultraFast: true,
+        });
+        mozWarmed = true;
       }
+      ctxSelf.postMessage({ kind: 'warm-moz', id: job.id, ok: true } satisfies UltraImageWarmMozReply);
     } catch {
-      ctxSelf.postMessage({
-        kind: 'deflate',
-        id: job.id,
-        ok: false,
-      } satisfies UltraImageDeflateReply);
+      ctxSelf.postMessage({ kind: 'warm-moz', id: job.id, ok: false } satisfies UltraImageWarmMozReply);
     }
     return;
   }
 
-  // Standalone parallel Vector Grayscale / B&W content stream converter (no canvas slot wait!)
+  if (job.kind === 'deflate') {
+    try {
+      const raw = await readJobBytes(job);
+      const outBuffer = await deflateNativeBuffer(raw, Boolean(job.forceReturn));
+      if (outBuffer) {
+        ctxSelf.postMessage(
+          { kind: 'deflate', id: job.id, ok: true, outBuffer } satisfies UltraImageDeflateReply,
+          [outBuffer]
+        );
+      } else {
+        ctxSelf.postMessage({ kind: 'deflate', id: job.id, ok: false } satisfies UltraImageDeflateReply);
+      }
+    } catch {
+      ctxSelf.postMessage({ kind: 'deflate', id: job.id, ok: false } satisfies UltraImageDeflateReply);
+    }
+    return;
+  }
+
   if (job.kind === 'grayscale-content') {
     try {
       const raw = await readJobBytes(job);
       const plain = job.isFlate ? await inflateNative(raw) : raw;
-      const rewritten = transformPdfContentStreamToGrayscale(plain, job.enhanceTextContrast);
-      if (!rewritten) {
-        ctxSelf.postMessage({
-          kind: 'grayscale-content',
-          id: job.id,
-          ok: true,
-          changed: false,
-        } satisfies UltraImageGrayscaleContentReply);
+      const grayPlain = convertContentStreamBytesToGray(plain, Boolean(job.enhanceTextContrast));
+      if (!grayPlain) {
+        ctxSelf.postMessage({ kind: 'grayscale-content', id: job.id, ok: false } satisfies UltraImageGrayscaleContentReply);
         return;
       }
-      const compressed = await deflateNativeBuffer(rewritten, true);
-      if (compressed && compressed.byteLength > 0) {
-        const reply: UltraImageGrayscaleContentReply = {
+      const deflated = grayPlain.byteLength >= 256 ? await deflateNativeBuffer(grayPlain, true) : null;
+      const outBuffer = deflated ?? grayPlain.slice().buffer;
+      ctxSelf.postMessage(
+        {
           kind: 'grayscale-content',
           id: job.id,
           ok: true,
-          changed: true,
-          outBuffer: compressed,
-          outFlate: true,
-        };
-        ctxSelf.postMessage(reply, [compressed]);
-      } else {
-        const rawAb =
-          rewritten.buffer instanceof ArrayBuffer &&
-          rewritten.byteOffset === 0 &&
-          rewritten.byteLength === rewritten.buffer.byteLength
-            ? rewritten.buffer
-            : rewritten.slice().buffer;
-        const reply: UltraImageGrayscaleContentReply = {
-          kind: 'grayscale-content',
-          id: job.id,
-          ok: true,
-          changed: true,
-          outBuffer: rawAb,
-          outFlate: false,
-        };
-        ctxSelf.postMessage(reply, [rawAb]);
-      }
+          outBuffer,
+          outFlate: Boolean(deflated),
+        } satisfies UltraImageGrayscaleContentReply,
+        [outBuffer]
+      );
     } catch {
-      ctxSelf.postMessage({
-        kind: 'grayscale-content',
-        id: job.id,
-        ok: false,
-        changed: false,
-      } satisfies UltraImageGrayscaleContentReply);
+      ctxSelf.postMessage({ kind: 'grayscale-content', id: job.id, ok: false } satisfies UltraImageGrayscaleContentReply);
     }
     return;
   }
@@ -1532,24 +1525,17 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
   const slot = slots[slotIdx];
   let bitmap: ImageBitmap | null = null;
   try {
-    // Skip redundant JS ArrayBuffer allocation/copy when File.slice Blob decodes DCT JPEG directly!
-    const canZeroCopyDctBlob =
-      !job.rawBuffer &&
-      job.streamKind === 'dct' &&
-      Boolean(job.sourceFile) &&
-      job.fileStart !== undefined &&
-      job.fileLen !== undefined &&
-      job.fileLen > 0;
-    const raw = canZeroCopyDctBlob ? new Uint8Array(0) : await readJobBytes(job);
+    const raw = await readJobBytes(job);
     const fallbackByteLen = raw.byteLength || job.fileLen || 0;
-    const encodeGrayscale = job.grayscale;
     const useMozJpeg = Boolean(job.useMozJpeg);
-    const cleanPaper = Boolean(job.cleanPaper);
+    const visualTransform = job.grayscale || job.enhanceTextContrast;
+    const threshold = job.kind === 'transcode' ? (job.keepThreshold ?? 0.96) : 0.96;
 
-    // Zero-Canvas Direct Raw-RGBA Fast Path for unscaled flate/raw images in MozJPEG mode
+    // Single-decode Flate/Raw fast path (inflate + unfilter executes AT MOST ONCE!)
+    let predecodedFlateRaw: Uint8Array | undefined;
+    let skipDirectBox = false;
     if (
       job.kind === 'transcode' &&
-      useMozJpeg &&
       (job.streamKind === 'flate' || job.streamKind === 'raw') &&
       raw.byteLength > 0 &&
       job.srcWidth > 0 &&
@@ -1561,48 +1547,99 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
         job.maxDimPx,
         job.scaleFactor
       );
-      if (outW === job.srcWidth && outH === job.srcHeight) {
-        const { rgba } = await decodePixelsToRgba(job, raw, slot);
-        const encodedDirect = await encodeRawRgbaWithMozJpeg(
-          rgba,
-          slot,
-          outW,
-          outH,
-          downscaleRatio,
-          { quality: job.quality, maxDimPx: job.maxDimPx, scaleFactor: job.scaleFactor },
-          {
-            grayscale: encodeGrayscale,
-            enhanceTextContrast: job.enhanceTextContrast,
-            cleanPaper,
-            sharpenBoost: job.sharpenBoost,
+      predecodedFlateRaw = await inflateAndUnfilterFlateRaw(job, raw);
+
+      if (useMozJpeg) {
+        let directRgba: Uint8ClampedArray | null = null;
+        if (outW === job.srcWidth && outH === job.srcHeight) {
+          directRgba = decodePixelsToRgba(job, predecodedFlateRaw, slot, false).rgba;
+        } else {
+          // Turbo zero-copy bypass: box-downsample straight into MozJPEG WASM (skips ImageData, createImageBitmap, drawImage & getImageData!)
+          skipDirectBox = true;
+          directRgba = tryDirectBoxDownsampleRgba(job, predecodedFlateRaw, outW, outH);
+        }
+        if (directRgba) {
+          const enc = await encodeRawRgbaWithMozJpeg(
+            directRgba,
+            outW,
+            outH,
+            downscaleRatio,
+            { quality: job.quality, maxDimPx: job.maxDimPx, scaleFactor: job.scaleFactor },
+            {
+              grayscale: job.grayscale,
+              enhanceTextContrast: job.enhanceTextContrast,
+              cleanPaper: job.cleanPaper,
+              sharpenBoost: job.sharpenBoost,
+              crispChroma: job.crispChroma,
+            },
+            slot
+          );
+          if (enc && (visualTransform || job.originalBytes <= 0 || enc.buffer.byteLength < job.originalBytes * threshold)) {
+            ctxSelf.postMessage(
+              {
+                kind: 'transcode',
+                id: job.id,
+                ok: true,
+                skipped: false,
+                jpgBuffer: enc.buffer,
+                outWidth: enc.outW,
+                outHeight: enc.outH,
+                outColorSpace: enc.colorSpace,
+              } satisfies UltraImageTranscodeReply,
+              [enc.buffer]
+            );
+            return;
           }
-        );
-        const visualTransform = job.grayscale || job.enhanceTextContrast;
-        const threshold = job.keepThreshold ?? 0.96;
-        if (
-          encodedDirect &&
-          encodedDirect.buffer.byteLength >= 64 &&
-          (visualTransform ||
-            job.originalBytes <= 0 ||
-            encodedDirect.buffer.byteLength < job.originalBytes * threshold)
-        ) {
-          const reply: UltraImageTranscodeReply = {
-            kind: 'transcode',
-            id: job.id,
-            ok: true,
-            skipped: false,
-            jpgBuffer: encodedDirect.buffer,
-            outWidth: encodedDirect.outW,
-            outHeight: encodedDirect.outH,
-            outColorSpace: encodedDirect.colorSpace,
-          };
-          ctxSelf.postMessage(reply, [encodedDirect.buffer]);
+          ctxSelf.postMessage({ kind: 'transcode', id: job.id, ok: true, skipped: true } satisfies UltraImageTranscodeReply);
           return;
+        }
+      }
+
+      if (!useMozJpeg && !(job.enhanceTextContrast && !job.grayscale)) {
+        let imgData: ImageData | null = null;
+        if (outW < job.srcWidth || outH < job.srcHeight) {
+          skipDirectBox = true;
+          imgData = tryDirectBoxDownsamplePixels(job, predecodedFlateRaw, outW, outH);
+        } else {
+          const { rgba, w, h } = decodePixelsToRgba(job, predecodedFlateRaw, slot, true);
+          imgData = new ImageData(rgba, w, h);
+        }
+        if (imgData) {
+          const target = getSlotCpuCanvas(slot, outW, outH);
+          if (target) {
+            target.ctx.putImageData(imgData, 0, 0);
+            const blob = await target.canvas.convertToBlob({
+              type: 'image/jpeg',
+              quality: Math.max(0.08, Math.min(0.95, job.quality)),
+            });
+            const ab = await blob.arrayBuffer();
+            if (
+              ab.byteLength >= 64 &&
+              (visualTransform || job.originalBytes <= 0 || ab.byteLength < job.originalBytes * threshold)
+            ) {
+              ctxSelf.postMessage(
+                {
+                  kind: 'transcode',
+                  id: job.id,
+                  ok: true,
+                  skipped: false,
+                  jpgBuffer: ab,
+                  outWidth: outW,
+                  outHeight: outH,
+                  outColorSpace: 'DeviceRGB',
+                } satisfies UltraImageTranscodeReply,
+                [ab]
+              );
+              return;
+            }
+            ctxSelf.postMessage({ kind: 'transcode', id: job.id, ok: true, skipped: true } satisfies UltraImageTranscodeReply);
+            return;
+          }
         }
       }
     }
 
-    bitmap = await decodeToImageBitmap(job, raw, slot);
+    bitmap = await decodeToImageBitmap(job, raw, slot, predecodedFlateRaw, skipDirectBox);
     if (!bitmap) {
       if (job.kind === 'calibrate') {
         ctxSelf.postMessage({
@@ -1612,42 +1649,31 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
           sizes: job.profiles.map(() => fallbackByteLen),
         } satisfies UltraImageCalibrateReply);
       } else {
-        ctxSelf.postMessage({
-          kind: 'transcode',
-          id: job.id,
-          ok: false,
-          skipped: true,
-        } satisfies UltraImageTranscodeReply);
+        ctxSelf.postMessage({ kind: 'transcode', id: job.id, ok: false, skipped: true } satisfies UltraImageTranscodeReply);
       }
       return;
     }
 
-    // Preserve logical PDF dimensions even if createImageBitmap already IDCT-downscaled!
     const srcW = job.srcWidth > 0 ? job.srcWidth : bitmap.width;
     const srcH = job.srcHeight > 0 ? job.srcHeight : bitmap.height;
 
-    const autoMonoDetect = Boolean(job.autoMonoDetect) && job.colorType !== 'gray' && !encodeGrayscale;
-
     if (job.kind === 'calibrate') {
       const sizes: number[] = [];
+      const calFastScale = job.crispChroma ? job.fastScale : true;
+      const calOpts = {
+        useMozJpeg,
+        grayscale: job.grayscale,
+        enhanceTextContrast: job.enhanceTextContrast,
+        cleanPaper: job.cleanPaper,
+        sharpenBoost: job.sharpenBoost,
+        fastScale: calFastScale,
+        crispChroma: job.crispChroma,
+      };
       for (const p of job.profiles) {
-        const res = await encodeBitmap(bitmap, slot, srcW, srcH, p, {
-          useMozJpeg,
-          grayscale: encodeGrayscale,
-          enhanceTextContrast: job.enhanceTextContrast,
-          cleanPaper,
-          sharpenBoost: job.sharpenBoost,
-          fastScale: job.fastScale,
-          autoMonoDetect,
-        });
-        sizes.push(res ? res.buffer.byteLength : fallbackByteLen);
+        const sz = await measureBitmapEncodedSize(bitmap, slot, srcW, srcH, p, calOpts);
+        sizes.push(sz > 0 ? sz : fallbackByteLen);
       }
-      ctxSelf.postMessage({
-        kind: 'calibrate',
-        id: job.id,
-        ok: true,
-        sizes,
-      } satisfies UltraImageCalibrateReply);
+      ctxSelf.postMessage({ kind: 'calibrate', id: job.id, ok: true, sizes } satisfies UltraImageCalibrateReply);
       return;
     }
 
@@ -1656,51 +1682,40 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
       slot,
       srcW,
       srcH,
-      {
-        quality: job.quality,
-        maxDimPx: job.maxDimPx,
-        scaleFactor: job.scaleFactor,
-      },
+      { quality: job.quality, maxDimPx: job.maxDimPx, scaleFactor: job.scaleFactor },
       {
         useMozJpeg,
-        grayscale: encodeGrayscale,
+        grayscale: job.grayscale,
         enhanceTextContrast: job.enhanceTextContrast,
-        cleanPaper,
+        cleanPaper: job.cleanPaper,
         sharpenBoost: job.sharpenBoost,
         fastScale: job.fastScale,
-        autoMonoDetect,
+        crispChroma: job.crispChroma,
       }
     );
 
-    const visualTransform = job.grayscale || job.enhanceTextContrast;
-    const threshold = job.keepThreshold ?? 0.96;
     if (
       !encoded ||
       encoded.buffer.byteLength < 64 ||
-      (!visualTransform &&
-        job.originalBytes > 0 &&
-        encoded.buffer.byteLength >= job.originalBytes * threshold)
+      (!visualTransform && job.originalBytes > 0 && encoded.buffer.byteLength >= job.originalBytes * threshold)
     ) {
-      ctxSelf.postMessage({
-        kind: 'transcode',
-        id: job.id,
-        ok: true,
-        skipped: true,
-      } satisfies UltraImageTranscodeReply);
+      ctxSelf.postMessage({ kind: 'transcode', id: job.id, ok: true, skipped: true } satisfies UltraImageTranscodeReply);
       return;
     }
 
-    const reply: UltraImageTranscodeReply = {
-      kind: 'transcode',
-      id: job.id,
-      ok: true,
-      skipped: false,
-      jpgBuffer: encoded.buffer,
-      outWidth: encoded.outW,
-      outHeight: encoded.outH,
-      outColorSpace: encoded.colorSpace,
-    };
-    ctxSelf.postMessage(reply, [encoded.buffer]);
+    ctxSelf.postMessage(
+      {
+        kind: 'transcode',
+        id: job.id,
+        ok: true,
+        skipped: false,
+        jpgBuffer: encoded.buffer,
+        outWidth: encoded.outW,
+        outHeight: encoded.outH,
+        outColorSpace: encoded.colorSpace,
+      } satisfies UltraImageTranscodeReply,
+      [encoded.buffer]
+    );
   } catch {
     if (job.kind === 'calibrate') {
       ctxSelf.postMessage({
@@ -1710,12 +1725,7 @@ ctxSelf.onmessage = async (ev: MessageEvent<UltraImageWorkerRequest>) => {
         sizes: job.profiles.map(() => 0),
       } satisfies UltraImageCalibrateReply);
     } else {
-      ctxSelf.postMessage({
-        kind: 'transcode',
-        id: job.id,
-        ok: false,
-        skipped: true,
-      } satisfies UltraImageTranscodeReply);
+      ctxSelf.postMessage({ kind: 'transcode', id: job.id, ok: false, skipped: true } satisfies UltraImageTranscodeReply);
     }
   } finally {
     try {

@@ -1211,7 +1211,7 @@ export async function compressPdfDiskSlicedEngine(
     : hasPassedTarget
     ? Math.max(16384, Math.round(options.targetSizeBytes!))
     : isSmallest
-    ? Math.round(file.size * (options.smallestTextPriority ? 0.205 : 0.185)) // Smallest: reliably 20–25% with crisp text
+    ? Math.round(file.size * (options.smallestTextPriority ? 0.16 : 0.145)) // Smallest: reliably 10–20% with crisp text
     : isTransform
     ? Math.round(file.size * 0.42)
     : Math.round(file.size * 0.43); // Balanced: reliably <50% (~41–48%) with crisp studio-grade clarity
